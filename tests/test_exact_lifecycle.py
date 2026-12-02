@@ -11,7 +11,7 @@ from execution_coordinator.capability import CAPABILITY_SCHEMA_VERSION, Candidat
 from execution_coordinator.execution_request import BOOTSTRAP_CONTEXT_SCHEMA_VERSION, BootstrapContext
 from execution_coordinator import engine
 from execution_coordinator.engine import CoordinationError
-from execution_coordinator.model import CoordinatorState, Role
+from execution_coordinator.model import CoordinatorState, ExecutionState, Role
 from execution_coordinator.query import get_state
 from execution_coordinator.ranking import candidate_fingerprint
 from execution_coordinator.snapshot import render_issue_body
@@ -240,6 +240,36 @@ class ExactLifecycleTests(unittest.TestCase):
             with self.subTest(changes=changes), self.assertRaises(SelectionChanged):
                 self.execute(**changes)
         self.assertEqual([], self.gateway.calls)
+
+    def test_recovery_refuses_unmatched_or_inactive_claim(self):
+        # Inject reader observations only; serialized store stays untouched.
+        for changed in (
+            {"worker_id": "claude:other"},
+            {"base_sha": "b"*40},
+            {"claim_source": "github_comment", "pickup_actor_id": 79015263},
+            {"state": ExecutionState.WAITING},
+            {"lease_until": NOW},
+            {"role": Role.REVIEWER},
+            {"task": "owner/repo#9"},
+            {"claim_id": "clm_other"},
+            {"generation": 2},
+        ):
+            with self.subTest(changed=changed):
+                self.setUp()
+                def changed_state(reader):
+                    state = get_state(self.store)
+                    original = next(iter(state.claims.values()))
+                    return state.with_maps(claims={
+                        original.claim_id: replace(original, **changed)})
+                self.observe.side_effect = [self.row, ValueError("cancelled")]
+                from unittest.mock import patch
+                with patch("execution_coordinator.bootstrap_pickup.get_state",
+                           side_effect=changed_state):
+                    with self.assertRaisesRegex(ValueError, "cancelled") as error:
+                        self.execute()
+                self.assertIn("current authority not confirmed", str(error.exception.__notes__))
+                self.assertEqual(["claim", "acknowledge"], self.gateway.calls)
+                self.assertEqual(1, len(get_state(self.store).claims))
 
     def test_candidate_expiry_during_preclaim_read(self):
         clock = Mock(side_effect=[NOW, NOW+timedelta(minutes=11)])
