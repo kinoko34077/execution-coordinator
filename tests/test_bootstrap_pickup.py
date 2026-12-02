@@ -545,6 +545,32 @@ class ExecuteSelectionTests(unittest.TestCase):
         self.assertEqual(["claim", "acknowledge"], gateway.calls)
         self.assertIsNotNone(session.claim_id)
 
+    def test_explicit_base_is_bound_to_existing_claim_and_ack(self):
+        from execution_coordinator.query import get_state
+        _, candidates = _gather(_control())
+        store = _Store()
+        gateway = _Gateway(store)
+        head = "a" * 40
+        session = execute_selection(self._result(candidates[0]), candidates, gateway,
+                                    claim_key="pinned:claim", acknowledge_key="pinned:ack",
+                                    base_sha=head)
+        claim = get_state(store).claims[session.claim_id]
+        self.assertEqual(head, claim.base_sha)
+        self.assertEqual(session.generation, claim.generation)
+        self.assertEqual(["claim", "acknowledge"], gateway.calls)
+
+    def test_invalid_explicit_base_refused_before_claim(self):
+        _, candidates = _gather(_control())
+        gateway = _Gateway(_Store())
+        for base in ("", "A"*40, "a"*39, True):
+            with self.subTest(base=base), self.assertRaises(ValueError):
+                execute_selection(self._result(candidates[0]), candidates, gateway,
+                                  claim_key="a", acknowledge_key="b", base_sha=base)
+        with self.assertRaises(ValueError):
+            execute_selection(self._result(candidates[0], role="reviewer"), candidates,
+                              gateway, claim_key="a", acknowledge_key="b", base_sha="a"*40)
+        self.assertEqual([], gateway.calls)
+
     def test_changed_candidate_is_not_claimed(self):
         _, candidates = _gather(_control())
         gateway = _Gateway(_Store())

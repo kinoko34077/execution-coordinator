@@ -24,8 +24,10 @@ from execution_coordinator.execution_request import (
     build_auto_launch_execution_request,
     build_execution_request,
     dispatch_execution_request,
+    validate_exact_execution_binding,
 )
-from execution_coordinator.model import ExecutionState, Role
+from execution_coordinator.model import CoordinatorState, ExecutionState, Role
+from execution_coordinator import engine
 from execution_coordinator.query import ClaimCandidate
 from execution_coordinator.ranking import candidate_fingerprint
 
@@ -299,6 +301,83 @@ class ExecutionRequestTests(unittest.TestCase):
             )
         self.assertFalse(adapter.called)
 
+
+class ExactExecutionBindingTests(unittest.TestCase):
+    def setUp(self):
+        self.head = _bootstrap().base_sha
+        self.task = _match().candidate.task
+        self.claimed = engine.claim(
+            CoordinatorState.empty(), task=self.task, role=Role.IMPLEMENTER,
+            worker_id="worker-a", conflict_keys=(self.task,), now=NOW,
+            idempotency_key="exact:claim", base_sha=self.head,
+        )
+        self.running = engine.acknowledge(
+            self.claimed.state, claim_id=self.claimed.claim_id,
+            generation=self.claimed.generation, now=NOW, idempotency_key="exact:ack",
+        ).state
+        self.current = self.running.claims[self.claimed.claim_id]
+        self.request = build_execution_request(
+            _match(), replace(_authority(), claim_id=self.current.claim_id,
+                              generation=self.current.generation),
+            _bootstrap(), request_id="req_exact", now=NOW)
+
+    def validate(self, request=None, state=None, **changes):
+        args = dict(expected_task=self.task, expected_head=self.head,
+                    observed_head=self.head, checkout_head=self.head, now=NOW)
+        args.update(changes)
+        return validate_exact_execution_binding(
+            self.request if request is None else request,
+            self.running if state is None else state, **args)
+
+    def test_actual_engine_claim_and_ack_match_pinned_base(self):
+        before = self.running
+        self.assertEqual(self.current, self.validate())
+        self.assertEqual(before, self.running)
+
+    def test_missing_or_changed_base_and_task_refuse(self):
+        for changes in ({"expected_task": "owner/repo#2"}, {"expected_task": "bad"},
+                        {"expected_head": None}, {"expected_head": "a"*39},
+                        {"observed_head": "b"*40}, {"checkout_head": "b"*40},
+                        {"observed_head": None}, {"checkout_head": None}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.validate(**changes)
+        for base in (None, "b"*40):
+            with self.assertRaisesRegex(ValueError, "base or observed"):
+                self.validate(request=replace(self.request,
+                    bootstrap=replace(self.request.bootstrap, base_sha=base)))
+        with self.assertRaisesRegex(ValueError, "exact acknowledged"):
+            self.validate(request=replace(self.request, entry_ref="https://github.com/owner/repo/issues/2"))
+
+    def test_wrong_claim_identity_or_state_refused(self):
+        for changes in ({"base_sha": None}, {"base_sha": "b"*40},
+                        {"worker_id": "worker-b"}, {"task": "owner/repo#2"},
+                        {"role": Role.REVIEWER}, {"state": ExecutionState.WAITING}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.validate(state=self.running.with_maps(claims={
+                    self.current.claim_id: replace(self.current, **changes)}))
+        with self.assertRaises(ValueError):
+            self.validate(state=self.claimed.state)
+
+    def test_stale_generation_lease_and_evidence_refused(self):
+        with self.assertRaises(engine.StaleGeneration):
+            self.validate(state=CoordinatorState.empty())
+        with self.assertRaises(engine.StaleGeneration):
+            self.validate(state=self.running.with_maps(claims={
+                self.current.claim_id: replace(self.current, generation=self.current.generation+1)}))
+        with self.assertRaises(engine.LeaseExpired):
+            self.validate(now=self.current.lease_until)
+        with self.assertRaisesRegex(ValueError, "stale"):
+            self.validate(now=self.request.evidence.fresh_until+timedelta(seconds=1))
+
+    def test_no_auto_launch_or_nonimplementer_request(self):
+        auto = build_auto_launch_execution_request(
+            _match(), replace(self.request.authority, state=ExecutionState.CLAIMED),
+            _bootstrap(), request_id="auto", now=NOW)
+        with self.assertRaises(ValueError):
+            self.validate(request=auto)
+        with self.assertRaises(ValueError):
+            self.validate(request=replace(self.request,
+                authority=replace(self.request.authority, role=Role.REVIEWER)))
 
 if __name__ == "__main__":
     unittest.main()
