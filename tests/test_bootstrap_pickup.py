@@ -594,6 +594,121 @@ class RunPickupWiringTests(unittest.TestCase):
         self.assertEqual(1, len(seen["evidence"]["frontier"]["candidates"]))
 
 
+class ExactPickupReadTests(unittest.TestCase):
+    HEAD = "a" * 40
+    TARGET = "owner/repo#8"
+
+    def setUp(self):
+        self.control = _control()
+        self.reader = _Reader(self.control, _doc("owner/repo", 8, TASK_BODY))
+        self.profile = unittest.mock.Mock()
+        self.profile.build_request.return_value = {
+            "worker_system": "claude", "worker_session_id": "s1",
+            "execution_attempt_id": "s1:c1", "target_repository": "owner/repo",
+        }
+        self.classifier = unittest.mock.Mock()
+        self.classifier.normalize_request.side_effect = lambda req: dict(req)
+        self.classifier.classify.return_value = {
+            "claim_required": True, "disposition": "CLAIM_AND_WORK",
+            "target_repository": "owner/repo", "task_ref": self.TARGET,
+            "role": "implementer", "action": "IMPLEMENT",
+        }
+        self.tools = types.SimpleNamespace(
+            chat_worker_profile=self.profile,
+            chat_worker_bootstrap=self.classifier,
+        )
+        # The real classifier has the optional work class vocabulary.
+        self.classifier.WORK_CLASSES = None
+        self.head_reader = unittest.mock.Mock(return_value=self.HEAD)
+
+    def pickup(self, **overrides):
+        args = dict(
+            target_repository="owner/repo", observation={}, work_intent="audit text",
+            devflow_tools=self.tools, issue_reader=self.reader, state_reader=_Store(),
+            control_documents=(self.control,), agents_md_read=True, now=NOW,
+            target_task_ref=self.TARGET, expected_head=self.HEAD, read_head=self.head_reader,
+        )
+        args.update(overrides)
+        return run_pickup(**args)
+
+    def test_exact_read_uses_existing_classifier_and_never_expires(self):
+        with patch("execution_coordinator.bootstrap_pickup._expire_stale_before_pickup") as expire:
+            result = self.pickup()
+        expire.assert_not_called()
+        self.assertEqual([unittest.mock.call("owner/repo")] * 2, self.head_reader.call_args_list)
+        self.assertEqual(self.TARGET, self.classifier.classify.call_args.args[0]["target_task_ref"])
+        self.assertIsNone(result["claim_id"])
+        self.assertNotIn("session", result)
+        self.assertEqual(
+            {"task_ref": self.TARGET, "expected_head": self.HEAD,
+             "head_matched_at_both_reads": True, "read_only": True,
+             "can_authorize_execution": False},
+            result["exact_target_observation"],
+        )
+
+    def test_exact_mode_refuses_gateway_before_any_read_or_expiry(self):
+        gateway_factory = unittest.mock.Mock()
+        with patch("execution_coordinator.bootstrap_pickup.gather_evidence") as gather:
+            with patch("execution_coordinator.bootstrap_pickup._expire_stale_before_pickup") as expire:
+                with self.assertRaisesRegex(ValueError, "read-only"):
+                    self.pickup(gateway_factory=gateway_factory)
+        for mock in (gateway_factory, self.head_reader, self.profile.build_request, gather, expire):
+            mock.assert_not_called()
+
+    def test_missing_or_malformed_binding_is_not_broad_pickup(self):
+        for changes in ({"target_task_ref": None}, {"expected_head": None},
+                        {"expected_head": "a" * 39}, {"expected_head": "A" * 40},
+                        {"read_head": None}, {"target_repository": None}):
+            with self.subTest(changes=changes):
+                with self.assertRaises(ValueError):
+                    self.pickup(**changes)
+        self.head_reader.assert_not_called()
+        self.classifier.classify.assert_not_called()
+
+    def test_head_mismatch_or_unavailable_stops_before_frontier(self):
+        for effect in (["b" * 40], [None], [OSError("offline")]):
+            with self.subTest(effect=effect):
+                self.head_reader.side_effect = effect
+                with patch("execution_coordinator.bootstrap_pickup.gather_evidence") as gather:
+                    with self.assertRaises(SelectionChanged):
+                        self.pickup()
+                gather.assert_not_called()
+        self.classifier.classify.assert_not_called()
+
+    def test_head_changed_after_classification_is_not_accepted(self):
+        self.head_reader.side_effect = [self.HEAD, "b" * 40]
+        with self.assertRaisesRegex(SelectionChanged, "HEAD"):
+            self.pickup()
+        self.classifier.classify.assert_called_once()
+
+    def test_lost_constraint_and_wrong_result_never_return_selection(self):
+        self.classifier.normalize_request.side_effect = lambda req: {
+            k: v for k, v in req.items() if k != "target_task_ref"
+        }
+        with self.assertRaisesRegex(SelectionChanged, "constraint"):
+            self.pickup()
+        self.head_reader.assert_not_called()
+        self.classifier.normalize_request.side_effect = lambda req: dict(req)
+        original = dict(self.classifier.classify.return_value)
+        for field, value in (("task_ref", "owner/repo#9"), ("target_repository", "owner/other"),
+                             ("role", "reviewer"), ("action", "REVIEW"),
+                             ("disposition", "RECOVERY_WORK")):
+            with self.subTest(field=field):
+                self.classifier.classify.return_value = dict(original, **{field: value})
+                with self.assertRaisesRegex(SelectionChanged, "different"):
+                    self.pickup()
+
+    def test_no_eligible_target_remains_read_only_without_substitution(self):
+        self.classifier.classify.return_value = {
+            "claim_required": False, "disposition": "NO_ELIGIBLE_WORK",
+            "task_ref": None,
+        }
+        result = self.pickup()
+        self.assertEqual("NO_ELIGIBLE_WORK", result["result"]["disposition"])
+        self.assertIsNone(result["claim_id"])
+        self.assertFalse(result["exact_target_observation"]["can_authorize_execution"])
+
+
 if __name__ == "__main__":
     unittest.main()
 
