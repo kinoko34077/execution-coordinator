@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import time
+from http.client import HTTPException
 from typing import Callable, TypeVar
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
@@ -162,6 +163,12 @@ class ActionsMutationGateway:
                         f"run {run_id} {phase} unavailable: {exc}"
                     ) from exc
                 self._sleep(min(self._poll_interval, remaining))
+            except (OSError, HTTPException) as exc:
+                # Socket/read failures may escape urllib's URLError wrapper.
+                # Once dispatched, their outcome is ambiguous, never replay.
+                raise MutationOutcomeUnknown(
+                    f"run {run_id} {phase} transport failure: {type(exc).__name__}"
+                ) from exc
 
     def _wait_for_conclusion(self, run_id: int, *, deadline: float) -> str:
         url = f"{self._repo_url}/actions/runs/{run_id}"
@@ -209,7 +216,7 @@ class ActionsMutationGateway:
                     message = record.get("message")
                     if isinstance(error_class, str) and isinstance(message, str):
                         return error_class, message
-        except (GitHubApiError, ValueError, AttributeError, TypeError):
+        except (GitHubApiError, OSError, HTTPException, ValueError, AttributeError, TypeError):
             return None
         return None
 
