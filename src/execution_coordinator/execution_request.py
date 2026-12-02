@@ -7,7 +7,8 @@ from enum import StrEnum
 from typing import Protocol
 
 from .capability import CapabilityMatch
-from .model import ExecutionState, Role
+from .engine import _require_current
+from .model import Claim, CoordinatorState, ExecutionState, Role
 from .ranking import candidate_fingerprint
 
 
@@ -198,6 +199,62 @@ class ExecutionRequest:
 
     def is_fresh(self, now: datetime) -> bool:
         return self.evidence.is_fresh(now)
+
+
+def validate_exact_execution_binding(
+    request: ExecutionRequest,
+    state: CoordinatorState,
+    *,
+    expected_task: str,
+    expected_head: str,
+    observed_head: str,
+    checkout_head: str,
+    now: datetime,
+) -> Claim:
+    """Validate the acknowledged claim and initial checkout against one pinned base.
+
+    Pure observation only. Caller supplies independently refreshed original,
+    current state and repository/checkout HEADs. This neither authorizes a
+    worker nor guarantees an atomic cross-resource fence or future freshness.
+    Not connected to a production dispatch path.
+    """
+    if not isinstance(request, ExecutionRequest) or not isinstance(state, CoordinatorState):
+        raise TypeError("execution request and coordinator state required")
+    if (
+        type(expected_task) is not str
+        or re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[1-9][0-9]*", expected_task) is None
+        or type(expected_head) is not str
+        or re.fullmatch(r"[0-9a-f]{40}", expected_head) is None
+    ):
+        raise ValueError("exact task and full expected HEAD required")
+    authority = request.authority
+    if (
+        request.schema_version != EXECUTION_REQUEST_SCHEMA_VERSION
+        or authority.task != expected_task
+        or authority.role is not Role.IMPLEMENTER
+        or authority.state is not ExecutionState.RUNNING
+        or request.entry_ref != "https://github.com/" + expected_task.replace("#", "/issues/")
+    ):
+        raise ValueError("request is not the exact acknowledged implementation task")
+    if not request.is_fresh(now):
+        raise ValueError("execution request evidence is stale or from the future")
+    if (
+        request.bootstrap.base_sha != expected_head
+        or observed_head != expected_head
+        or checkout_head != expected_head
+    ):
+        raise ValueError("execution base or observed HEAD mismatch")
+    # Use the same generation/lease fence as all existing mutations.
+    claim = _require_current(state, authority.claim_id, authority.generation, now=now)
+    if (
+        claim.task != expected_task
+        or claim.role is not Role.IMPLEMENTER
+        or claim.worker_id != authority.worker_id
+        or claim.state is not ExecutionState.RUNNING
+        or claim.base_sha != expected_head
+    ):
+        raise ValueError("current claim does not match exact execution binding")
+    return claim
 
 
 def _build_execution_request(
