@@ -62,8 +62,7 @@ class ExactLifecycleTests(unittest.TestCase):
                     match=self.match, bootstrap=self.bootstrap, source_binding=self.binding,
                     observe_source=self.observe, state_reader=self.store,
                     read_checkout_head=self.checkout, clock=lambda: NOW,
-                    claim_key="exact:claim", acknowledge_key="exact:ack",
-                    release_key="exact:release", request_id="exact:request")
+                    request_id="exact:request")
         args.update(overrides)
         return execute_exact_selection(**args)
 
@@ -160,6 +159,93 @@ class ExactLifecycleTests(unittest.TestCase):
             self.execute()
         self.assertEqual(["claim", "acknowledge", "claim"], self.gateway.calls)
         self.assertEqual(1, len(get_state(self.store).claims))
+
+    def test_same_root_different_attempt_after_release_is_not_reclaimed(self):
+        session, _ = self.execute()
+        session.release(idempotency_key="fixture:finished")
+        with self.assertRaisesRegex(SelectionChanged, "replay"):
+            self.execute(request_id="different:attempt")
+        self.assertEqual(["claim", "acknowledge", "release", "claim"], self.gateway.calls)
+        self.assertEqual({}, get_state(self.store).claims)
+
+    def test_same_root_different_worker_is_idempotency_conflict(self):
+        session, _ = self.execute()
+        session.release(idempotency_key="fixture:finished")
+        other = "claude:other-session"
+        with self.assertRaises(engine.IdempotencyConflict):
+            self.execute(request_id="different:attempt",
+                         result=dict(self.result, coordinator_worker_id=other),
+                         match=replace(self.match, worker_id=other))
+        self.assertEqual({}, get_state(self.store).claims)
+        self.assertEqual(["claim", "acknowledge", "release", "claim"], self.gateway.calls)
+
+    def test_different_root_is_not_consumed_by_previous_root(self):
+        session, _ = self.execute()
+        session.release(idempotency_key="fixture:finished")
+        binding = dict(self.binding, source_message_id="msg_new")
+        self.observe.return_value = dict(self.row, source_message_id="msg_new")
+        next_session, _ = self.execute(source_binding=binding, request_id="different:request")
+        self.assertEqual(2, next_session.generation)
+
+    def test_postack_terminal_and_invalid_source_rows_release(self):
+        for changed in (
+            {"status": "IMPLEMENTATION_RESULT_OBSERVED"},
+            {"status": "IMPLEMENTATION_BLOCKED_OBSERVED"},
+            {"kind": "QUESTION"}, {"intent": "ANALYZE"},
+            {"read_only": False}, {"can_authorize_execution": True},
+            {"cancellation_observation": "CANCEL_REQUEST_OBSERVED"},
+            {"source_comment_id": 12}, {"source_message_id": "msg_other"},
+            {"source_fingerprint": "d"*64},
+            {"task_ref": "owner/repo#9"}, {"expected_head": "b"*40},
+            {"head_freshness": "NOT_REVALIDATED"},
+        ):
+            with self.subTest(changed=changed):
+                self.setUp()
+                self.observe.side_effect = [self.row, dict(self.row, **changed)]
+                with self.assertRaises(SelectionChanged):
+                    self.execute()
+                self.assertEqual(["claim", "acknowledge", "release"], self.gateway.calls)
+                self.assertEqual({}, get_state(self.store).claims)
+                self.checkout.assert_not_called()
+
+    def test_invalid_binding_or_request_id_no_mutations(self):
+        for changes in (
+            {"source_binding": dict(self.binding, unknown=True)},
+            {"source_binding": dict(self.binding, repository="bad")},
+            {"source_binding": dict(self.binding, issue_number=True)},
+            {"source_binding": dict(self.binding, expected_head="x"*40)},
+            {"source_binding": dict(self.binding, recipient="chatgpt")},
+            {"source_binding": dict(self.binding, source_message_id="wrong")},
+            {"request_id": ""}, {"request_id": 7}, {"request_id": "  "},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.execute(**changes)
+        self.assertEqual([], self.gateway.calls)
+        self.observe.assert_not_called()
+
+    def test_result_match_and_evidence_fail_before_claim(self):
+        for changes in (
+            {"result": dict(self.result, target_repository="owner/other")},
+            {"result": dict(self.result, claim_required=False)},
+            {"result": dict(self.result, role="reviewer")},
+            {"result": dict(self.result, action="REVIEW")},
+            {"result": dict(self.result, disposition="REVIEW_WORK")},
+            {"result": dict(self.result, claim_candidate_fingerprint="bad")},
+            {"match": replace(self.match, candidate=replace(self.match.candidate, role=Role.REVIEWER))},
+            {"match": replace(self.match, candidate=replace(self.match.candidate, entry_ref="https://github.com/owner/repo/issues/9"))},
+            {"match": replace(self.match, requirements=replace(self.match.requirements, task="owner/repo#9"))},
+            {"clock": lambda: NOW-timedelta(seconds=1)},
+            {"clock": lambda: NOW+timedelta(minutes=11)},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(SelectionChanged):
+                self.execute(**changes)
+        self.assertEqual([], self.gateway.calls)
+
+    def test_candidate_expiry_during_preclaim_read(self):
+        clock = Mock(side_effect=[NOW, NOW+timedelta(minutes=11)])
+        with self.assertRaisesRegex(SelectionChanged, "expired before claim"):
+            self.execute(clock=clock)
+        self.assertEqual([], self.gateway.calls)
 
     def test_unreadable_recovery_state_no_release(self):
         reader = Mock()
