@@ -16,6 +16,7 @@ No selection logic lives here; this module never picks a candidate itself.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib
 import json
 import os
@@ -457,9 +458,6 @@ def execute_exact_selection(
     state_reader: StateReader,
     read_checkout_head: Callable[[], str],
     clock: Callable[[], datetime],
-    claim_key: str,
-    acknowledge_key: str,
-    release_key: str,
     request_id: str,
 ) -> tuple[AgentSession, ExecutionRequest]:
     """Internal integration candidate, not a production entry or permission gate.
@@ -507,10 +505,23 @@ def execute_exact_selection(
             or bootstrap.base_sha != head
             or not match.requirements.observed_at <= clock() <= match.requirements.fresh_until):
         raise SelectionChanged("exact candidate or bootstrap evidence mismatch")
-    keys = (claim_key, acknowledge_key, release_key)
-    if (any(type(key) is not str or not key.strip() for key in (*keys, request_id))
-            or len(set(keys)) != len(keys)):
-        raise ValueError("distinct lifecycle keys and request ID required")
+    if type(request_id) is not str or not request_id.strip():
+        raise ValueError("request ID required")
+    # Bind retry identity to the original message, not to the mutable
+    # attempt/worker/session, source content, or checkout. Keep the existing
+    # serialized engine as the only replay authority. Its retention is
+    # bounded; this is not permanent consumption or permission to retry
+    # after eviction.
+    source_message_id = binding["source_message_id"]
+    if (type(source_message_id) is not str
+            or re.fullmatch(r"msg_[A-Za-z0-9_-]{1,72}", source_message_id) is None):
+        raise ValueError("invalid original message ID")
+    root_key = "kaep:exact:" + hashlib.sha256(
+        json.dumps([task.casefold(), source_message_id], separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    claim_key, acknowledge_key, release_key = (
+        f"{root_key}:{operation}" for operation in ("claim", "ack", "release")
+    )
 
     def reobserve() -> dict[str, Any]:
         row = observe_source(**binding)
@@ -532,6 +543,8 @@ def execute_exact_selection(
     # before the single existing Claim lane. A replay/ambiguous ACK never
     # reaches recovery or a new execution request.
     reobserve()
+    if not match.requirements.observed_at <= clock() <= match.requirements.fresh_until:
+        raise SelectionChanged("exact candidate evidence expired before claim")
     session = execute_selection(
         result, live_candidates, gateway,
         claim_key=claim_key, acknowledge_key=acknowledge_key,
