@@ -20,6 +20,7 @@ import importlib
 import json
 import os
 import platform
+import re
 import secrets
 import subprocess
 import sys
@@ -512,13 +513,38 @@ def run_pickup(
     gateway_factory: Callable[[], MutationGateway] | None = None,
     published: frozenset[tuple[str, Role]] = frozenset(),
     chat_source_comment_id: int | None = None,
+    target_task_ref: str | None = None,
+    expected_head: str | None = None,
+    read_head: Callable[[str], str] | None = None,
 ) -> dict[str, Any]:
     """One discovery cycle: profile -> evidence -> classify -> (claim+ack).
 
     ``devflow_tools`` provides ``chat_worker_profile`` and
     ``chat_worker_bootstrap`` from the devflow checkout: classification stays
     in devflow.  Without ``gateway_factory`` the cycle is read-only.
+
+    Exact implementation preview is read-only: the caller must supply the
+    target, full expected SHA and a repository-bound HEAD reader. The two
+    HEAD observations are not an atomic fence or authorization.
     """
+
+    exact = any(value is not None for value in (target_task_ref, expected_head, read_head))
+    if exact:
+        if gateway_factory is not None:
+            raise ValueError("exact pickup is read-only; mutation gateway forbidden")
+        if (not isinstance(target_repository, str) or not isinstance(target_task_ref, str)
+                or not isinstance(expected_head, str)
+                or re.fullmatch(r"[0-9a-f]{40}", expected_head) is None
+                or not callable(read_head)):
+            raise ValueError("exact pickup requires task, repository, full expected HEAD and reader")
+
+    def check_head() -> None:
+        try:
+            observed = read_head(target_repository)
+        except Exception as exc:
+            raise SelectionChanged("exact pickup HEAD unavailable") from exc
+        if observed != expected_head:
+            raise SelectionChanged("exact pickup HEAD changed or unavailable")
 
     devflow_work_classes = getattr(devflow_tools.chat_worker_bootstrap, "WORK_CLASSES", None)
     if devflow_work_classes is not None and frozenset(devflow_work_classes) != WORK_CLASSES:
@@ -529,19 +555,27 @@ def run_pickup(
     )
     if accepted_work_classes is not None:
         request["accepted_work_classes"] = list(accepted_work_classes)
+    if exact:
+        request["target_task_ref"] = target_task_ref
+    if accepted_work_classes is not None or exact:
         request = devflow_tools.chat_worker_bootstrap.normalize_request(request)
-        # devflow normalization returns optional review_provenance=None when
-        # absent. Raw classifier input treats presence as an explicit field,
-        # so preserve optional-field omission rather than re-validating None.
-        if request.get("review_provenance") is None:
-            request.pop("review_provenance", None)
+        # Preserve optional-field omission for classifier revalidation.
+        for field in ("accepted_work_classes", "review_provenance"):
+            if request.get(field) is None:
+                request.pop(field, None)
     attempt = request["execution_attempt_id"]
-    _expire_stale_before_pickup(
-        state_reader=state_reader,
-        gateway_factory=gateway_factory,
-        now=now,
-        attempt_id=attempt,
-    )
+    if exact:
+        if (request.get("target_task_ref") != target_task_ref
+                or request.get("target_repository") != target_repository):
+            raise SelectionChanged("exact pickup constraint lost in normalization")
+        check_head()
+    else:
+        _expire_stale_before_pickup(
+            state_reader=state_reader,
+            gateway_factory=gateway_factory,
+            now=now,
+            attempt_id=attempt,
+        )
     worker_id = f"{request['worker_system']}:{request['worker_session_id']}"
     evidence, candidates = gather_evidence(
         GatherInputs(
@@ -558,6 +592,22 @@ def run_pickup(
     result = devflow_tools.chat_worker_bootstrap.classify(request, evidence)
     devflow_tools.chat_worker_bootstrap.validate_result(result)
     outcome: dict[str, Any] = {"request": request, "evidence": evidence, "result": result, "claim_id": None}
+    if exact:
+        if result["claim_required"] and (
+            result.get("task_ref") != target_task_ref
+            or result.get("target_repository") != target_repository
+            or result.get("role") != "implementer"
+            or result.get("action") != "IMPLEMENT"
+            or result.get("disposition") != "CLAIM_AND_WORK"
+        ):
+            raise SelectionChanged("classifier returned a different exact implementation target")
+        check_head()
+        outcome["exact_target_observation"] = {
+            "task_ref": target_task_ref, "expected_head": expected_head,
+            "head_matched_at_both_reads": True,
+            "read_only": True, "can_authorize_execution": False,
+        }
+        return outcome
     if gateway_factory is not None and result["claim_required"]:
         session = execute_selection(
             result,
