@@ -32,6 +32,11 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from .agent import AgentSession, MutationGateway
+from .capability import CapabilityMatch
+from .execution_request import (
+    BootstrapContext, ClaimAuthority, ExecutionRequest, build_execution_request,
+    validate_exact_execution_binding,
+)
 from .discovery import (
     TRUSTED_AUTHOR_ASSOCIATIONS,
     DurableIssueSource,
@@ -41,7 +46,7 @@ from .discovery import (
     _strip_code_value,
 )
 from .managed_frontier import ManagedFrontierResult, enumerate_managed_frontier
-from .model import Role
+from .model import ExecutionState, Role
 from .portfolio_metadata import (
     DifferentReviewerRequirement,
     PortfolioMetadataError,
@@ -49,7 +54,7 @@ from .portfolio_metadata import (
     parse_repository_reviewer_requirements,
     parse_repository_work_classes,
 )
-from .query import ClaimabilityReason, ClaimCandidate, StateReader, get_state_result
+from .query import ClaimabilityReason, ClaimCandidate, StateReader, get_state, get_state_result
 from .portfolio_runtime import read_portfolio_runtime
 from .ranking import candidate_fingerprint, portable_rank_class_key
 
@@ -394,6 +399,7 @@ def execute_selection(
     acknowledge_key: str,
     chat_source_comment_id: int | None = None,
     base_sha: str | None = None,
+    reject_replay: bool = False,
 ) -> AgentSession:
     """Claim then acknowledge the classifier's selection.  One claim only.
 
@@ -430,9 +436,140 @@ def execute_selection(
         source_comment_id=chat_source_comment_id,
         base_sha=base_sha,
     )
-    session.claim(idempotency_key=claim_key)
-    session.acknowledge(idempotency_key=acknowledge_key)
+    claimed = session.claim(idempotency_key=claim_key)
+    if reject_replay and claimed.replayed:
+        raise SelectionChanged("claim replay requires reconciliation; no new execution")
+    acknowledged = session.acknowledge(idempotency_key=acknowledge_key)
+    if reject_replay and acknowledged.replayed:
+        raise SelectionChanged("acknowledge replay requires reconciliation; no new execution")
     return session
+
+
+def execute_exact_selection(
+    result: dict[str, Any],
+    live_candidates: Iterable[ClaimCandidate],
+    gateway: MutationGateway,
+    *,
+    match: CapabilityMatch,
+    bootstrap: BootstrapContext,
+    source_binding: dict[str, Any],
+    observe_source: Callable[..., dict[str, Any]],
+    state_reader: StateReader,
+    read_checkout_head: Callable[[], str],
+    clock: Callable[[], datetime],
+    claim_key: str,
+    acknowledge_key: str,
+    release_key: str,
+    request_id: str,
+) -> tuple[AgentSession, ExecutionRequest]:
+    """Internal integration candidate, not a production entry or permission gate.
+
+    An independently authorized caller must provide the existing serialized
+    internal gateway, a freshly classified/matched candidate, and the canonical
+    devflow source observer bound to its authenticated reader. Neither these
+    arguments nor a successful observation grant worker authority. No dispatch.
+    A returned request is bounded evidence, not an atomic external fence.
+    """
+    binding = dict(source_binding)
+    if set(binding) != {
+        "repository", "issue_number", "recipient", "source_comment_id",
+        "source_message_id", "source_fingerprint", "expected_head",
+    }:
+        raise ValueError("exact original binding required")
+    repository = binding["repository"]
+    issue = binding["issue_number"]
+    head = binding["expected_head"]
+    recipient = binding["recipient"]
+    if (type(repository) is not str
+            or re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository) is None
+            or type(issue) is not int or issue < 1
+            or type(head) is not str or re.fullmatch(r"[0-9a-f]{40}", head) is None
+            or type(recipient) is not str or recipient not in ("codex", "claude-code")):
+        raise ValueError("invalid exact original binding")
+    task = f"{repository}#{issue}"
+    worker = result.get("coordinator_worker_id")
+    system = "codex" if recipient == "codex" else "claude"
+    if (type(worker) is not str or not worker.startswith(system + ":")
+            or result.get("target_repository") != repository
+            or result.get("task_ref") != task
+            or result.get("role") != "implementer"
+            or result.get("action") != "IMPLEMENT"
+            or result.get("disposition") != "CLAIM_AND_WORK"
+            or result.get("claim_required") is not True):
+        raise SelectionChanged("exact task, worker or disposition mismatch")
+    if (not isinstance(match, CapabilityMatch) or not isinstance(bootstrap, BootstrapContext)
+            or match.worker_id != worker or match.candidate.task != task
+            or match.candidate.role is not Role.IMPLEMENTER
+            or match.candidate.entry_ref != f"https://github.com/{repository}/issues/{issue}"
+            or match.requirements.task != task or match.requirements.role is not Role.IMPLEMENTER
+            or match.requirements.candidate_fingerprint != candidate_fingerprint(match.candidate)
+            or result.get("claim_candidate_fingerprint") != match.requirements.candidate_fingerprint
+            or bootstrap.base_sha != head
+            or not match.requirements.observed_at <= clock() <= match.requirements.fresh_until):
+        raise SelectionChanged("exact candidate or bootstrap evidence mismatch")
+    keys = (claim_key, acknowledge_key, release_key)
+    if (any(type(key) is not str or not key.strip() for key in (*keys, request_id))
+            or len(set(keys)) != len(keys)):
+        raise ValueError("distinct lifecycle keys and request ID required")
+
+    def reobserve() -> dict[str, Any]:
+        row = observe_source(**binding)
+        if (type(row) is not dict or row.get("task_ref") != task
+                or row.get("expected_head") != head or row.get("observed_head") != head
+                or row.get("head_freshness") != "MATCHED_AT_READ"
+                or row.get("status") not in ("IMPLEMENTATION_REQUEST_OBSERVED", "IMPLEMENTATION_ACK_OBSERVED")
+                or row.get("kind") != "REQUEST" or row.get("intent") != "IMPLEMENT"
+                or row.get("read_only") is not True
+                or row.get("can_authorize_execution") is not False
+                or "cancellation_observation" in row
+                or any(row.get(k) != binding[k] for k in (
+                    "source_comment_id", "source_message_id", "source_fingerprint"
+                ))):
+            raise SelectionChanged("exact source no longer pending or bound")
+        return row
+
+    # No expiry pass, no broader fallback. Any original-read failure occurs
+    # before the single existing Claim lane. A replay/ambiguous ACK never
+    # reaches recovery or a new execution request.
+    reobserve()
+    session = execute_selection(
+        result, live_candidates, gateway,
+        claim_key=claim_key, acknowledge_key=acknowledge_key,
+        base_sha=head, reject_replay=True,
+    )
+    claim_id, generation = session.claim_id, session.generation
+    try:
+        row = reobserve()
+        checkout = read_checkout_head()
+        current = get_state(state_reader)
+        now = clock()
+        request = build_execution_request(
+            match, ClaimAuthority(claim_id, generation, task, Role.IMPLEMENTER, worker),
+            bootstrap, request_id=request_id, now=now,
+        )
+        validate_exact_execution_binding(
+            request, current, expected_task=task, expected_head=head,
+            observed_head=row["observed_head"], checkout_head=checkout, now=now,
+        )
+        return session, request
+    except BaseException as error:
+        # Re-read rather than releasing based on an ACK response alone. The
+        # established generation and lease checks are repeated by the engine.
+        # No actor-bound chat claim is released through the internal path.
+        try:
+            current = get_state(state_reader).claims.get(claim_id)
+            now = clock()
+            if (current is None or current.generation != generation
+                    or current.claim_id != claim_id or current.task != task
+                    or current.role is not Role.IMPLEMENTER or current.worker_id != worker
+                    or current.base_sha != head or current.claim_source != "internal"
+                    or current.state is not ExecutionState.RUNNING or current.lease_until <= now):
+                error.add_note("exact recovery not attempted: current authority not confirmed")
+            else:
+                session.release(idempotency_key=release_key)
+        except BaseException as recovery_error:
+            error.add_note(f"exact recovery unconfirmed: {type(recovery_error).__name__}")
+        raise
 
 
 def list_control_documents(token: str, reader: IssueReader) -> tuple[IssueDocument, ...]:
