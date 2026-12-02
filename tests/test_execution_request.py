@@ -302,10 +302,6 @@ class ExecutionRequestTests(unittest.TestCase):
         self.assertFalse(adapter.called)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class ExactExecutionBindingTests(unittest.TestCase):
     def setUp(self):
         self.head = _bootstrap().base_sha
@@ -382,3 +378,6 @@ class ExactExecutionBindingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.validate(request=replace(self.request,
                 authority=replace(self.request.authority, role=Role.REVIEWER)))
+
+if __name__ == "__main__":
+    unittest.main()
