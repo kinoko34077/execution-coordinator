@@ -9,6 +9,7 @@ from unittest.mock import Mock
 from execution_coordinator.bootstrap_pickup import execute_exact_selection, SelectionChanged
 from execution_coordinator.capability import CAPABILITY_SCHEMA_VERSION, CandidateRequirements, CapabilityMatch
 from execution_coordinator.execution_request import BOOTSTRAP_CONTEXT_SCHEMA_VERSION, BootstrapContext
+from execution_coordinator import engine
 from execution_coordinator.engine import CoordinationError
 from execution_coordinator.model import CoordinatorState, Role
 from execution_coordinator.query import get_state
@@ -119,8 +120,18 @@ class ExactLifecycleTests(unittest.TestCase):
         def replace_generation():
             state = get_state(self.store)
             claim = next(iter(state.claims.values()))
-            self.store.body = render_issue_body("# state", state.with_maps(
-                claims={claim.claim_id: replace(claim, generation=claim.generation+1)}))
+            # Model a real successor through the existing state transitions,
+            # including the persisted generation table, not a malformed snapshot.
+            released = engine.release(
+                state, claim_id=claim.claim_id, generation=claim.generation,
+                now=NOW, idempotency_key="fixture:old-release",
+            )
+            successor = engine.claim(
+                released.state, task=claim.task, role=claim.role,
+                worker_id="claude:successor", conflict_keys=claim.conflict_keys,
+                now=NOW, base_sha=self.HEAD, idempotency_key="fixture:successor",
+            )
+            self.store.body = render_issue_body("# state", successor.state)
             return self.HEAD
         self.checkout.side_effect = replace_generation
         with self.assertRaises(CoordinationError) as error:
