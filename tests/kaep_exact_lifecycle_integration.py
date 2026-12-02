@@ -61,6 +61,10 @@ def main(devflow_path: str) -> None:
                           parent_message_id=original["message_id"], kind="RESULT",
                           response_text="Fixture terminal report", expect_actor="kinoko34077",
                           parent_recipient="codex")[0]
+    blocked = make_reply(json.dumps([[root]]), repository=repo, issue=issue,
+                         parent_message_id=original["message_id"], kind="BLOCKED",
+                         response_text="Fixture blocked report", expect_actor="kinoko34077",
+                         parent_recipient="codex")[0]
     cancel = dict(original, kind="CANCEL_REQUEST", intent="CANCEL",
                   message_id="msg_cancel_request", idempotency_key="kaep.cancel.request",
                   in_reply_to=original["message_id"], payload={"text": "Fixture cancellation"})
@@ -71,7 +75,8 @@ def main(devflow_path: str) -> None:
         "probes": {key: key != "os.macos" and key != "os.windows" for key in profile.PROBES},
     }
 
-    for mode in ("normal", "terminal_before_claim", "cancel_after_ack", "head_after_ack"):
+    for mode in ("normal", "terminal_before_claim", "cancel_after_ack", "head_after_ack",
+                 "result_after_ack", "blocked_after_ack"):
         store, calls = _Store(), []
         gateway = _Gateway(store)
         comments, remote_head = [root], head
@@ -97,6 +102,10 @@ def main(devflow_path: str) -> None:
             if kwargs["operation"] == "acknowledge":
                 if mode == "cancel_after_ack":
                     comments.append(comment(12, cancel))
+                if mode == "result_after_ack":
+                    comments.append(comment(12, terminal))
+                if mode == "blocked_after_ack":
+                    comments.append(comment(12, blocked))
                 if mode == "head_after_ack":
                     remote_head = "b"*40
             return result
@@ -133,8 +142,7 @@ def main(devflow_path: str) -> None:
                 source_binding=source_binding,
                 observe_source=lambda **binding: observe_exact_implementation_source(gh, **binding),
                 state_reader=store, read_checkout_head=lambda: head, clock=lambda: NOW,
-                claim_key="fixture:claim", acknowledge_key="fixture:ack",
-                release_key="fixture:release", request_id="fixture:request",
+                request_id="fixture:request",
             )
         except (SelectionChanged, InvalidMessage) as exc:
             error = str(exc)
@@ -147,7 +155,8 @@ def main(devflow_path: str) -> None:
             assert get_state(store).claims == {}
         else:
             expected = ("IMPLEMENTATION_CANCELLATION_OBSERVED" if mode == "cancel_after_ack"
-                        else "IMPLEMENTATION_HEAD_CHANGED")
+                        else "IMPLEMENTATION_HEAD_CHANGED" if mode == "head_after_ack"
+                        else "exact source no longer pending or bound")
             assert error == expected and gateway.calls == ["claim", "acknowledge", "release"]
             assert get_state(store).claims == {}
         print(json.dumps({"mode": mode, "result": "PASS", "fixture_mutations": gateway.calls,
