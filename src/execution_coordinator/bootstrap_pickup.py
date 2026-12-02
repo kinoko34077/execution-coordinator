@@ -393,6 +393,7 @@ def execute_selection(
     claim_key: str,
     acknowledge_key: str,
     chat_source_comment_id: int | None = None,
+    base_sha: str | None = None,
 ) -> AgentSession:
     """Claim then acknowledge the classifier's selection.  One claim only.
 
@@ -401,6 +402,12 @@ def execute_selection(
     and ends the discovery cycle.
     """
 
+    if base_sha is not None and (
+        type(base_sha) is not str or re.fullmatch(r"[0-9a-f]{40}", base_sha) is None
+        or result.get("disposition") != "CLAIM_AND_WORK"
+        or result.get("role") != "implementer"
+    ):
+        raise ValueError("explicit base SHA requires exact implementation work and full SHA")
     if result.get("disposition") not in ("CLAIM_AND_WORK", "REVIEW_WORK", "RECOVERY_WORK"):
         raise ValueError("result is not a work disposition")
     if result.get("claim_required") is not True:
@@ -421,6 +428,7 @@ def execute_selection(
         worker_id=result["coordinator_worker_id"],
         conflict_keys=candidate.conflict_keys,
         source_comment_id=chat_source_comment_id,
+        base_sha=base_sha,
     )
     session.claim(idempotency_key=claim_key)
     session.acknowledge(idempotency_key=acknowledge_key)
