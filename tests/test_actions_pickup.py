@@ -5,6 +5,7 @@ import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 
+from execution_coordinator.actions_gateway import MutationOutcomeUnknown
 from execution_coordinator.actions_pickup import (
     TRANSPORT_SURFACES,
     CommandRejected,
@@ -198,6 +199,21 @@ class HandleTests(unittest.TestCase):
         reply, calls = self._run("/release\nsession: s\nclaim_id: nope\ngeneration: 1")
         self.assertEqual("REJECTED", reply["status"])
         self.assertEqual([], calls["release"])
+
+    def test_unknown_mutation_result_is_not_reported_as_failure_or_replayed(self):
+        for body in (PICKUP, "/release\nsession: chatgpt-x\nclaim_id: " + "clm_" + "b" * 32 + "\ngeneration: 3"):
+            with self.subTest(body=body):
+                calls = []
+                def unknown(*args, **kwargs):
+                    calls.append(1)
+                    raise MutationOutcomeUnknown("mutation readback unavailable")
+                reply = handle(
+                    event(body), now=NOW, devflow_tools=TOOLS,
+                    run_pickup_fn=unknown, release_fn=unknown,
+                )
+                self.assertEqual("OUTCOME_UNKNOWN", reply["status"])
+                self.assertEqual("MutationOutcomeUnknown", reply["reason_code"])
+                self.assertEqual(1, len(calls))
 
     def test_reply_is_fenced_json(self):
         text = format_reply({"status": "NO_CLAIM"})
