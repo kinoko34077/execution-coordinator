@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import json
 import unittest
-from urllib.error import URLError
+from http.client import IncompleteRead
+from urllib.error import HTTPError, URLError
 from datetime import datetime, timezone
 
 from execution_coordinator.actions_gateway import (
@@ -12,6 +13,7 @@ from execution_coordinator.actions_gateway import (
 )
 from execution_coordinator.agent import AgentSession
 from execution_coordinator.engine import CoordinationError
+from execution_coordinator.github_state import GitHubApiError, StateStoreError
 from execution_coordinator.model import CoordinatorState, Role
 from execution_coordinator.mutate import (
     REJECTION_ANNOTATION_TITLE,
@@ -67,6 +69,22 @@ class _FakeActions:
         self.requests: list[tuple[str, str, object]] = []
         self.annotations: list[dict[str, object]] = []
         self.jobs_error = False
+        self.raw_run_error: Exception | None = None
+        self.raw_state_error: Exception | None = None
+        self.run_errors: list[int] = []
+        self.state_errors: list[int] = []
+        self.state_reads = 0
+
+    def load_body(self) -> str:
+        self.state_reads += 1
+        if self.raw_state_error is not None:
+            raise self.raw_state_error
+        if self.state_errors:
+            code = self.state_errors.pop(0)
+            raise GitHubApiError(f"GitHub API GET failed with HTTP {code}") from HTTPError(
+                f"{REPO}/issues/3", code, "test", {}, None
+            )
+        return self.store.load_body()
 
     def __call__(self, request, timeout):
         body = json.loads(request.data.decode("utf-8")) if request.data else None
@@ -93,6 +111,11 @@ class _FakeActions:
         if request.full_url == f"{REPO}/check-runs/555/annotations":
             return _Response(self.annotations)
         assert request.full_url == f"{REPO}/actions/runs/{self.run_id}"
+        if self.raw_run_error is not None:
+            raise self.raw_run_error
+        if self.run_errors:
+            code = self.run_errors.pop(0)
+            raise HTTPError(request.full_url, code, "test", {}, None)
         if self.pending_polls > 0:
             self.pending_polls -= 1
             return _Response({"id": self.run_id, "status": "in_progress", "conclusion": None})
@@ -108,7 +131,7 @@ def _gateway(fake: _FakeActions, *, timeout: float = 300.0) -> ActionsMutationGa
     return ActionsMutationGateway(
         token="t",
         repository="owner/repo",
-        state_reader=fake.store.load_body,
+        state_reader=fake.load_body,
         api_base_url="https://api.github.test",
         timeout_seconds=timeout,
         poll_interval_seconds=5.0,
@@ -135,6 +158,167 @@ class ActionsMutationGatewayTests(unittest.TestCase):
         self.assertTrue(dispatches[0][2]["return_run_details"])
         self.assertEqual("claim", dispatches[0][2]["inputs"]["operation"])
         self.assertEqual({}, dict(parse_issue_body(fake.store.body).claims))
+
+    def test_transient_run_404_after_dispatch_recovers_without_second_write(self) -> None:
+        fake = _FakeActions()
+        session = AgentSession(
+            _gateway(fake), task="owner/repo#1", role=Role.IMPLEMENTER, worker_id="w1"
+        )
+        session.claim(idempotency_key="k-claim")
+        session.acknowledge(idempotency_key="k-ack")
+        fake.requests.clear()
+        fake.run_errors = [404, 404]
+        session.release(idempotency_key="k-release")
+        state = parse_issue_body(fake.store.body)
+        self.assertEqual({}, dict(state.claims))
+        self.assertEqual("RELEASED", state.idempotency["k-release"].events[0].kind)
+        self.assertEqual(1, sum(r[0] == "POST" for r in fake.requests))
+        self.assertEqual(3, sum(r[0] == "GET" for r in fake.requests))
+
+    def test_transient_state_read_404_recovers_without_second_write(self) -> None:
+        fake = _FakeActions(pending_polls=0)
+        fake.state_errors = [404]
+        result = _gateway(fake).mutate(
+            operation="claim",
+            payload={"task": "owner/repo#1", "role": "implementer", "worker_id": "w1"},
+            idempotency_key="k",
+        )
+        self.assertEqual(result.claim_id, result.state.idempotency["k"].claim_id)
+        self.assertEqual(2, fake.state_reads)
+        self.assertEqual(1, sum(r[0] == "POST" for r in fake.requests))
+
+    def test_persistent_read_404_is_unknown_even_if_record_exists(self) -> None:
+        for phase in ("run", "state"):
+            with self.subTest(phase=phase):
+                fake = _FakeActions(pending_polls=0)
+                if phase == "run":
+                    fake.run_errors = [404] * 20
+                else:
+                    fake.state_errors = [404] * 20
+                with self.assertRaises(MutationOutcomeUnknown):
+                    _gateway(fake, timeout=10.0).mutate(
+                        operation="claim",
+                        payload={"task": "owner/repo#1", "role": "implementer", "worker_id": "w1"},
+                        idempotency_key="k",
+                    )
+                self.assertIn("k", parse_issue_body(fake.store.body).idempotency)
+                self.assertEqual(1, sum(r[0] == "POST" for r in fake.requests))
+                self.assertLessEqual(len(fake.requests) + fake.state_reads, 5)
+
+    def test_auth_failure_after_dispatch_is_unknown_without_retry(self) -> None:
+        for phase in ("run", "state"):
+            for code in (401, 403):
+                with self.subTest(phase=phase, code=code):
+                    fake = _FakeActions(pending_polls=0)
+                    if phase == "run":
+                        fake.run_errors = [code, 404]
+                    else:
+                        fake.state_errors = [code, 404]
+                    with self.assertRaises(MutationOutcomeUnknown):
+                        _gateway(fake).mutate(
+                            operation="claim",
+                            payload={"task": "owner/repo#1", "role": "implementer", "worker_id": "w1"},
+                            idempotency_key="k",
+                        )
+                    self.assertEqual(1, sum(r[0] == "POST" for r in fake.requests))
+                    self.assertEqual([404], fake.run_errors if phase == "run" else fake.state_errors)
+
+    def test_post_dispatch_transport_errors_are_unknown_without_retry(self) -> None:
+        for phase in ("run", "state"):
+            for error in (TimeoutError(), ConnectionResetError(), IncompleteRead(b"partial"), URLError("unavailable")):
+                with self.subTest(phase=phase, error=type(error).__name__):
+                    fake = _FakeActions(pending_polls=0)
+                    if phase == "run":
+                        fake.raw_run_error = error
+                    else:
+                        fake.raw_state_error = error
+                    with self.assertRaises(MutationOutcomeUnknown):
+                        _gateway(fake).mutate(
+                            operation="claim",
+                            payload={"task": "owner/repo#1", "role": "implementer", "worker_id": "w1"},
+                            idempotency_key="k",
+                        )
+                    self.assertIn("k", parse_issue_body(fake.store.body).idempotency)
+                    self.assertEqual(1, sum(r[0] == "POST" for r in fake.requests))
+                    self.assertEqual(1, sum(r[0] == "GET" for r in fake.requests))
+                    self.assertEqual(int(phase == "state"), fake.state_reads)
+
+    def test_release_record_must_prove_release_even_with_matching_tuple(self) -> None:
+        fake = _FakeActions(pending_polls=0)
+        session = AgentSession(
+            _gateway(fake), task="owner/repo#1", role=Role.IMPLEMENTER, worker_id="w1"
+        )
+        session.claim(idempotency_key="k-claim")
+        state = parse_issue_body(fake.store.body)
+        records = dict(state.idempotency)
+        records["k-release"] = records["k-claim"]
+        fake.store.body = render_issue_body(fake.store.body, state.with_maps(idempotency=records))
+        fake.commit = False
+        with self.assertRaisesRegex(MutationOutcomeUnknown, "did not prove release"):
+            _gateway(fake).mutate(
+                operation="release",
+                payload={"claim_id": session.claim_id, "generation": session.generation},
+                idempotency_key="k-release",
+            )
+
+    def test_nonrelease_record_must_match_requested_tuple(self) -> None:
+        fake = _FakeActions(pending_polls=0)
+        session = AgentSession(
+            _gateway(fake), task="owner/repo#1", role=Role.IMPLEMENTER, worker_id="w1"
+        )
+        session.claim(idempotency_key="k-claim")
+        state = parse_issue_body(fake.store.body)
+        records = dict(state.idempotency)
+        records["k-ack"] = records["k-claim"]
+        fake.store.body = render_issue_body(fake.store.body, state.with_maps(idempotency=records))
+        fake.commit = False
+        with self.assertRaisesRegex(MutationOutcomeUnknown, "requested claim authority"):
+            _gateway(fake).mutate(
+                operation="acknowledge",
+                payload={"claim_id": session.claim_id, "generation": session.generation + 1},
+                idempotency_key="k-ack",
+            )
+
+    def test_mismatched_record_is_unknown(self) -> None:
+        fake = _FakeActions(pending_polls=0)
+        session = AgentSession(
+            _gateway(fake), task="owner/repo#1", role=Role.IMPLEMENTER, worker_id="w1"
+        )
+        session.claim(idempotency_key="k-claim")
+        session.acknowledge(idempotency_key="k-ack")
+        original_body = fake.store.body
+        # A successful run with a snapshot that contains the wrong key/tuple
+        # must not be interpreted as a successful release.
+        state = parse_issue_body(original_body)
+        records = dict(state.idempotency)
+        records["k-release"] = records["k-claim"]
+        fake.store.body = render_issue_body(original_body, state.with_maps(idempotency=records))
+        fake.commit = False
+        fake.requests.clear()
+        with self.assertRaises(MutationOutcomeUnknown):
+            _gateway(fake).mutate(
+                operation="release",
+                payload={"claim_id": session.claim_id, "generation": session.generation + 1},
+                idempotency_key="k-release",
+            )
+        self.assertEqual(1, sum(r[0] == "POST" for r in fake.requests))
+
+    def test_invalid_state_authority_is_unknown_without_retry(self) -> None:
+        fake = _FakeActions(pending_polls=0)
+        gateway = _gateway(fake)
+        reads = []
+        def bad_state():
+            reads.append(1)
+            raise StateStoreError("authority mismatch")
+        gateway._state_reader = bad_state
+        with self.assertRaises(MutationOutcomeUnknown):
+            gateway.mutate(
+                operation="claim",
+                payload={"task": "owner/repo#1", "role": "implementer", "worker_id": "w1"},
+                idempotency_key="k",
+            )
+        self.assertEqual(1, len(reads))
+        self.assertEqual(1, sum(r[0] == "POST" for r in fake.requests))
 
     def test_failed_run_is_rejection_not_success(self) -> None:
         fake = _FakeActions(conclusion="failure", commit=False)

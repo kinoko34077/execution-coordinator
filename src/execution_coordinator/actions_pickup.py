@@ -36,6 +36,8 @@ import urllib.request
 from datetime import datetime, timezone
 from typing import Any, Callable
 
+from .actions_gateway import MutationOutcomeUnknown
+
 PICKUP_KEYS = frozenset({
     "target",
     "worker_system",
@@ -225,6 +227,13 @@ def handle(
             accepted_work_classes=_accepted_work_classes(fields),
             chat_source_comment_id=source_comment_id,
         )
+    except MutationOutcomeUnknown as error:
+        return {
+            "status": "OUTCOME_UNKNOWN",
+            "reason_code": type(error).__name__,
+            "detail": str(error)[:300],
+            "next_action": "RECONCILE_AUTHORITATIVE_STATE_BEFORE_RETRY",
+        }
     except CommandRejected as rejection:
         return {"status": "REJECTED", "reason_code": rejection.code, "detail": str(rejection)}
     except ValueError as error:

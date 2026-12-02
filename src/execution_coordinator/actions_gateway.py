@@ -2,16 +2,20 @@ from __future__ import annotations
 
 import json
 import time
-from typing import Callable
+from http.client import HTTPException
+from typing import Callable, TypeVar
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 from .engine import CoordinationError
-from .github_state import GitHubApiError
+from .github_state import GitHubApiError, StateStoreError
 from .model import MutationResult
 from .mutate import REJECTION_ANNOTATION_TITLE
-from .snapshot import parse_issue_body
+from .snapshot import SnapshotError, parse_issue_body
+
+
+_Observation = TypeVar("_Observation")
 
 
 class MutationRunRejected(CoordinationError):
@@ -129,11 +133,52 @@ class ActionsMutationGateway:
             raise MutationOutcomeUnknown("dispatch did not return a workflow run id")
         return run_id
 
-    def _wait_for_conclusion(self, run_id: int) -> str:
-        deadline = self._monotonic() + self._timeout
+    def _observe(
+        self,
+        read: Callable[[], _Observation],
+        *,
+        deadline: float,
+        run_id: int,
+        phase: str,
+    ) -> _Observation:
+        """Retry only read-side 404 within the existing observation budget.
+
+        Once dispatch is accepted, a read failure says nothing about whether
+        the mutation committed. Never dispatch again from this path. An
+        authority-identity failure or other HTTP error is not retried.
+        """
+        while True:
+            try:
+                return read()
+            except GitHubApiError as exc:
+                cause = exc.__cause__
+                remaining = deadline - self._monotonic()
+                if (
+                    isinstance(exc, StateStoreError)
+                    or not isinstance(cause, HTTPError)
+                    or cause.code != 404
+                    or remaining <= 0
+                ):
+                    raise MutationOutcomeUnknown(
+                        f"run {run_id} {phase} unavailable: {exc}"
+                    ) from exc
+                self._sleep(min(self._poll_interval, remaining))
+            except (OSError, HTTPException) as exc:
+                # Socket/read failures may escape urllib's URLError wrapper.
+                # Once dispatched, their outcome is ambiguous, never replay.
+                raise MutationOutcomeUnknown(
+                    f"run {run_id} {phase} transport failure: {type(exc).__name__}"
+                ) from exc
+
+    def _wait_for_conclusion(self, run_id: int, *, deadline: float) -> str:
         url = f"{self._repo_url}/actions/runs/{run_id}"
         while True:
-            run = self._request("GET", url)
+            run = self._observe(
+                lambda: self._request("GET", url),
+                deadline=deadline,
+                run_id=run_id,
+                phase="workflow observation",
+            )
             if not isinstance(run, dict) or run.get("id") != run_id:
                 raise MutationOutcomeUnknown(f"run {run_id} readback did not match")
             if run.get("status") == "completed":
@@ -143,7 +188,7 @@ class ActionsMutationGateway:
                 raise MutationOutcomeUnknown(
                     f"run {run_id} did not complete within {self._timeout:.0f}s"
                 )
-            self._sleep(self._poll_interval)
+            self._sleep(min(self._poll_interval, max(0.0, deadline - self._monotonic())))
 
     def _rejection_reason(self, run_id: int) -> tuple[str, str] | None:
         """Best-effort read of the typed rejection annotation of a failed run.
@@ -171,7 +216,7 @@ class ActionsMutationGateway:
                     message = record.get("message")
                     if isinstance(error_class, str) and isinstance(message, str):
                         return error_class, message
-        except (GitHubApiError, ValueError, AttributeError, TypeError):
+        except (GitHubApiError, OSError, HTTPException, ValueError, AttributeError, TypeError):
             return None
         return None
 
@@ -184,8 +229,19 @@ class ActionsMutationGateway:
     ) -> MutationResult:
         run_id = self._dispatch(operation, payload, idempotency_key)
         self.last_run_id = run_id
-        conclusion = self._wait_for_conclusion(run_id)
-        state = parse_issue_body(self._state_reader())
+        deadline = self._monotonic() + self._timeout
+        conclusion = self._wait_for_conclusion(run_id, deadline=deadline)
+        try:
+            state = parse_issue_body(self._observe(
+                self._state_reader,
+                deadline=deadline,
+                run_id=run_id,
+                phase="authoritative snapshot readback",
+            ))
+        except SnapshotError as exc:
+            raise MutationOutcomeUnknown(
+                f"run {run_id} authoritative snapshot could not be validated"
+            ) from exc
         record = state.idempotency.get(idempotency_key)
         if conclusion != "success":
             if record is not None:
@@ -206,6 +262,28 @@ class ActionsMutationGateway:
         if record is None:
             raise MutationOutcomeUnknown(
                 f"run {run_id} succeeded but no idempotency record was committed"
+            )
+        # A successful serialized run has checked the request fingerprint
+        # and verified actor. Independently fence the explicit claim tuple
+        # and terminal release evidence at readback; a key alone is not enough.
+        if "claim_id" in payload and (
+            record.claim_id != payload["claim_id"]
+            or record.generation != payload.get("generation")
+        ):
+            raise MutationOutcomeUnknown(
+                f"run {run_id} committed record did not match requested claim authority"
+            )
+        if operation in ("release", "chat_release") and (
+            record.claim_id in state.claims
+            or not any(
+                event.kind == "RELEASED"
+                and event.claim_id == record.claim_id
+                and event.generation == record.generation
+                for event in record.events
+            )
+        ):
+            raise MutationOutcomeUnknown(
+                f"run {run_id} committed record did not prove release"
             )
         return MutationResult(
             state=state,
