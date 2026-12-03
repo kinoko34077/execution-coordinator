@@ -23,7 +23,7 @@ from execution_coordinator.execution_request import (
 )
 from execution_coordinator.agent import AgentSession
 from execution_coordinator.engine import StaleGeneration
-from execution_coordinator.model import Role
+from execution_coordinator.model import GENERATION_BOUND_CLAIM, Role
 from execution_coordinator.query import get_state
 from test_bootstrap_pickup import NOW, TASK_BODY, _control, _doc, _Reader, _Store, _Gateway
 
@@ -156,7 +156,7 @@ def main(devflow_path: str) -> None:
         except (SelectionChanged, InvalidMessage, StaleGeneration) as exc:
             error = str(exc)
         if mode == "normal":
-            assert error is None and gateway.calls == ["claim", "acknowledge"]
+            assert error is None and gateway.calls == [GENERATION_BOUND_CLAIM, "acknowledge"]
             assert request.authority.task == task and request.bootstrap.base_sha == head
             assert get_state(store).claims[session.claim_id].base_sha == head
         elif mode == "terminal_before_claim":
@@ -164,13 +164,13 @@ def main(devflow_path: str) -> None:
             assert get_state(store).claims == {}
         elif mode == "stale_original":
             assert error == "claim generation precondition no longer matches"
-            assert gateway.calls == ["claim"] and get_state(store).claims == {}
+            assert gateway.calls == [GENERATION_BOUND_CLAIM] and get_state(store).claims == {}
             assert get_state(store).generations[task+"|implementer"] == 1
         else:
             expected = ("IMPLEMENTATION_CANCELLATION_OBSERVED" if mode == "cancel_after_ack"
                         else "IMPLEMENTATION_HEAD_CHANGED" if mode == "head_after_ack"
                         else "exact source no longer pending or bound")
-            assert error == expected and gateway.calls == ["claim", "acknowledge", "release"]
+            assert error == expected and gateway.calls == [GENERATION_BOUND_CLAIM, "acknowledge", "release"]
             assert get_state(store).claims == {}
         print(json.dumps({"mode": mode, "result": "PASS", "fixture_mutations": gateway.calls,
                           "fixture_reads": len(calls), "error": error}), flush=True)
