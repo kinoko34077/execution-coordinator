@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import time
 from dataclasses import dataclass, field
+from datetime import datetime
 from http.client import HTTPException
 from typing import Callable, TypeVar
 from urllib.error import HTTPError, URLError
@@ -11,7 +12,10 @@ from urllib.request import Request, urlopen
 
 from .engine import CoordinationError
 from .github_state import GitHubApiError, StateStoreError
-from .model import GENERATION_BOUND_CLAIM, IdempotencyRecord, MutationResult, Role
+from .model import (
+    GENERATION_BOUND_CLAIM, CoordinatorState, ExecutionState, IdempotencyRecord,
+    MutationResult, Role,
+)
 from .mutate import (
     CLAIM_REPLAY_ANNOTATION_TITLE, REJECTION_ANNOTATION_TITLE, claim_replay_evidence,
     validate_generation_bound_operation, _apply_to_state,
@@ -45,6 +49,18 @@ class MutationOutcomeUnknown(RuntimeError):
 
 
 @dataclass(frozen=True, slots=True)
+class ClaimLifecycleObservation:
+    """One historical snapshot read, not proof of current usable authority."""
+
+    observed_boundary_generation: int
+    observed_claim_state: str | None
+    observed_lease_until: datetime | None
+    acknowledge_record_status: str
+    release_record_status: str
+    non_authorizing: bool = field(default=True, init=False)
+
+
+@dataclass(frozen=True, slots=True)
 class ClaimRecoveryObservation:
     """Historical record observation, never live authority or retry permission."""
 
@@ -52,6 +68,7 @@ class ClaimRecoveryObservation:
     record_generation: int
     observed_run_id: int | None
     run_replayed: bool | None
+    lifecycle: ClaimLifecycleObservation | None = None
     non_authorizing: bool = field(default=True, init=False)
 
 
@@ -292,9 +309,80 @@ class ActionsMutationGateway:
                 return replayed
         raise unknown()
 
+    @staticmethod
+    def _observe_claim_lifecycle(
+        state: CoordinatorState, *, payload: dict[str, object],
+        claim_record: IdempotencyRecord, observed_boundary_generation: int,
+        lifecycle_keys: tuple[str, str],
+    ) -> ClaimLifecycleObservation:
+        """Inspect related retained records in the same validated snapshot."""
+        claim_id, generation = claim_record.claim_id, claim_record.generation
+        current = state.claims.get(claim_id)
+
+        def unknown() -> MutationOutcomeUnknown:
+            return MutationOutcomeUnknown("claim lifecycle evidence inconsistent")
+
+        if current is not None and (
+            current.generation != generation or current.task != payload["task"]
+            or current.role is not Role.IMPLEMENTER
+            or current.worker_id != payload["worker_id"]
+            or current.base_sha != payload["base_sha"]
+            or current.branch != payload.get("branch")
+            or current.conflict_keys != tuple(sorted(set(
+                str(key) for key in payload.get("conflict_keys", []))))
+            or current.claim_source != "internal" or current.pickup_actor_id is not None
+            or observed_boundary_generation != generation
+        ):
+            raise unknown()
+
+        statuses = []
+        for operation, key in zip(("acknowledge", "release"), lifecycle_keys):
+            record = state.idempotency.get(key)
+            if record is None:
+                # Bounded record eviction means absence never proves non-commit.
+                statuses.append("NOT_OBSERVED")
+                continue
+            if (record.claim_id != claim_id or type(record.generation) is not int
+                    or record.generation != generation):
+                raise unknown()
+            if operation == "acknowledge":
+                if record.events or (current is not None
+                                     and current.state is ExecutionState.CLAIMED):
+                    raise unknown()
+            else:
+                if len(record.events) != 1 or current is not None:
+                    raise unknown()
+                event = record.events[0]
+                if (event.kind != "RELEASED" or event.claim_id != claim_id
+                        or event.task != payload["task"] or event.role is not Role.IMPLEMENTER
+                        or type(event.generation) is not int or event.generation != generation
+                        or event.reason is not None):
+                    raise unknown()
+            try:
+                # Existing pure engine fingerprint/replay check. A retained
+                # key is mandatory; no save, mutation dispatch or reconstruction.
+                replay = _apply_to_state(
+                    state, operation=operation,
+                    payload={"claim_id": claim_id, "generation": generation},
+                    idempotency_key=key, now=claim_record.events[0].at,
+                )
+            except (ValueError, TypeError, CoordinationError) as exc:
+                raise unknown() from exc
+            if replay.replayed is not True or replay.state is not state:
+                raise unknown()
+            statuses.append("MATCHED_RETAINED_RECORD")
+
+        return ClaimLifecycleObservation(
+            observed_boundary_generation,
+            current.state.value if current is not None else None,
+            current.lease_until if current is not None else None,
+            statuses[0], statuses[1],
+        )
+
     def observe_generation_bound_claim(
         self, *, payload: dict[str, object], idempotency_key: str,
         run_id: int | None = None,
+        lifecycle_keys: tuple[str, str] | None = None,
     ) -> ClaimRecoveryObservation:
         """Read the original attempt's retained record and optional run notice.
 
@@ -302,13 +390,21 @@ class ActionsMutationGateway:
         payload/key and (if known) the dispatch's own run ID. No search for a
         missing run, no POST, no local session reconstruction, no state write.
         A matching historical record is not proof of live ownership, external
-        effects, source freshness, or permission to retry/release.
+        effects, source freshness, or permission to retry/release. When the
+        caller supplies its original ACK/release keys, correlate their retained
+        records and current Claim in this same snapshot, without new reads.
         """
         if (type(payload) is not dict or type(idempotency_key) is not str
                 or not idempotency_key.strip()
                 or (run_id is not None and (type(run_id) is not int or run_id < 1))):
             raise ValueError("invalid generation-bound claim observation input")
         validate_generation_bound_operation(GENERATION_BOUND_CLAIM, payload)
+        if lifecycle_keys is not None and (
+            type(lifecycle_keys) is not tuple or len(lifecycle_keys) != 2
+            or any(type(key) is not str or not key.strip() for key in lifecycle_keys)
+            or len({idempotency_key, *lifecycle_keys}) != 3
+        ):
+            raise ValueError("invalid claim lifecycle observation keys")
         deadline = self._monotonic() + self._timeout
         if run_id is not None and self._wait_for_conclusion(
             run_id, deadline=deadline, require_initial_attempt=True,
@@ -356,8 +452,13 @@ class ActionsMutationGateway:
         run_replayed = self._claim_replayed(
             run_id, deadline=deadline, idempotency_key=idempotency_key, record=record,
         ) if run_id is not None else None
+        lifecycle = self._observe_claim_lifecycle(
+            state, payload=payload, claim_record=record,
+            observed_boundary_generation=state.generations[boundary],
+            lifecycle_keys=lifecycle_keys,
+        ) if lifecycle_keys is not None else None
         return ClaimRecoveryObservation(
-            record.claim_id, generation, run_id, run_replayed,
+            record.claim_id, generation, run_id, run_replayed, lifecycle,
         )
 
     def mutate(

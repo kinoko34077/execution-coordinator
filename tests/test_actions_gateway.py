@@ -216,6 +216,94 @@ class ActionsMutationGatewayTests(unittest.TestCase):
             payload=payload, idempotency_key=key, run_id=run_id,
         )
 
+    def _recover_lifecycle(self, gateway):
+        return gateway.observe_generation_bound_claim(
+            payload={"task": "owner/repo#1", "role": "implementer",
+                     "worker_id": "w1", "base_sha": "a" * 40,
+                     "expected_previous_generation": 0},
+            idempotency_key="exact:claim", lifecycle_keys=("exact:ack", "exact:release"),
+        ).lifecycle
+
+    def test_lifecycle_uses_one_snapshot_and_distinguishes_retained_records(self):
+        fake = _FakeActions(pending_polls=0)
+        gateway = _gateway(fake)
+        original = self._exact_claim(fake, gateway)
+        payload = {"claim_id": original.claim_id, "generation": original.generation}
+        fake.requests.clear()
+        for operation, key, expected_state, expected_ack, expected_release in (
+            (None, None, "CLAIMED", "NOT_OBSERVED", "NOT_OBSERVED"),
+            ("acknowledge", "exact:ack", "RUNNING", "MATCHED_RETAINED_RECORD", "NOT_OBSERVED"),
+            ("release", "exact:release", None, "MATCHED_RETAINED_RECORD", "MATCHED_RETAINED_RECORD"),
+        ):
+            if operation:
+                apply_mutation(fake.store, operation=operation, payload=payload,
+                               idempotency_key=key, now=NOW)
+            before, reads = fake.store.body, fake.state_reads
+            observed = self._recover_lifecycle(gateway)
+            self.assertEqual(1, fake.state_reads - reads)
+            self.assertEqual(expected_state, observed.observed_claim_state)
+            self.assertEqual(expected_ack, observed.acknowledge_record_status)
+            self.assertEqual(expected_release, observed.release_record_status)
+            self.assertEqual(1, observed.observed_boundary_generation)
+            self.assertEqual(expected_state is None, observed.observed_lease_until is None)
+            self.assertTrue(observed.non_authorizing)
+            self.assertEqual(before, fake.store.body)
+        # A newer generation must not be misidentified as this historical one.
+        apply_mutation(fake.store, operation="claim",
+                       payload={"task": "owner/repo#1", "role": "implementer", "worker_id": "new"},
+                       idempotency_key="new:claim", now=NOW)
+        state = parse_issue_body(fake.store.body)
+        records = dict(state.idempotency)
+        del records["exact:ack"]
+        fake.store.body = render_issue_body("# state", state.with_maps(idempotency=records))
+        observed = self._recover_lifecycle(gateway)
+        self.assertEqual(2, observed.observed_boundary_generation)
+        self.assertIsNone(observed.observed_claim_state)
+        self.assertEqual("NOT_OBSERVED", observed.acknowledge_record_status)
+        self.assertEqual("MATCHED_RETAINED_RECORD", observed.release_record_status)
+        self.assertEqual([], fake.requests)
+
+    def test_lifecycle_rejects_corrupt_retained_followup_and_current_claim(self):
+        fake = _FakeActions(pending_polls=0)
+        gateway = _gateway(fake)
+        original = self._exact_claim(fake, gateway)
+        payload = {"claim_id": original.claim_id, "generation": original.generation}
+        apply_mutation(fake.store, operation="acknowledge", payload=payload,
+                       idempotency_key="exact:ack", now=NOW)
+        state = parse_issue_body(fake.store.body)
+        ack = state.idempotency["exact:ack"]
+        claim = state.claims[original.claim_id]
+        fake.requests.clear()
+        for record in (replace(ack, fingerprint="x"), replace(ack, generation=True),
+                       replace(ack, claim_id="wrong"),
+                       replace(ack, events=state.idempotency["exact:claim"].events)):
+            records = dict(state.idempotency, **{"exact:ack": record})
+            fake.store.body = render_issue_body("# state", state.with_maps(idempotency=records))
+            before = fake.store.body
+            with self.subTest(record=record), self.assertRaises(MutationOutcomeUnknown):
+                self._recover_lifecycle(gateway)
+            self.assertEqual(before, fake.store.body)
+        for changed in (replace(claim, worker_id="other"),
+                        replace(claim, base_sha="b"*40)):
+            fake.store.body = render_issue_body("# state", state.with_maps(
+                claims={original.claim_id: changed}))
+            before = fake.store.body
+            with self.subTest(changed=changed), self.assertRaises(MutationOutcomeUnknown):
+                self._recover_lifecycle(gateway)
+            self.assertEqual(before, fake.store.body)
+        fake.store.body = render_issue_body("# state", state)
+        apply_mutation(fake.store, operation="release", payload=payload,
+                       idempotency_key="exact:release", now=NOW)
+        state = parse_issue_body(fake.store.body)
+        release = state.idempotency["exact:release"]
+        for record in (replace(release, fingerprint="x"), replace(release, events=()),
+                       replace(release, events=(replace(release.events[0], generation=True),))):
+            records = dict(state.idempotency, **{"exact:release": record})
+            fake.store.body = render_issue_body("# state", state.with_maps(idempotency=records))
+            with self.subTest(record=record), self.assertRaises(MutationOutcomeUnknown):
+                self._recover_lifecycle(gateway)
+        self.assertEqual([], fake.requests)
+
     def test_recovery_observes_historical_record_even_after_release(self):
         fake = _FakeActions(pending_polls=0)
         gateway = _gateway(fake)

@@ -11,7 +11,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Protocol
 
-from .actions_gateway import ClaimRecoveryObservation
+from .actions_gateway import ClaimLifecycleObservation, ClaimRecoveryObservation
 from .model import GENERATION_BOUND_CLAIM
 from .mutate import validate_generation_bound_operation
 
@@ -114,6 +114,7 @@ class ClaimRecoveryReader(Protocol):
     def observe_generation_bound_claim(
         self, *, payload: dict[str, object], idempotency_key: str,
         run_id: int | None = None,
+        lifecycle_keys: tuple[str, str] | None = None,
     ) -> ClaimRecoveryObservation: ...
 
 
@@ -135,7 +136,8 @@ def observe_exact_claim_recovery(
     """Correlate the captured original, historical source, retained record and run.
 
     The independently authorized caller supplies its actual retained attempt,
-    canonical devflow history callback, and known run ID if available. No
+    canonical devflow history callback, and the original Claim run ID if
+    known (never a later ACK/release run or an inferred last run). No
     fallback to current candidates, no search, no mutation, no live ownership.
     """
     if not isinstance(attempt, ExactClaimAttempt):
@@ -162,12 +164,16 @@ def observe_exact_claim_recovery(
         or row["expected_previous_generation"] != payload["expected_previous_generation"]
     ):
         raise ValueError("historical source does not match original claim attempt")
+    _, acknowledge_key, release_key = exact_claim_keys(binding)
     retained = reader.observe_generation_bound_claim(
         payload=payload, idempotency_key=attempt.idempotency_key, run_id=run_id,
+        lifecycle_keys=(acknowledge_key, release_key),
     )
     if (
         not isinstance(retained, ClaimRecoveryObservation)
         or retained.non_authorizing is not True
+        or not isinstance(retained.lifecycle, ClaimLifecycleObservation)
+        or retained.lifecycle.non_authorizing is not True
         or type(retained.record_generation) is not int
         or retained.record_generation != row["expected_previous_generation"] + 1
         or retained.observed_run_id != run_id
