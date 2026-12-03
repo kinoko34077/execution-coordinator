@@ -224,12 +224,14 @@ class AgentSession:
                 f"{operation} response retained the terminal claim"
             )
 
-    def claim(self, *, idempotency_key: str) -> MutationResult:
+    def claim(
+        self, *, idempotency_key: str,
+        before_dispatch: Callable[[dict[str, object]], None] | None = None,
+    ) -> MutationResult:
         self._ensure_claimable()
-        result = self._gateway.mutate(
-            operation=(GENERATION_BOUND_CLAIM if self._expected_previous_generation is not None
-                       else "chat_claim" if self._source_comment_id is not None else "claim"),
-            payload={
+        operation = (GENERATION_BOUND_CLAIM if self._expected_previous_generation is not None
+                       else "chat_claim" if self._source_comment_id is not None else "claim")
+        payload = {
                 **({"source_comment_id": self._source_comment_id} if self._source_comment_id is not None else {}),
                 "task": self._task,
                 "role": self._role.value,
@@ -239,8 +241,14 @@ class AgentSession:
                 "branch": self._branch,
                 **({"expected_previous_generation": self._expected_previous_generation}
                    if self._expected_previous_generation is not None else {}),
-            },
-            idempotency_key=idempotency_key,
+            }
+        if before_dispatch is not None:
+            if operation != GENERATION_BOUND_CLAIM:
+                raise ValueError("claim capture requires generation-bound operation")
+            # Copy the only mutable member; an observer cannot rewrite input.
+            before_dispatch({**payload, "conflict_keys": list(self._conflict_keys)})
+        result = self._gateway.mutate(
+            operation=operation, payload=payload, idempotency_key=idempotency_key,
         )
         try:
             claim_id, generation = self._require_authority(result)
