@@ -18,7 +18,7 @@ from execution_coordinator.engine import CoordinationError
 from execution_coordinator.model import GENERATION_BOUND_CLAIM, CoordinatorState, ExecutionState, Role
 from execution_coordinator.query import get_state
 from execution_coordinator.ranking import candidate_fingerprint
-from execution_coordinator.snapshot import render_issue_body
+from execution_coordinator.snapshot import SnapshotError, parse_issue_body, render_issue_body
 from test_bootstrap_pickup import NOW, _control, _gather, _Store, _Gateway
 
 
@@ -369,6 +369,7 @@ class ExactLifecycleTests(unittest.TestCase):
             {"worker_id": "claude:other"},
             {"base_sha": "b"*40},
             {"claim_source": "github_comment", "pickup_actor_id": 79015263},
+            {"pickup_actor_id": 79015263},
             {"state": ExecutionState.WAITING},
             {"lease_until": NOW},
             {"role": Role.REVIEWER},
@@ -378,7 +379,8 @@ class ExactLifecycleTests(unittest.TestCase):
         ):
             with self.subTest(changed=changed):
                 self.setUp()
-                def changed_state(reader):
+                def changed_state(reader, *, require_persisted_snapshot=False):
+                    self.assertTrue(require_persisted_snapshot)
                     state = get_state(self.store)
                     original = next(iter(state.claims.values()))
                     return state.with_maps(claims={
@@ -409,6 +411,45 @@ class ExactLifecycleTests(unittest.TestCase):
         with self.assertRaisesRegex(SelectionChanged, "expired before claim"):
             self.execute(clock=clock)
         self.assertEqual([], self.gateway.calls)
+
+    def test_exact_lifecycle_refuses_coerced_snapshot_in_both_postack_paths(self):
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel):
+                self.setUp()
+                reader = Mock(spec=["load_body"])
+
+                def read_malformed():
+                    body = self.store.body
+                    original = '"owner/repo#8|implementer": 1'
+                    self.assertIn(original, body)
+                    malformed = body.replace(original, '"owner/repo#8|implementer": "1"')
+                    self.assertEqual(parse_issue_body(body), parse_issue_body(malformed))
+                    return malformed
+
+                reader.load_body.side_effect = read_malformed
+                if cancel:
+                    self.observe.side_effect = [self.row, ValueError("cancelled")]
+                with self.assertRaises(ValueError if cancel else SnapshotError) as error:
+                    self.execute(state_reader=reader)
+                self.assertIn("recovery unconfirmed: SnapshotError", str(error.exception.__notes__))
+                self.assertEqual([GENERATION_BOUND_CLAIM, "acknowledge"], self.gateway.calls)
+                self.assertEqual(1, len(get_state(self.store).claims))
+
+    def test_exact_lifecycle_refuses_noninternal_claim_observation(self):
+        reader = Mock(spec=["load_body"])
+
+        def read_other_origin():
+            state = get_state(self.store)
+            original = next(iter(state.claims.values()))
+            other = replace(original, claim_source="github_comment", pickup_actor_id=79015263)
+            return render_issue_body("# state", state.with_maps(claims={original.claim_id: other}))
+
+        reader.load_body.side_effect = read_other_origin
+        with self.assertRaisesRegex(ValueError, "current claim does not match") as error:
+            self.execute(state_reader=reader)
+        self.assertIn("current authority not confirmed", str(error.exception.__notes__))
+        self.assertEqual([GENERATION_BOUND_CLAIM, "acknowledge"], self.gateway.calls)
+        self.assertEqual(1, len(get_state(self.store).claims))
 
     def test_unreadable_recovery_state_no_release(self):
         reader = Mock()
