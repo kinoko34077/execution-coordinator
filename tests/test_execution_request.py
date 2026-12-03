@@ -351,7 +351,10 @@ class ExactExecutionBindingTests(unittest.TestCase):
     def test_wrong_claim_identity_or_state_refused(self):
         for changes in ({"base_sha": None}, {"base_sha": "b"*40},
                         {"worker_id": "worker-b"}, {"task": "owner/repo#2"},
-                        {"role": Role.REVIEWER}, {"state": ExecutionState.WAITING}):
+                        {"role": Role.REVIEWER}, {"state": ExecutionState.WAITING},
+                        {"claim_source": "legacy"},
+                        {"claim_source": "github_comment", "pickup_actor_id": 79015263},
+                        {"pickup_actor_id": 79015263}):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 self.validate(state=self.running.with_maps(claims={
                     self.current.claim_id: replace(self.current, **changes)}))
