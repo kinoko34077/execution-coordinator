@@ -565,7 +565,7 @@ def execute_exact_selection(
         if row["expected_previous_generation"] != original_generation:
             raise SelectionChanged("original generation changed after claim")
         checkout = read_checkout_head()
-        current = get_state(state_reader)
+        current = get_state(state_reader, require_persisted_snapshot=True)
         now = clock()
         request = build_execution_request(
             match, ClaimAuthority(claim_id, generation, task, Role.IMPLEMENTER, worker),
@@ -581,12 +581,13 @@ def execute_exact_selection(
         # established generation and lease checks are repeated by the engine.
         # No actor-bound chat claim is released through the internal path.
         try:
-            current = get_state(state_reader).claims.get(claim_id)
+            current = get_state(state_reader, require_persisted_snapshot=True).claims.get(claim_id)
             now = clock()
             if (current is None or current.generation != generation
                     or current.claim_id != claim_id or current.task != task
                     or current.role is not Role.IMPLEMENTER or current.worker_id != worker
                     or current.base_sha != head or current.claim_source != "internal"
+                    or current.pickup_actor_id is not None
                     or current.state is not ExecutionState.RUNNING or current.lease_until <= now):
                 error.add_note("exact recovery not attempted: current authority not confirmed")
             else:

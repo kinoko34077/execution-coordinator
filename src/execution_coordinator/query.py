@@ -204,14 +204,18 @@ def project_claimability(
     return tuple(projected)
 
 
-def get_state(store: StateReader) -> CoordinatorState:
-    """Load and validate the current execution-coordination snapshot.
+def get_state(
+    store: StateReader, *, require_persisted_snapshot: bool = False,
+) -> CoordinatorState:
+    """Read state only, optionally requiring explicit persisted generation data.
 
-    This compatibility path remains intentionally read-only and returns only
-    runtime authority state, without transport-source metadata.
+    This body-only observation carries no source freshness metadata. Call
+    get_state_result for the producer's metadata-bearing evidence contract.
     """
 
-    return parse_issue_body(store.load_body())
+    return parse_issue_body(
+        store.load_body(), require_persisted_snapshot=require_persisted_snapshot,
+    )
 
 
 def get_state_result(
