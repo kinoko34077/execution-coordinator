@@ -44,6 +44,7 @@ class AgentSession:
         base_sha: str | None = None,
         branch: str | None = None,
         source_comment_id: int | None = None,
+        expected_previous_generation: int | None = None,
     ) -> None:
         if not task.strip():
             raise ValueError("task must not be empty")
@@ -57,6 +58,12 @@ class AgentSession:
         self._base_sha = base_sha
         self._branch = branch
         self._source_comment_id = source_comment_id
+        if expected_previous_generation is not None and (
+            type(expected_previous_generation) is not int or expected_previous_generation < 0
+            or self._role is not Role.IMPLEMENTER or source_comment_id is not None
+        ):
+            raise ValueError("generation precondition requires internal implementer claim")
+        self._expected_previous_generation = expected_previous_generation
         self._claim_id: str | None = None
         self._generation: int | None = None
         self._execution_state: ExecutionState | None = None
@@ -229,11 +236,16 @@ class AgentSession:
                 "conflict_keys": list(self._conflict_keys),
                 "base_sha": self._base_sha,
                 "branch": self._branch,
+                **({"expected_previous_generation": self._expected_previous_generation}
+                   if self._expected_previous_generation is not None else {}),
             },
             idempotency_key=idempotency_key,
         )
         try:
             claim_id, generation = self._require_authority(result)
+            if (self._expected_previous_generation is not None
+                    and generation != self._expected_previous_generation + 1):
+                raise AdapterProtocolError("claim response does not match generation precondition")
         except (TypeError, AttributeError, AdapterProtocolError):
             self._fence()
             raise
