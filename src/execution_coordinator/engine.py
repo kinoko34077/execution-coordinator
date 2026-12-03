@@ -153,11 +153,17 @@ def claim(
     lease_minutes: int = DEFAULT_LEASE_MINUTES,
     claim_source: str = "internal",
     pickup_actor_id: int | None = None,
+    expected_previous_generation: int | None = None,
 ) -> MutationResult:
     if claim_source not in ("internal", "github_comment"):
         raise ValueError("invalid claim source")
     if (claim_source == "github_comment") != (type(pickup_actor_id) is int and pickup_actor_id > 0):
         raise ValueError("chat claim requires verified numeric actor ID")
+    if expected_previous_generation is not None and (
+        type(expected_previous_generation) is not int or expected_previous_generation < 0
+        or role is not Role.IMPLEMENTER or claim_source != "internal"
+    ):
+        raise ValueError("generation precondition requires a nonnegative integer and internal implementer claim")
     now = _utc(now)
     keys = tuple(sorted(set(conflict_keys)))
     payload = {
@@ -170,11 +176,18 @@ def claim(
         "lease_minutes": lease_minutes,
         "claim_source": claim_source,
         "pickup_actor_id": pickup_actor_id,
+        **({"expected_previous_generation": expected_previous_generation}
+           if expected_previous_generation is not None else {}),
     }
     fingerprint = _fingerprint("claim", payload)
     replay = _replay_or_none(state, idempotency_key=idempotency_key, fingerprint=fingerprint)
     if replay is not None:
         return replay
+
+    boundary = _boundary(task, role)
+    previous_generation = state.generations.get(boundary, 0)
+    if expected_previous_generation is not None and previous_generation != expected_previous_generation:
+        raise StaleGeneration("claim generation precondition no longer matches")
 
     for active in state.claims.values():
         if active.task == task and active.role == role:
@@ -188,8 +201,7 @@ def claim(
         if set(active.conflict_keys).intersection(keys) and not _roles_compatible(active.role, role):
             raise ClaimConflict(f"conflict key already owned by {active.claim_id}")
 
-    boundary = _boundary(task, role)
-    generation = state.generations.get(boundary, 0) + 1
+    generation = previous_generation + 1
     claim_id = "clm_" + uuid5(
         NAMESPACE_URL,
         f"{task}|{role.value}|{worker_id}|{idempotency_key}|{generation}",
