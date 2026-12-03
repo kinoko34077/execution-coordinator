@@ -252,6 +252,8 @@ def validate_exact_execution_binding(
         or claim.worker_id != authority.worker_id
         or claim.state is not ExecutionState.RUNNING
         or claim.base_sha != expected_head
+        or claim.claim_source != "internal"
+        or claim.pickup_actor_id is not None
     ):
         raise ValueError("current claim does not match exact execution binding")
     return claim
