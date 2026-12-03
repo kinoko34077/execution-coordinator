@@ -161,6 +161,46 @@ class ExactLifecycleTests(unittest.TestCase):
         self.assertEqual(["claim", "acknowledge", "claim"], self.gateway.calls)
         self.assertEqual(1, len(get_state(self.store).claims))
 
+    def test_real_actions_gateway_replay_does_not_return_second_execution(self):
+        from test_actions_gateway import _FakeActions, _gateway
+
+        fake = _FakeActions(pending_polls=0)
+        fake.now = NOW
+        gateway = _gateway(fake)
+        session, request = self.execute(gateway=gateway, state_reader=fake.store)
+        self.assertEqual(request.authority.generation, session.generation)
+        self.assertEqual(1, len(get_state(fake.store).claims))
+        before = fake.store.body
+        fake.run_id = 102
+        with self.assertRaisesRegex(SelectionChanged, "claim replay"):
+            self.execute(gateway=gateway, state_reader=fake.store,
+                         request_id="different:attempt")
+        operations = [
+            payload["inputs"]["operation"] for method, _, payload in fake.requests
+            if method == "POST"
+        ]
+        self.assertEqual(operations, ["claim", "acknowledge", "claim"])
+        self.assertEqual(before, fake.store.body)
+        self.checkout.assert_called_once_with()
+
+    def test_real_actions_gateway_missing_replay_evidence_never_acknowledges(self):
+        from test_actions_gateway import _FakeActions, _gateway
+        from execution_coordinator.actions_gateway import MutationOutcomeUnknown
+
+        fake = _FakeActions(pending_polls=0)
+        fake.now = NOW
+        fake.publish_replay_evidence = False
+        with self.assertRaises(MutationOutcomeUnknown):
+            self.execute(gateway=_gateway(fake), state_reader=fake.store)
+        operations = [
+            payload["inputs"]["operation"] for method, _, payload in fake.requests
+            if method == "POST"
+        ]
+        self.assertEqual(operations, ["claim"])
+        self.checkout.assert_not_called()
+        # Missing proof after a successful write is ambiguous, not no mutation.
+        self.assertEqual(1, len(get_state(fake.store).claims))
+
     def test_same_root_different_attempt_after_release_is_not_reclaimed(self):
         session, _ = self.execute()
         session.release(idempotency_key="fixture:finished")
