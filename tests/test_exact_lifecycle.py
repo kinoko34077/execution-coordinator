@@ -263,6 +263,28 @@ class ExactLifecycleTests(unittest.TestCase):
         self.assertEqual(before, fake.store.body)
         self.checkout.assert_called_once_with()
 
+    def test_real_actions_gateway_lost_claim_dispatch_never_acknowledges(self):
+        from execution_coordinator.actions_gateway import MutationOutcomeUnknown
+        from test_actions_gateway import _FakeActions, _gateway
+
+        class LostDispatch(_FakeActions):
+            def __call__(self, request, timeout):
+                response = super().__call__(request, timeout)
+                if request.get_method() == "POST":
+                    raise TimeoutError("fixture response lost")
+                return response
+
+        fake = LostDispatch(pending_polls=0)
+        with self.assertRaises(MutationOutcomeUnknown):
+            self.execute(gateway=_gateway(fake), state_reader=fake.store)
+        operations = [
+            payload["inputs"]["operation"] for method, _, payload in fake.requests
+            if method == "POST"
+        ]
+        self.assertEqual([GENERATION_BOUND_CLAIM], operations)
+        self.assertEqual(1, len(get_state(fake.store).claims))
+        self.checkout.assert_not_called()
+
     def test_real_actions_gateway_missing_replay_evidence_never_acknowledges(self):
         from test_actions_gateway import _FakeActions, _gateway
         from execution_coordinator.actions_gateway import MutationOutcomeUnknown
