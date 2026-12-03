@@ -21,6 +21,8 @@ from execution_coordinator.capability import (
 from execution_coordinator.execution_request import (
     BOOTSTRAP_CONTEXT_SCHEMA_VERSION, BootstrapContext,
 )
+from execution_coordinator.agent import AgentSession
+from execution_coordinator.engine import StaleGeneration
 from execution_coordinator.model import Role
 from execution_coordinator.query import get_state
 from test_bootstrap_pickup import NOW, TASK_BODY, _control, _doc, _Reader, _Store, _Gateway
@@ -76,9 +78,16 @@ def main(devflow_path: str) -> None:
     }
 
     for mode in ("normal", "terminal_before_claim", "cancel_after_ack", "head_after_ack",
-                 "result_after_ack", "blocked_after_ack"):
+                 "result_after_ack", "blocked_after_ack", "stale_original"):
         store, calls = _Store(), []
         gateway = _Gateway(store)
+        if mode == "stale_original":
+            # Another legitimate claim advanced the persisted implementer
+            # generation since this root was composed; the task is free again.
+            intervening = AgentSession(_Gateway(store), task=task, role=Role.IMPLEMENTER,
+                                       worker_id="codex:intervening", base_sha=head)
+            intervening.claim(idempotency_key="fixture:intervening:claim")
+            intervening.release(idempotency_key="fixture:intervening:release")
         comments, remote_head = [root], head
         if mode == "terminal_before_claim":
             comments.append(comment(12, terminal))
@@ -144,7 +153,7 @@ def main(devflow_path: str) -> None:
                 state_reader=store, read_checkout_head=lambda: head, clock=lambda: NOW,
                 request_id="fixture:request",
             )
-        except (SelectionChanged, InvalidMessage) as exc:
+        except (SelectionChanged, InvalidMessage, StaleGeneration) as exc:
             error = str(exc)
         if mode == "normal":
             assert error is None and gateway.calls == ["claim", "acknowledge"]
@@ -153,6 +162,10 @@ def main(devflow_path: str) -> None:
         elif mode == "terminal_before_claim":
             assert error == "exact source no longer pending or bound" and gateway.calls == []
             assert get_state(store).claims == {}
+        elif mode == "stale_original":
+            assert error == "claim generation precondition no longer matches"
+            assert gateway.calls == ["claim"] and get_state(store).claims == {}
+            assert get_state(store).generations[task+"|implementer"] == 1
         else:
             expected = ("IMPLEMENTATION_CANCELLATION_OBSERVED" if mode == "cancel_after_ack"
                         else "IMPLEMENTATION_HEAD_CHANGED" if mode == "head_after_ack"
