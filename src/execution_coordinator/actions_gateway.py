@@ -254,7 +254,10 @@ class ActionsMutationGateway:
         job_id = job.get("id")
         if (type(job_id) is not int or job_id < 1
                 or type(job.get("run_id")) is not int or job["run_id"] != run_id
-                or type(job.get("run_attempt")) is not int or job["run_attempt"] != 1
+                # The attempt-specific endpoint supplies the scope. The
+                # documented job representation may omit run_attempt.
+                or ("run_attempt" in job and
+                    (type(job["run_attempt"]) is not int or job["run_attempt"] != 1))
                 or job.get("name") != "mutate" or job.get("status") != "completed"
                 or job.get("conclusion") != "success"
                 or job.get("check_run_url") != f"{self._repo_url}/check-runs/{job_id}"):
