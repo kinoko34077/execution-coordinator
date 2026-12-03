@@ -275,18 +275,63 @@ def _marker_bounds(body: str) -> tuple[int, int] | None:
     return begin, end
 
 
-def parse_issue_body(body: str) -> CoordinatorState:
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise SnapshotError("snapshot contains duplicate JSON keys")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(value: str) -> Any:
+    raise SnapshotError("snapshot contains a non-finite JSON constant")
+
+
+def _validate_persisted_generation_data(data: object) -> None:
+    # Before the legacy decoder can coerce booleans, strings or floats.
+    if not isinstance(data, dict) or type(data.get("schema_version")) is not int:
+        raise SnapshotError("persisted snapshot requires an integer schema version")
+    generations = data.get("generations")
+    if not isinstance(generations, dict) or any(
+        type(value) is not int or value < 0 for value in generations.values()
+    ):
+        raise SnapshotError("persisted generations must be non-negative integers")
+    claims = data.get("claims")
+    if not isinstance(claims, dict) or any(
+        not isinstance(claim, dict)
+        or type(claim.get("generation")) is not int
+        or claim["generation"] < 1
+        for claim in claims.values()
+    ):
+        raise SnapshotError("persisted claim generations must be positive integers")
+
+
+def parse_issue_body(
+    body: str, *, require_persisted_snapshot: bool = False,
+) -> CoordinatorState:
+    """Decode the existing snapshot; opt in to strict persisted generation evidence."""
     bounds = _marker_bounds(body)
     if bounds is None:
+        if require_persisted_snapshot:
+            raise SnapshotError("persisted snapshot marker pair is required")
         return CoordinatorState.empty()
     begin, end = bounds
     payload = body[begin + len(BEGIN_MARKER):end].strip()
     if not payload:
         raise SnapshotError("snapshot payload is empty")
     try:
-        data = json.loads(payload)
+        if require_persisted_snapshot:
+            data = json.loads(
+                payload, object_pairs_hook=_unique_json_object,
+                parse_constant=_reject_json_constant,
+            )
+        else:
+            data = json.loads(payload)
     except json.JSONDecodeError as exc:
         raise SnapshotError("snapshot payload is not valid JSON") from exc
+    if require_persisted_snapshot:
+        _validate_persisted_generation_data(data)
     return state_from_data(data)
 
 
