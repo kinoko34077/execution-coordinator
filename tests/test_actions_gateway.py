@@ -14,7 +14,7 @@ from execution_coordinator.actions_gateway import (
 from execution_coordinator.agent import AgentSession
 from execution_coordinator.engine import CoordinationError
 from execution_coordinator.github_state import GitHubApiError, StateStoreError
-from execution_coordinator.model import CoordinatorState, Role
+from execution_coordinator.model import GENERATION_BOUND_CLAIM, CoordinatorState, Role
 from execution_coordinator.mutate import (
     CLAIM_REPLAY_ANNOTATION_TITLE,
     REJECTION_ANNOTATION_TITLE,
@@ -113,8 +113,7 @@ class _FakeActions:
                         now=self.now,
                     )
                     self.replay_annotations = []
-                    if (self.publish_replay_evidence and inputs["operation"] == "claim"
-                            and payload.get("expected_previous_generation") is not None):
+                    if self.publish_replay_evidence and inputs["operation"] == GENERATION_BOUND_CLAIM:
                         annotation = {
                             "title": CLAIM_REPLAY_ANNOTATION_TITLE,
                             "annotation_level": "notice",
@@ -198,12 +197,20 @@ class ActionsMutationGatewayTests(unittest.TestCase):
 
     def _exact_claim(self, fake):
         return _gateway(fake).mutate(
-            operation="claim",
+            operation=GENERATION_BOUND_CLAIM,
             payload={"task": "owner/repo#1", "role": "implementer",
                      "worker_id": "w1", "base_sha": "a" * 40,
                      "expected_previous_generation": 0},
             idempotency_key="exact:claim",
         )
+
+    def test_generation_bound_client_rejects_legacy_operation_before_dispatch(self):
+        fake = _FakeActions()
+        with self.assertRaises(ValueError):
+            _gateway(fake).mutate(operation="claim",
+                                  payload={"expected_previous_generation": 0},
+                                  idempotency_key="bad")
+        self.assertEqual([], fake.requests)
 
     def test_exact_claim_preserves_serialized_replayed_result(self):
         fake = _FakeActions()
