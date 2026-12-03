@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import unittest
+from dataclasses import replace
 from http.client import IncompleteRead
 from urllib.error import HTTPError, URLError
 from datetime import datetime, timezone
@@ -204,6 +205,109 @@ class ActionsMutationGatewayTests(unittest.TestCase):
                      "expected_previous_generation": 0},
             idempotency_key="exact:claim",
         )
+
+    def _recover_exact_claim(self, gateway, *, run_id=101, payload=None,
+                             key="exact:claim"):
+        if payload is None:
+            payload = {"task": "owner/repo#1", "role": "implementer",
+                       "worker_id": "w1", "base_sha": "a" * 40,
+                       "expected_previous_generation": 0}
+        return gateway.observe_generation_bound_claim(
+            payload=payload, idempotency_key=key, run_id=run_id,
+        )
+
+    def test_recovery_observes_historical_record_even_after_release(self):
+        fake = _FakeActions(pending_polls=0)
+        gateway = _gateway(fake)
+        original = self._exact_claim(fake, gateway)
+        # The original claim has already ended. The historical record and
+        # notice are still meaningful, but cannot authorize renewed work.
+        apply_mutation(fake.store, operation="release",
+                       payload={"claim_id": original.claim_id, "generation": original.generation},
+                       idempotency_key="fixture:release", now=NOW)
+        before = fake.store.body
+        fake.requests.clear()
+        observed = self._recover_exact_claim(gateway)
+        self.assertEqual(original.claim_id, observed.record_claim_id)
+        self.assertEqual(1, observed.record_generation)
+        self.assertEqual(101, observed.observed_run_id)
+        self.assertIs(observed.run_replayed, False)
+        self.assertIs(observed.non_authorizing, True)
+        self.assertEqual({}, parse_issue_body(before).claims)
+        self.assertEqual(before, fake.store.body)
+        self.assertEqual(["GET", "GET", "GET"], [r[0] for r in fake.requests])
+
+    def test_recovery_without_run_id_never_searches_or_dispatches(self):
+        fake = _FakeActions(pending_polls=0)
+        gateway = _gateway(fake)
+        original = self._exact_claim(fake, gateway)
+        fake.requests.clear()
+        gateway.last_run_id = 99
+        before = fake.store.body
+        observed = self._recover_exact_claim(gateway, run_id=None)
+        self.assertEqual(original.claim_id, observed.record_claim_id)
+        self.assertIsNone(observed.observed_run_id)
+        self.assertIsNone(observed.run_replayed)
+        self.assertIs(observed.non_authorizing, True)
+        self.assertEqual([], fake.requests)
+        self.assertEqual(99, gateway.last_run_id)
+        self.assertEqual(before, fake.store.body)
+
+    def test_recovery_refuses_wrong_original_and_missing_or_corrupt_record(self):
+        fake = _FakeActions(pending_polls=0)
+        gateway = _gateway(fake)
+        self._exact_claim(fake, gateway)
+        before = fake.store.body
+        state = parse_issue_body(before)
+        record = state.idempotency["exact:claim"]
+        payload = {"task": "owner/repo#1", "role": "implementer",
+                   "worker_id": "w1", "base_sha": "a" * 40,
+                   "expected_previous_generation": 0}
+        fake.requests.clear()
+        for override in ({"worker_id": "different"}, {"base_sha": "b"*40},
+                         {"conflict_keys": ["different"]},
+                         {"expected_previous_generation": 1}):
+            with self.subTest(override=override), self.assertRaises(MutationOutcomeUnknown):
+                self._recover_exact_claim(gateway, run_id=None,
+                                          payload=dict(payload, **override))
+        with self.assertRaises(MutationOutcomeUnknown):
+            self._recover_exact_claim(gateway, run_id=None, key="wrong")
+        for records in ({},
+                        {"exact:claim": replace(record, generation=True)},
+                        {"exact:claim": replace(record, events=())},
+                        {"exact:claim": replace(record, events=(
+                            replace(record.events[0], generation=True),))},
+                        {"exact:claim": replace(record, events=(
+                            replace(record.events[0], task="owner/repo#2"),))}):
+            fake.store.body = render_issue_body("# state", state.with_maps(idempotency=records))
+            unchanged = fake.store.body
+            with self.subTest(records=records), self.assertRaises(MutationOutcomeUnknown):
+                self._recover_exact_claim(gateway, run_id=None)
+            self.assertEqual(unchanged, fake.store.body)
+        self.assertEqual([], fake.requests)
+
+    def test_recovery_refuses_failed_run_missing_notice_or_unreadable_snapshot(self):
+        for mode in ("failure", "cancelled", "attempt", "notice", "transport", "snapshot"):
+            with self.subTest(mode=mode):
+                fake = _FakeActions(pending_polls=0)
+                gateway = _gateway(fake)
+                self._exact_claim(fake, gateway)
+                if mode in ("failure", "cancelled"):
+                    fake.conclusion = mode
+                elif mode == "attempt":
+                    fake.run_attempt = 2
+                elif mode == "notice":
+                    fake.replay_annotations = []
+                elif mode == "transport":
+                    fake.raw_state_error = TimeoutError()
+                elif mode == "snapshot":
+                    fake.store.body = "# state without persisted snapshot"
+                before = fake.store.body
+                fake.requests.clear()
+                with self.assertRaises(MutationOutcomeUnknown):
+                    self._recover_exact_claim(gateway)
+                self.assertEqual(before, fake.store.body)
+                self.assertTrue(all(r[0] == "GET" for r in fake.requests))
 
     def test_generation_bound_client_rejects_legacy_operation_before_dispatch(self):
         fake = _FakeActions()
