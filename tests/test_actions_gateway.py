@@ -83,6 +83,7 @@ class _FakeActions:
         self.replay_job_changes = {}
         self.replay_annotation_changes = {}
         self.duplicate_replay_annotation = False
+        self.other_annotations = []
 
     def load_body(self) -> str:
         self.state_reads += 1
@@ -123,7 +124,7 @@ class _FakeActions:
                             ),
                             **self.replay_annotation_changes,
                         }
-                        self.replay_annotations = [annotation]
+                        self.replay_annotations = [annotation, *self.other_annotations]
                         if self.duplicate_replay_annotation:
                             self.replay_annotations.append(dict(annotation))
                 except CoordinationError:
@@ -221,10 +222,31 @@ class ActionsMutationGatewayTests(unittest.TestCase):
         fake.replay_job_changes = {"run_attempt": 1}
         self.assertIs(self._exact_claim(fake).replayed, False)
 
+    def test_exact_claim_ignores_unrelated_annotations(self):
+        fake = _FakeActions()
+        fake.other_annotations = [
+            {"title": "unrelated-warning", "annotation_level": "warning", "message": "fixture"},
+            {"title": "unrelated-notice", "annotation_level": "notice", "message": "fixture"},
+        ]
+        self.assertIs(self._exact_claim(fake).replayed, False)
+        fake.run_id = 102
+        self.assertIs(self._exact_claim(fake).replayed, True)
+
+    def test_exact_claim_rejects_full_annotation_page(self):
+        fake = _FakeActions()
+        fake.other_annotations = [
+            {"title": f"other-{i}", "annotation_level": "notice", "message": "fixture"}
+            for i in range(99)
+        ]
+        with self.assertRaises(MutationOutcomeUnknown):
+            self._exact_claim(fake)
+        self.assertEqual(1, sum(r[0] == "POST" for r in fake.requests))
+
     def test_exact_claim_fails_closed_for_missing_or_wrong_run_evidence(self):
         for changes in (
             {"publish_replay_evidence": False},
             {"run_attempt": 2},
+            {"run_attempt": True},
             {"replay_job_changes": {"run_id": 999}},
             {"replay_job_changes": {"run_attempt": 2}},
             {"replay_job_changes": {"run_attempt": True}},
