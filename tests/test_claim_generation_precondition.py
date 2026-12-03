@@ -13,6 +13,7 @@ from execution_coordinator.query import get_state
 from execution_coordinator.snapshot import SnapshotError, render_issue_body
 from execution_coordinator.ranking import candidate_fingerprint
 from test_bootstrap_pickup import NOW, _control, _gather, _Store, _Gateway
+from test_snapshot import generation_as_string
 
 
 class GenerationPreconditionTests(unittest.TestCase):
@@ -164,7 +165,7 @@ class GenerationPreconditionTests(unittest.TestCase):
     def test_generation_bound_requires_explicit_persisted_snapshot_and_exact_boundary(self):
         key = self.TASK + "|implementer"
         valid = render_issue_body("state", CoordinatorState(generations={key: 1}))
-        for invalid in ("state only", valid.replace(": 1", ': "1"'),
+        for invalid in ("state only", generation_as_string(valid, key),
                         render_issue_body("state", CoordinatorState(
                             generations={self.TASK.upper() + "|implementer": 1}))):
             self.store.body = invalid
