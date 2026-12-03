@@ -22,15 +22,18 @@ from execution_coordinator.execution_request import (
     BOOTSTRAP_CONTEXT_SCHEMA_VERSION, BootstrapContext,
 )
 from execution_coordinator.agent import AgentSession
+from execution_coordinator.actions_gateway import MutationOutcomeUnknown
+from execution_coordinator.exact_claim_recovery import observe_exact_claim_recovery
 from execution_coordinator.engine import StaleGeneration
 from execution_coordinator.model import GENERATION_BOUND_CLAIM, Role
 from execution_coordinator.query import get_state
 from test_bootstrap_pickup import NOW, TASK_BODY, _control, _doc, _Reader, _Store, _Gateway
+from test_actions_gateway import _FakeActions, _gateway
 
 
 def main(devflow_path: str) -> None:
     tools = load_devflow_tools(devflow_path)
-    from tools.agent_inbox import observe_exact_implementation_source
+    from tools.agent_inbox import observe_exact_implementation_source, observe_exact_implementation_history
     from tools.devflow_mcp_core import GitHubReader
     from tools.kaep_mailbox_codec import encode_comment, fingerprint, InvalidMessage
     from tools.kaep_request_sender import make_request
@@ -78,7 +81,8 @@ def main(devflow_path: str) -> None:
     }
 
     for mode in ("normal", "terminal_before_claim", "cancel_after_ack", "head_after_ack",
-                 "result_after_ack", "blocked_after_ack", "stale_original"):
+                 "result_after_ack", "blocked_after_ack", "stale_original",
+                 "lost_dispatch_recovery", "known_run_recovery", "history_callback_rejected"):
         store, calls = _Store(), []
         gateway = _Gateway(store)
         if mode == "stale_original":
@@ -89,13 +93,14 @@ def main(devflow_path: str) -> None:
             intervening.claim(idempotency_key="fixture:intervening:claim")
             intervening.release(idempotency_key="fixture:intervening:release")
         comments, remote_head = [root], head
+        issue_state = "open"
         if mode == "terminal_before_claim":
             comments.append(comment(12, terminal))
         def transport(url, headers):
             calls.append(url)
             base = "https://api.github.com/repos/" + repo
             if url == f"{base}/issues/{issue}":
-                return {"number": issue, "state": "open",
+                return {"number": issue, "state": issue_state,
                         "repository_url": base,
                         "html_url": f"https://github.com/{repo}/issues/{issue}"}
             if url.startswith(f"{base}/issues/{issue}/comments?"):
@@ -142,25 +147,77 @@ def main(devflow_path: str) -> None:
             CAPABILITY_SCHEMA_VERSION, f"kinoko34077/devflow#{control.number}",
             task, Role.IMPLEMENTER, result["claim_candidate_fingerprint"],
             frozenset(), frozenset(), NOW, NOW+timedelta(minutes=10)), worker)
+        attempts = []
+        actual_gateway = gateway
+        fake = None
+        if mode in ("lost_dispatch_recovery", "known_run_recovery"):
+            class RecoveryFixture(_FakeActions):
+                def __call__(self, request, timeout):
+                    response = super().__call__(request, timeout)
+                    if mode == "lost_dispatch_recovery" and request.get_method() == "POST":
+                        raise TimeoutError("fixture dispatch response lost")
+                    return response
+
+            fake = RecoveryFixture(pending_polls=0)
+            fake.store = store
+            fake.now = NOW
+            if mode == "known_run_recovery":
+                fake.raw_state_error = TimeoutError("fixture state read lost")
+            actual_gateway = _gateway(fake, timeout=5)
         error = None
         try:
             session, request = execute_exact_selection(
-                result, candidates, gateway, match=match,
+                result, candidates, actual_gateway, match=match,
                 bootstrap=BootstrapContext(BOOTSTRAP_CONTEXT_SCHEMA_VERSION,
                                            "fixture://checkout", base_sha=head),
                 source_binding=source_binding,
-                observe_source=lambda **binding: observe_exact_implementation_source(gh, **binding),
+                observe_source=lambda **binding: (
+                    observe_exact_implementation_history(gh, **binding)
+                    if mode == "history_callback_rejected" else
+                    observe_exact_implementation_source(gh, **binding)),
                 state_reader=store, read_checkout_head=lambda: head, clock=lambda: NOW,
-                request_id="fixture:request",
+                request_id="fixture:request", capture_claim_attempt=attempts.append,
             )
-        except (SelectionChanged, InvalidMessage, StaleGeneration) as exc:
+        except (SelectionChanged, InvalidMessage, StaleGeneration, MutationOutcomeUnknown) as exc:
             error = str(exc)
+        if mode in ("lost_dispatch_recovery", "known_run_recovery"):
+            assert error is not None and len(attempts) == 1
+            sent, = [p["inputs"] for method, _, p in fake.requests if method == "POST"]
+            attempt = attempts[0]
+            assert json.loads(sent["payload_json"]) == json.loads(attempt.payload_json)
+            assert sent["idempotency_key"] == attempt.idempotency_key
+            assert sent["operation"] == GENERATION_BOUND_CLAIM
+            known_run = actual_gateway.last_run_id
+            assert known_run == (101 if mode == "known_run_recovery" else None)
+            fake.raw_state_error = None
+            comments.append(comment(12, cancel if known_run is None else terminal))
+            issue_state, remote_head = "closed", "b"*40
+            before = store.body
+            calls.clear()
+            fake.requests.clear()
+            observed = observe_exact_claim_recovery(
+                attempt, observe_history=lambda **binding: observe_exact_implementation_history(gh, **binding),
+                reader=actual_gateway, run_id=known_run,
+            )
+            assert observed.non_authorizing and observed.issue_state_at_read == "closed"
+            assert observed.retained_record.record_generation == 1
+            assert observed.retained_record.observed_run_id == known_run
+            assert observed.source_status == ("IMPLEMENTATION_RESULT_OBSERVED" if known_run
+                                             else "IMPLEMENTATION_CANCEL_REQUEST_OBSERVED")
+            assert len(calls) == 2 and not any(url.endswith("/branches/main") for url in calls)
+            assert [r[0] for r in fake.requests] == (["GET"]*3 if known_run else [])
+            assert store.body == before
+            print(json.dumps({"mode": mode, "result": "PASS", "fixture_posts": 1,
+                              "recovery_posts": 0, "source_reads": len(calls),
+                              "known_run": known_run, "non_authorizing": True}), flush=True)
+            continue
         if mode == "normal":
             assert error is None and gateway.calls == [GENERATION_BOUND_CLAIM, "acknowledge"]
             assert request.authority.task == task and request.bootstrap.base_sha == head
             assert get_state(store).claims[session.claim_id].base_sha == head
-        elif mode == "terminal_before_claim":
+        elif mode in ("terminal_before_claim", "history_callback_rejected"):
             assert error == "exact source no longer pending or bound" and gateway.calls == []
+            assert attempts == []
             assert get_state(store).claims == {}
         elif mode == "stale_original":
             assert error == "claim generation precondition no longer matches"
