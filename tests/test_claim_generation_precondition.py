@@ -67,6 +67,31 @@ class GenerationPreconditionTests(unittest.TestCase):
         with self.assertRaises(engine.StaleGeneration):
             self.select(0, "other-original")
 
+    def test_future_generation_rejected_before_any_mutation(self):
+        # A future generation is as invalid as a consumed generation.
+        # Observe the serialized store, not only the client's later fence.
+        before = self.store.body
+        with self.assertRaises(engine.StaleGeneration):
+            self.select(5, "future-original")
+        self.assertEqual(before, self.store.body)
+        self.assertEqual(["claim"], self.gateway.calls)
+        self.assertFalse(get_state(self.store).claims)
+
+    def test_generation_precondition_requires_exact_internal_selection(self):
+        defaults = dict(base_sha=self.HEAD, reject_replay=True,
+                        chat_source_comment_id=None)
+        before = self.store.body
+        for override in ({"reject_replay": False}, {"base_sha": None},
+                         {"chat_source_comment_id": 123}):
+            with self.subTest(override=override), self.assertRaisesRegex(
+                    ValueError, "generation precondition requires exact internal selection"):
+                execute_selection(
+                    self.result, self.candidates, self.gateway,
+                    claim_key="invalid:claim", acknowledge_key="invalid:ack",
+                    expected_previous_generation=0, **dict(defaults, **override))
+            self.assertEqual(before, self.store.body)
+            self.assertEqual([], self.gateway.calls)
+
     def test_expiration_preserves_consumed_generation(self):
         self.select(0)
         apply_mutation(self.store, operation="expire", payload={},
