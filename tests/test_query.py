@@ -142,6 +142,43 @@ class GetStateTests(unittest.TestCase):
         self.assertIsNone(result.source_updated_at)
         self.assertEqual(store.load_calls, 1)
 
+    def test_persisted_metadata_read_rejects_missing_marker_and_fallback(self) -> None:
+        for store in (
+            MetadataRecordingStore("human only", "2026-09-27T12:00:00Z"),
+            RecordingStore(render_issue_body("", CoordinatorState.empty())),
+        ):
+            with self.subTest(store=type(store).__name__):
+                with self.assertRaises((SnapshotError, RuntimeError)):
+                    query.get_state_result(store, require_persisted_snapshot=True)
+                self.assertEqual(store.load_calls, 0)
+                self.assertEqual(store.save_calls, 0)
+                self.assertEqual(store.comment_calls, 0)
+
+    def test_persisted_read_requires_valid_source_metadata(self) -> None:
+        for timestamp in (None, "", "2026-09-27T12:00:00", "invalid"):
+            with self.subTest(timestamp=timestamp):
+                store = MetadataRecordingStore(
+                    render_issue_body("", CoordinatorState.empty()), timestamp,
+                )
+                with self.assertRaises(github_state.GitHubApiError):
+                    query.get_state_result(store, require_persisted_snapshot=True)
+                self.assertEqual(store.metadata_load_calls, 1)
+                self.assertEqual(store.save_calls, 0)
+
+    def test_persisted_read_preserves_explicit_empty_and_generation(self) -> None:
+        for expected in (CoordinatorState.empty(),
+                         _state_with_claim(state=ExecutionState.RUNNING)):
+            store = MetadataRecordingStore(
+                render_issue_body("", expected), "2026-09-27T12:00:00Z",
+            )
+            result = query.get_state_result(store, require_persisted_snapshot=True)
+            self.assertEqual(result.state, expected)
+            self.assertEqual(result.source_updated_at, store.updated_at)
+            self.assertEqual(store.metadata_load_calls, 1)
+            self.assertEqual(store.load_calls, 0)
+            self.assertEqual(store.save_calls, 0)
+            self.assertEqual(store.comment_calls, 0)
+
     def test_malformed_snapshot_fails_closed_without_writes(self) -> None:
         store = RecordingStore(
             "<!-- EXECUTION_COORDINATOR_STATE_V1_BEGIN -->\n{bad json}\n"

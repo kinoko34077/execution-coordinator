@@ -214,18 +214,29 @@ def get_state(store: StateReader) -> CoordinatorState:
     return parse_issue_body(store.load_body())
 
 
-def get_state_result(store: StateReader) -> StateReadResult:
-    """Load validated state plus freshness metadata when the reader exposes it."""
+def get_state_result(
+    store: StateReader, *, require_persisted_snapshot: bool = False,
+) -> StateReadResult:
+    """Load state with source metadata; generation binding requires persisted evidence."""
 
     load_with_metadata = getattr(store, "load_body_with_metadata", None)
     if callable(load_with_metadata):
         source = load_with_metadata()
         if not isinstance(source, IssueBodyRead):
             raise RuntimeError("metadata-bearing state read returned an invalid result")
+        if require_persisted_snapshot:
+            # The canonical GitHub adapter validates source identity and UTC metadata.
+            # Also reject incomplete metadata from any other injected reader.
+            from .github_state import _validate_updated_at
+            _validate_updated_at(source.updated_at)
         return StateReadResult(
-            state=parse_issue_body(source.body),
+            state=parse_issue_body(
+                source.body, require_persisted_snapshot=require_persisted_snapshot,
+            ),
             source_updated_at=source.updated_at,
         )
+    if require_persisted_snapshot:
+        raise RuntimeError("persisted snapshot read requires source metadata")
     return StateReadResult(
         state=parse_issue_body(store.load_body()),
         source_updated_at=None,
