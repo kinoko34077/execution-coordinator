@@ -9,7 +9,7 @@ from unittest.mock import patch
 from datetime import datetime, timedelta, timezone
 
 from execution_coordinator.github_state import GitHubApiError
-from execution_coordinator.model import CoordinatorState, ExecutionState
+from execution_coordinator.model import GENERATION_BOUND_CLAIM, CoordinatorState, ExecutionState
 from execution_coordinator.mutate import (
     CLAIM_REPLAY_ANNOTATION_TITLE, apply_mutation, claim_replay_evidence, main,
 )
@@ -81,7 +81,7 @@ class MutationTests(unittest.TestCase):
         payload = {"task": "owner/repo#1", "role": "implementer",
                    "worker_id": "worker-a", "base_sha": "a" * 40,
                    "expected_previous_generation": 0}
-        args = ["--operation", "claim", "--payload-json", json.dumps(payload),
+        args = ["--operation", GENERATION_BOUND_CLAIM, "--payload-json", json.dumps(payload),
                 "--idempotency-key", key]
         prefix = f"::notice title={CLAIM_REPLAY_ANNOTATION_TITLE}::"
         with patch("execution_coordinator.mutate._build_store_from_env", return_value=store):
@@ -113,7 +113,8 @@ class MutationTests(unittest.TestCase):
             with patch("execution_coordinator.mutate._build_store_from_env", return_value=store), \
                  redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()):
                 self.assertEqual(exit_code, main([
-                    "--operation", "claim", "--payload-json", json.dumps(payload),
+                    "--operation", GENERATION_BOUND_CLAIM if expected is not None else "claim",
+                    "--payload-json", json.dumps(payload),
                     "--idempotency-key", "fixture",
                 ]))
             self.assertNotIn(prefix, output.getvalue())
