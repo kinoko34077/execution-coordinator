@@ -4,13 +4,14 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
 from datetime import datetime, timezone
 from typing import Protocol
 
 from .engine import acknowledge, claim, expire, fail, progress, release, renew, resume, takeover, wait
 from .github_state import GitHubApiError, GitHubStateStore
-from .model import MutationResult, Role, WaitReason
+from .model import GENERATION_BOUND_CLAIM, MutationResult, Role, WaitReason
 from .snapshot import parse_issue_body, render_issue_body
 
 
@@ -45,6 +46,26 @@ def _event_comment(result: MutationResult) -> str:
     return "\n".join(lines)
 
 
+def validate_generation_bound_operation(operation: str, payload: dict[str, object]) -> bool:
+    """Require the distinct operation; never downgrade to a legacy claim."""
+    if operation != GENERATION_BOUND_CLAIM:
+        if "expected_previous_generation" in payload:
+            raise ValueError("generation precondition requires generation-bound operation")
+        return False
+    expected = payload.get("expected_previous_generation")
+    task = payload.get("task")
+    head = payload.get("base_sha")
+    if (type(expected) is not int or expected < 0
+            or payload.get("role") != Role.IMPLEMENTER.value
+            or type(task) is not str
+            or re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[1-9][0-9]*", task) is None
+            or type(head) is not str or re.fullmatch(r"[0-9a-f]{40}", head) is None
+            or set(payload) - {"task", "role", "worker_id", "conflict_keys", "base_sha",
+                               "branch", "expected_previous_generation"}):
+        raise ValueError("invalid generation-bound internal implementer claim")
+    return True
+
+
 def _apply_to_state(
     state,
     *,
@@ -54,7 +75,7 @@ def _apply_to_state(
     now: datetime,
     verified_actor_id: int | None = None,
 ) -> MutationResult:
-    if operation in {"claim", "takeover", "chat_claim"}:
+    if operation in {"claim", "takeover", "chat_claim", GENERATION_BOUND_CLAIM}:
         common_claim = {
             "task": str(_required(payload, "task")),
             "role": Role(str(_required(payload, "role"))),
@@ -67,12 +88,9 @@ def _apply_to_state(
             "claim_source": "github_comment" if operation == "chat_claim" else "internal",
             "pickup_actor_id": verified_actor_id if operation == "chat_claim" else None,
         }
-        if "expected_previous_generation" in payload:
-            expected = payload["expected_previous_generation"]
-            if operation != "claim" or type(expected) is not int or expected < 0:
-                raise ValueError("generation precondition requires a nonnegative integer and internal claim")
-            common_claim["expected_previous_generation"] = expected
-        if operation in ("claim", "chat_claim"):
+        if operation == GENERATION_BOUND_CLAIM:
+            common_claim["expected_previous_generation"] = payload["expected_previous_generation"]
+        if operation in ("claim", "chat_claim", GENERATION_BOUND_CLAIM):
             return claim(state, **common_claim)
         return takeover(state, **common_claim)
 
@@ -127,8 +145,14 @@ def apply_mutation(
     if not idempotency_key.strip():
         raise ValueError("idempotency_key must not be empty")
 
+    exact_claim = validate_generation_bound_operation(operation, payload)
     existing_body = store.load_body()
-    state = parse_issue_body(existing_body)
+    state = parse_issue_body(existing_body, require_persisted_snapshot=exact_claim)
+    if exact_claim:
+        boundary = f"{payload['task']}|{Role.IMPLEMENTER.value}"
+        if any(key.casefold() == boundary.casefold() and key != boundary
+               for key in state.generations):
+            raise ValueError("ambiguous persisted generation boundary")
     result = _apply_to_state(
         state,
         operation=operation,
@@ -257,7 +281,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"mutation failed: {exc}", file=sys.stderr)
         print(rejection_annotation(exc))
         return 2
-    if args.operation == "claim" and payload.get("expected_previous_generation") is not None:
+    if args.operation == GENERATION_BOUND_CLAIM:
         # Only the serialized successful result can distinguish retained replay
         # from a fresh commit. Do not include raw payload or idempotency key.
         evidence = claim_replay_evidence(
