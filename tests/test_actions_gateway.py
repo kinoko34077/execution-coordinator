@@ -16,7 +16,9 @@ from execution_coordinator.engine import CoordinationError
 from execution_coordinator.github_state import GitHubApiError, StateStoreError
 from execution_coordinator.model import CoordinatorState, Role
 from execution_coordinator.mutate import (
+    CLAIM_REPLAY_ANNOTATION_TITLE,
     REJECTION_ANNOTATION_TITLE,
+    claim_replay_evidence,
     apply_mutation,
     rejection_annotation,
 )
@@ -74,6 +76,14 @@ class _FakeActions:
         self.run_errors: list[int] = []
         self.state_errors: list[int] = []
         self.state_reads = 0
+        self.now = NOW
+        self.run_attempt = 1
+        self.replay_annotations = []
+        self.publish_replay_evidence = True
+        self.replay_job_changes = {}
+        self.replay_annotation_changes = {}
+        self.duplicate_replay_annotation = False
+        self.other_annotations = []
 
     def load_body(self) -> str:
         self.state_reads += 1
@@ -94,16 +104,41 @@ class _FakeActions:
             inputs = body["inputs"]
             if self.commit and self.conclusion == "success":
                 try:
-                    apply_mutation(
+                    payload = json.loads(inputs["payload_json"])
+                    result = apply_mutation(
                         self.store,
                         operation=inputs["operation"],
-                        payload=json.loads(inputs["payload_json"]),
+                        payload=payload,
                         idempotency_key=inputs["idempotency_key"],
-                        now=NOW,
+                        now=self.now,
                     )
+                    self.replay_annotations = []
+                    if (self.publish_replay_evidence and inputs["operation"] == "claim"
+                            and payload.get("expected_previous_generation") is not None):
+                        annotation = {
+                            "title": CLAIM_REPLAY_ANNOTATION_TITLE,
+                            "annotation_level": "notice",
+                            "message": claim_replay_evidence(
+                                inputs["idempotency_key"], result.claim_id,
+                                result.generation, result.replayed,
+                            ),
+                            **self.replay_annotation_changes,
+                        }
+                        self.replay_annotations = [annotation, *self.other_annotations]
+                        if self.duplicate_replay_annotation:
+                            self.replay_annotations.append(dict(annotation))
                 except CoordinationError:
                     self.conclusion = "failure"
             return _Response({"workflow_run_id": self.run_id})
+        if request.full_url == f"{REPO}/actions/runs/{self.run_id}/attempts/1/jobs?per_page=100":
+            return _Response({"total_count": 1, "jobs": [{
+                "id": 555, "run_id": self.run_id,
+                "name": "mutate", "status": "completed", "conclusion": "success",
+                "check_run_url": f"{REPO}/check-runs/555",
+                **self.replay_job_changes,
+            }]})
+        if request.full_url == f"{REPO}/check-runs/555/annotations?per_page=100":
+            return _Response(self.replay_annotations)
         if request.full_url == f"{REPO}/actions/runs/{self.run_id}/jobs":
             if self.jobs_error:
                 raise URLError("jobs unavailable")
@@ -118,8 +153,10 @@ class _FakeActions:
             raise HTTPError(request.full_url, code, "test", {}, None)
         if self.pending_polls > 0:
             self.pending_polls -= 1
-            return _Response({"id": self.run_id, "status": "in_progress", "conclusion": None})
-        return _Response({"id": self.run_id, "status": "completed", "conclusion": self.conclusion})
+            return _Response({"id": self.run_id, "status": "in_progress", "conclusion": None,
+                              "run_attempt": self.run_attempt})
+        return _Response({"id": self.run_id, "status": "completed", "conclusion": self.conclusion,
+                          "run_attempt": self.run_attempt})
 
 
 def _gateway(fake: _FakeActions, *, timeout: float = 300.0) -> ActionsMutationGateway:
@@ -158,6 +195,93 @@ class ActionsMutationGatewayTests(unittest.TestCase):
         self.assertTrue(dispatches[0][2]["return_run_details"])
         self.assertEqual("claim", dispatches[0][2]["inputs"]["operation"])
         self.assertEqual({}, dict(parse_issue_body(fake.store.body).claims))
+
+    def _exact_claim(self, fake):
+        return _gateway(fake).mutate(
+            operation="claim",
+            payload={"task": "owner/repo#1", "role": "implementer",
+                     "worker_id": "w1", "base_sha": "a" * 40,
+                     "expected_previous_generation": 0},
+            idempotency_key="exact:claim",
+        )
+
+    def test_exact_claim_preserves_serialized_replayed_result(self):
+        fake = _FakeActions()
+        first = self._exact_claim(fake)
+        self.assertIs(first.replayed, False)
+        before = fake.store.body
+        fake.run_id = 102
+        retry = self._exact_claim(fake)
+        self.assertIs(retry.replayed, True)
+        self.assertEqual(retry.claim_id, first.claim_id)
+        self.assertEqual(retry.generation, first.generation)
+        self.assertEqual(fake.store.body, before)
+
+    def test_exact_claim_accepts_consistent_optional_job_attempt(self):
+        fake = _FakeActions()
+        fake.replay_job_changes = {"run_attempt": 1}
+        self.assertIs(self._exact_claim(fake).replayed, False)
+
+    def test_exact_claim_ignores_unrelated_annotations(self):
+        fake = _FakeActions()
+        fake.other_annotations = [
+            {"title": "unrelated-warning", "annotation_level": "warning", "message": "fixture"},
+            {"title": "unrelated-notice", "annotation_level": "notice", "message": "fixture"},
+        ]
+        self.assertIs(self._exact_claim(fake).replayed, False)
+        fake.run_id = 102
+        self.assertIs(self._exact_claim(fake).replayed, True)
+
+    def test_exact_claim_rejects_full_annotation_page(self):
+        fake = _FakeActions()
+        fake.other_annotations = [
+            {"title": f"other-{i}", "annotation_level": "notice", "message": "fixture"}
+            for i in range(99)
+        ]
+        with self.assertRaises(MutationOutcomeUnknown):
+            self._exact_claim(fake)
+        self.assertEqual(1, sum(r[0] == "POST" for r in fake.requests))
+
+    def test_exact_claim_fails_closed_for_missing_or_wrong_run_evidence(self):
+        for changes in (
+            {"publish_replay_evidence": False},
+            {"run_attempt": 2},
+            {"run_attempt": True},
+            {"replay_job_changes": {"run_id": 999}},
+            {"replay_job_changes": {"run_attempt": 2}},
+            {"replay_job_changes": {"run_attempt": True}},
+            {"replay_job_changes": {"run_attempt": None}},
+            {"replay_job_changes": {"name": "other"}},
+            {"replay_job_changes": {"check_run_url": f"{REPO}/check-runs/999"}},
+            {"replay_annotation_changes": {"message": "{}"}},
+            {"replay_annotation_changes": {"annotation_level": "warning"}},
+            {"duplicate_replay_annotation": True},
+        ):
+            with self.subTest(changes=changes):
+                fake = _FakeActions()
+                for name, value in changes.items():
+                    setattr(fake, name, value)
+                with self.assertRaises(MutationOutcomeUnknown):
+                    self._exact_claim(fake)
+                self.assertIn("exact:claim", parse_issue_body(fake.store.body).idempotency)
+                self.assertEqual(1, sum(r[0] == "POST" for r in fake.requests))
+
+    def test_exact_claim_evidence_must_match_key_and_claim_tuple(self):
+        fake = _FakeActions()
+        first = self._exact_claim(fake)
+        for key, claim_id, generation in (
+            ("other-key", first.claim_id, first.generation),
+            ("exact:claim", "other-claim", first.generation),
+            ("exact:claim", first.claim_id, first.generation + 1),
+        ):
+            with self.subTest(key=key, claim_id=claim_id, generation=generation):
+                fake.replay_annotation_changes = {"message": claim_replay_evidence(
+                    key, claim_id, generation, True,
+                )}
+                before = fake.store.body
+                with self.assertRaises(MutationOutcomeUnknown):
+                    self._exact_claim(fake)
+                self.assertEqual(before, fake.store.body)
 
     def test_transient_run_404_after_dispatch_recovers_without_second_write(self) -> None:
         fake = _FakeActions()

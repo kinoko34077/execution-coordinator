@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -179,6 +180,19 @@ def _build_store_from_env() -> GitHubStateStore:
 
 
 REJECTION_ANNOTATION_TITLE = "execution-coordinator-rejection"
+CLAIM_REPLAY_ANNOTATION_TITLE = "execution-coordinator-claim-replay-v1"
+
+
+def claim_replay_evidence(
+    idempotency_key: str, claim_id: str, generation: int, replayed: bool,
+) -> str:
+    """Canonical, non-secret per-run evidence; never an authority record."""
+    return json.dumps(
+        {"key_sha256": hashlib.sha256(idempotency_key.encode("utf-8")).hexdigest(),
+         "claim_id": claim_id, "generation": generation, "replayed": replayed},
+        sort_keys=True, separators=(",", ":"),
+    )
+
 
 
 def _escape_annotation(value: str) -> str:
@@ -243,6 +257,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"mutation failed: {exc}", file=sys.stderr)
         print(rejection_annotation(exc))
         return 2
+    if args.operation == "claim" and payload.get("expected_previous_generation") is not None:
+        # Only the serialized successful result can distinguish retained replay
+        # from a fresh commit. Do not include raw payload or idempotency key.
+        evidence = claim_replay_evidence(
+            args.idempotency_key, result.claim_id, result.generation, result.replayed,
+        )
+        print(f"::notice title={CLAIM_REPLAY_ANNOTATION_TITLE}::{_escape_annotation(evidence)}")
     print(
         json.dumps(
             {

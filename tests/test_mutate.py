@@ -1,11 +1,18 @@
 from __future__ import annotations
 
+import hashlib
+import io
+import json
 import unittest
+from contextlib import redirect_stdout, redirect_stderr
+from unittest.mock import patch
 from datetime import datetime, timedelta, timezone
 
 from execution_coordinator.github_state import GitHubApiError
 from execution_coordinator.model import CoordinatorState, ExecutionState
-from execution_coordinator.mutate import apply_mutation
+from execution_coordinator.mutate import (
+    CLAIM_REPLAY_ANNOTATION_TITLE, apply_mutation, claim_replay_evidence, main,
+)
 from execution_coordinator.snapshot import parse_issue_body, render_issue_body
 
 
@@ -57,6 +64,59 @@ class MutationTests(unittest.TestCase):
         self.assertEqual(1, len(store.comments))
         self.assertIn("CLAIMED", store.comments[0])
         self.assertNotIn("worker-a", store.comments[0])
+
+    def test_claim_replay_evidence_wire_golden_value(self):
+        expected = (
+            '{"claim_id":"fixture-claim","generation":7,'
+            '"key_sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",'
+            '"replayed":true}'
+        )
+        self.assertEqual(claim_replay_evidence("abc", "fixture-claim", 7, True), expected)
+        self.assertEqual(claim_replay_evidence("abc", "fixture-claim", 7, False),
+                         expected.replace("true", "false"))
+
+    def test_cli_emits_bounded_replay_evidence_from_actual_serialized_result(self):
+        store = _FakeStore()
+        key = "fixture-private-key"
+        payload = {"task": "owner/repo#1", "role": "implementer",
+                   "worker_id": "worker-a", "base_sha": "a" * 40,
+                   "expected_previous_generation": 0}
+        args = ["--operation", "claim", "--payload-json", json.dumps(payload),
+                "--idempotency-key", key]
+        prefix = f"::notice title={CLAIM_REPLAY_ANNOTATION_TITLE}::"
+        with patch("execution_coordinator.mutate._build_store_from_env", return_value=store):
+            for replayed in (False, True):
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    self.assertEqual(0, main(args))
+                lines = output.getvalue().splitlines()
+                evidence, = [line[len(prefix):] for line in lines if line.startswith(prefix)]
+                record = parse_issue_body(store.body).idempotency[key]
+                self.assertEqual(json.loads(evidence), {
+                    "key_sha256": hashlib.sha256(key.encode()).hexdigest(),
+                    "claim_id": record.claim_id, "generation": record.generation,
+                    "replayed": replayed,
+                })
+                self.assertNotIn(key, evidence)
+                self.assertNotIn(payload["worker_id"], evidence)
+                self.assertIs(json.loads(lines[-1])["replayed"], replayed)
+        self.assertEqual(1, len(store.comments))
+
+    def test_cli_does_not_emit_replay_evidence_for_legacy_or_failed_mutation(self):
+        prefix = f"::notice title={CLAIM_REPLAY_ANNOTATION_TITLE}::"
+        for expected, fail_save, exit_code in ((None, False, 0), (0, True, 2)):
+            store = _FakeStore(fail_save=fail_save)
+            payload = {"task": "owner/repo#1", "role": "implementer",
+                       "worker_id": "worker-a", "base_sha": "a" * 40}
+            if expected is not None:
+                payload["expected_previous_generation"] = expected
+            with patch("execution_coordinator.mutate._build_store_from_env", return_value=store), \
+                 redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()):
+                self.assertEqual(exit_code, main([
+                    "--operation", "claim", "--payload-json", json.dumps(payload),
+                    "--idempotency-key", "fixture",
+                ]))
+            self.assertNotIn(prefix, output.getvalue())
 
     def test_renew_updates_snapshot_without_lifecycle_comment(self) -> None:
         store = _FakeStore()

@@ -10,8 +10,10 @@ from urllib.request import Request, urlopen
 
 from .engine import CoordinationError
 from .github_state import GitHubApiError, StateStoreError
-from .model import MutationResult
-from .mutate import REJECTION_ANNOTATION_TITLE
+from .model import IdempotencyRecord, MutationResult
+from .mutate import (
+    CLAIM_REPLAY_ANNOTATION_TITLE, REJECTION_ANNOTATION_TITLE, claim_replay_evidence,
+)
 from .snapshot import SnapshotError, parse_issue_body
 
 
@@ -170,7 +172,9 @@ class ActionsMutationGateway:
                     f"run {run_id} {phase} transport failure: {type(exc).__name__}"
                 ) from exc
 
-    def _wait_for_conclusion(self, run_id: int, *, deadline: float) -> str:
+    def _wait_for_conclusion(
+        self, run_id: int, *, deadline: float, require_initial_attempt: bool = False,
+    ) -> str:
         url = f"{self._repo_url}/actions/runs/{run_id}"
         while True:
             run = self._observe(
@@ -181,6 +185,10 @@ class ActionsMutationGateway:
             )
             if not isinstance(run, dict) or run.get("id") != run_id:
                 raise MutationOutcomeUnknown(f"run {run_id} readback did not match")
+            if require_initial_attempt and (
+                type(run.get("run_attempt")) is not int or run["run_attempt"] != 1
+            ):
+                raise MutationOutcomeUnknown(f"run {run_id} initial attempt not proven")
             if run.get("status") == "completed":
                 conclusion = run.get("conclusion")
                 return conclusion if isinstance(conclusion, str) else "unknown"
@@ -220,6 +228,57 @@ class ActionsMutationGateway:
             return None
         return None
 
+    def _claim_replayed(
+        self, run_id: int, *, deadline: float, idempotency_key: str,
+        record: IdempotencyRecord,
+    ) -> bool:
+        """Read the exact initial mutation job's bounded replay evidence."""
+        def read(suffix: str) -> object:
+            return self._observe(
+                lambda: self._request("GET", f"{self._repo_url}/{suffix}"),
+                deadline=deadline, run_id=run_id, phase="claim replay evidence",
+            )
+
+        def unknown() -> MutationOutcomeUnknown:
+            return MutationOutcomeUnknown(f"run {run_id} claim replay evidence unavailable or inconsistent")
+
+        if type(record.claim_id) is not str or type(record.generation) is not int:
+            raise unknown()
+        jobs = read(f"actions/runs/{run_id}/attempts/1/jobs?per_page=100")
+        if not isinstance(jobs, dict) or jobs.get("total_count") != 1:
+            raise unknown()
+        items = jobs.get("jobs")
+        if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
+            raise unknown()
+        job = items[0]
+        job_id = job.get("id")
+        if (type(job_id) is not int or job_id < 1
+                or type(job.get("run_id")) is not int or job["run_id"] != run_id
+                # The attempt-specific endpoint supplies the scope. The
+                # documented job representation may omit run_attempt.
+                or ("run_attempt" in job and
+                    (type(job["run_attempt"]) is not int or job["run_attempt"] != 1))
+                or job.get("name") != "mutate" or job.get("status") != "completed"
+                or job.get("conclusion") != "success"
+                or job.get("check_run_url") != f"{self._repo_url}/check-runs/{job_id}"):
+            raise unknown()
+        annotations = read(f"check-runs/{job_id}/annotations?per_page=100")
+        # A full page is ambiguous: do not accept a possibly truncated set.
+        if not isinstance(annotations, list) or len(annotations) >= 100:
+            raise unknown()
+        matched = [item for item in annotations if isinstance(item, dict)
+                   and item.get("title") == CLAIM_REPLAY_ANNOTATION_TITLE]
+        if len(matched) != 1 or matched[0].get("annotation_level") != "notice":
+            raise unknown()
+        # Compare canonical representations instead of accepting coerced or
+        # duplicate JSON keys. Bind evidence to the committed state record.
+        for replayed in (False, True):
+            if matched[0].get("message") == claim_replay_evidence(
+                idempotency_key, record.claim_id, record.generation, replayed,
+            ):
+                return replayed
+        raise unknown()
+
     def mutate(
         self,
         *,
@@ -230,7 +289,10 @@ class ActionsMutationGateway:
         run_id = self._dispatch(operation, payload, idempotency_key)
         self.last_run_id = run_id
         deadline = self._monotonic() + self._timeout
-        conclusion = self._wait_for_conclusion(run_id, deadline=deadline)
+        exact_claim = operation == "claim" and payload.get("expected_previous_generation") is not None
+        conclusion = self._wait_for_conclusion(
+            run_id, deadline=deadline, require_initial_attempt=exact_claim,
+        )
         try:
             state = parse_issue_body(self._observe(
                 self._state_reader,
@@ -285,10 +347,16 @@ class ActionsMutationGateway:
             raise MutationOutcomeUnknown(
                 f"run {run_id} committed record did not prove release"
             )
+        # Exact selection must not confuse a successful replay with a fresh
+        # Claim. A legacy writer without this evidence is unknown, not fresh.
+        replayed = self._claim_replayed(
+            run_id, deadline=deadline, idempotency_key=idempotency_key, record=record,
+        ) if exact_claim else False
         return MutationResult(
             state=state,
             claim_id=record.claim_id,
             generation=record.generation,
+            replayed=replayed,
             events=record.events,
             metadata={"workflow_run_id": run_id},
         )
