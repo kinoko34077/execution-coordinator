@@ -82,7 +82,8 @@ def main(devflow_path: str) -> None:
 
     for mode in ("normal", "terminal_before_claim", "cancel_after_ack", "head_after_ack",
                  "result_after_ack", "blocked_after_ack", "stale_original",
-                 "lost_dispatch_recovery", "known_run_recovery", "history_callback_rejected"):
+                 "lost_dispatch_recovery", "known_run_recovery", "history_callback_rejected",
+                 "ack_response_lost", "release_response_lost"):
         store, calls = _Store(), []
         gateway = _Gateway(store)
         if mode == "stale_original":
@@ -150,12 +151,20 @@ def main(devflow_path: str) -> None:
         attempts = []
         actual_gateway = gateway
         fake = None
-        if mode in ("lost_dispatch_recovery", "known_run_recovery"):
+        recovery_modes = ("lost_dispatch_recovery", "known_run_recovery",
+                          "ack_response_lost", "release_response_lost")
+        if mode in recovery_modes:
             class RecoveryFixture(_FakeActions):
                 def __call__(self, request, timeout):
                     response = super().__call__(request, timeout)
-                    if mode == "lost_dispatch_recovery" and request.get_method() == "POST":
-                        raise TimeoutError("fixture dispatch response lost")
+                    if request.get_method() == "POST":
+                        operation = self.requests[-1][2]["inputs"]["operation"]
+                        if mode == "release_response_lost" and operation == "acknowledge":
+                            comments.append(comment(12, cancel))
+                        if (mode == "lost_dispatch_recovery"
+                                or (mode == "ack_response_lost" and operation == "acknowledge")
+                                or (mode == "release_response_lost" and operation == "release")):
+                            raise TimeoutError("fixture dispatch response lost")
                     return response
 
             fake = RecoveryFixture(pending_polls=0)
@@ -178,19 +187,29 @@ def main(devflow_path: str) -> None:
                 state_reader=store, read_checkout_head=lambda: head, clock=lambda: NOW,
                 request_id="fixture:request", capture_claim_attempt=attempts.append,
             )
-        except (SelectionChanged, InvalidMessage, StaleGeneration, MutationOutcomeUnknown) as exc:
+        except (SelectionChanged, InvalidMessage, StaleGeneration, MutationOutcomeUnknown, OSError) as exc:
             error = str(exc)
-        if mode in ("lost_dispatch_recovery", "known_run_recovery"):
+        if mode in recovery_modes:
             assert error is not None and len(attempts) == 1
-            sent, = [p["inputs"] for method, _, p in fake.requests if method == "POST"]
+            posts = [p["inputs"] for method, _, p in fake.requests if method == "POST"]
+            expected_ops = [GENERATION_BOUND_CLAIM]
+            if mode in ("ack_response_lost", "release_response_lost"):
+                expected_ops.append("acknowledge")
+            if mode == "release_response_lost":
+                expected_ops.append("release")
+            assert [p["operation"] for p in posts] == expected_ops
+            sent = posts[0]
             attempt = attempts[0]
             assert json.loads(sent["payload_json"]) == json.loads(attempt.payload_json)
             assert sent["idempotency_key"] == attempt.idempotency_key
             assert sent["operation"] == GENERATION_BOUND_CLAIM
-            known_run = actual_gateway.last_run_id
-            assert known_run == (101 if mode == "known_run_recovery" else None)
+            # A later ACK/release run is not the original Claim run.
+            known_run = actual_gateway.last_run_id if mode == "known_run_recovery" else None
+            if mode in ("lost_dispatch_recovery", "known_run_recovery"):
+                assert actual_gateway.last_run_id == known_run
             fake.raw_state_error = None
-            comments.append(comment(12, cancel if known_run is None else terminal))
+            if mode != "release_response_lost":
+                comments.append(comment(12, cancel if known_run is None else terminal))
             issue_state, remote_head = "closed", "b"*40
             before = store.body
             calls.clear()
@@ -202,12 +221,20 @@ def main(devflow_path: str) -> None:
             assert observed.non_authorizing and observed.issue_state_at_read == "closed"
             assert observed.retained_record.record_generation == 1
             assert observed.retained_record.observed_run_id == known_run
+            lifecycle = observed.retained_record.lifecycle
+            assert lifecycle.non_authorizing and lifecycle.observed_boundary_generation == 1
+            assert lifecycle.observed_claim_state == (None if mode == "release_response_lost"
+                else "RUNNING" if mode == "ack_response_lost" else "CLAIMED")
+            assert lifecycle.acknowledge_record_status == ("MATCHED_RETAINED_RECORD"
+                if mode in ("ack_response_lost", "release_response_lost") else "NOT_OBSERVED")
+            assert lifecycle.release_record_status == ("MATCHED_RETAINED_RECORD"
+                if mode == "release_response_lost" else "NOT_OBSERVED")
             assert observed.source_status == ("IMPLEMENTATION_RESULT_OBSERVED" if known_run
                                              else "IMPLEMENTATION_CANCEL_REQUEST_OBSERVED")
             assert len(calls) == 2 and not any(url.endswith("/branches/main") for url in calls)
             assert [r[0] for r in fake.requests] == (["GET"]*3 if known_run else [])
             assert store.body == before
-            print(json.dumps({"mode": mode, "result": "PASS", "fixture_posts": 1,
+            print(json.dumps({"mode": mode, "result": "PASS", "fixture_posts": len(posts),
                               "recovery_posts": 0, "source_reads": len(calls),
                               "known_run": known_run, "non_authorizing": True}), flush=True)
             continue
