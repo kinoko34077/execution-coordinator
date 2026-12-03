@@ -74,8 +74,6 @@ class MutationTests(unittest.TestCase):
         self.assertEqual(claim_replay_evidence("abc", "fixture-claim", 7, True), expected)
         self.assertEqual(claim_replay_evidence("abc", "fixture-claim", 7, False),
                          expected.replace("true", "false"))
-        # One-run read-only transport observation; remove after API readback.
-        print(f"::notice title={CLAIM_REPLAY_ANNOTATION_TITLE}::{expected}", flush=True)
 
     def test_cli_emits_bounded_replay_evidence_from_actual_serialized_result(self):
         store = _FakeStore()
