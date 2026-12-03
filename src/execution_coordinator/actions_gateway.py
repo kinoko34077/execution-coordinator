@@ -288,7 +288,18 @@ class ActionsMutationGateway:
         idempotency_key: str,
     ) -> MutationResult:
         exact_claim = validate_generation_bound_operation(operation, payload)
-        run_id = self._dispatch(operation, payload, idempotency_key)
+        if exact_claim:
+            # A lost dispatch response has no trustworthy run identity. Never
+            # attribute this attempt to an earlier mutation's known run.
+            self.last_run_id = None
+        try:
+            run_id = self._dispatch(operation, payload, idempotency_key)
+        except (GitHubApiError, OSError, HTTPException) as exc:
+            if exact_claim:
+                raise MutationOutcomeUnknown(
+                    "generation-bound claim dispatch outcome unknown"
+                ) from exc
+            raise
         self.last_run_id = run_id
         deadline = self._monotonic() + self._timeout
         conclusion = self._wait_for_conclusion(
@@ -311,6 +322,14 @@ class ActionsMutationGateway:
                 # A committed record contradicts a non-success conclusion.
                 raise MutationOutcomeUnknown(
                     f"run {run_id} concluded {conclusion} but its idempotency record exists"
+                )
+            if exact_claim:
+                # A failed/cancelled run and absent *bounded* record do not
+                # establish that the serialized save never committed. The
+                # generic error annotation does not prove pre-commit failure.
+                raise MutationOutcomeUnknown(
+                    f"run {run_id} concluded {conclusion}; "
+                    "generation-bound claim non-commit not proven"
                 )
             reason = self._rejection_reason(run_id) if conclusion == "failure" else None
             if reason is None:
