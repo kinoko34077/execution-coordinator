@@ -11,7 +11,7 @@ from execution_coordinator.capability import CAPABILITY_SCHEMA_VERSION, Candidat
 from execution_coordinator.execution_request import BOOTSTRAP_CONTEXT_SCHEMA_VERSION, BootstrapContext
 from execution_coordinator import engine
 from execution_coordinator.engine import CoordinationError
-from execution_coordinator.model import CoordinatorState, ExecutionState, Role
+from execution_coordinator.model import GENERATION_BOUND_CLAIM, CoordinatorState, ExecutionState, Role
 from execution_coordinator.query import get_state
 from execution_coordinator.ranking import candidate_fingerprint
 from execution_coordinator.snapshot import render_issue_body
@@ -73,7 +73,7 @@ class ExactLifecycleTests(unittest.TestCase):
         self.assertEqual(self.HEAD, claim.base_sha)
         self.assertEqual(session.generation, request.authority.generation)
         self.assertEqual(self.TASK, request.authority.task)
-        self.assertEqual(["claim", "acknowledge"], self.gateway.calls)
+        self.assertEqual([GENERATION_BOUND_CLAIM, "acknowledge"], self.gateway.calls)
         self.assertEqual(2, self.observe.call_count)
         self.checkout.assert_called_once_with()
 
@@ -105,7 +105,7 @@ class ExactLifecycleTests(unittest.TestCase):
         self.observe.side_effect = [self.row, ValueError("cancelled")]
         with self.assertRaisesRegex(ValueError, "cancelled"):
             self.execute()
-        self.assertEqual(["claim", "acknowledge", "release"], self.gateway.calls)
+        self.assertEqual([GENERATION_BOUND_CLAIM, "acknowledge", "release"], self.gateway.calls)
         self.assertEqual({}, get_state(self.store).claims)
         self.checkout.assert_not_called()
 
@@ -113,7 +113,7 @@ class ExactLifecycleTests(unittest.TestCase):
         self.checkout.return_value = "b"*40
         with self.assertRaisesRegex(ValueError, "HEAD mismatch"):
             self.execute()
-        self.assertEqual(["claim", "acknowledge", "release"], self.gateway.calls)
+        self.assertEqual([GENERATION_BOUND_CLAIM, "acknowledge", "release"], self.gateway.calls)
         self.assertEqual({}, get_state(self.store).claims)
 
     def test_replaced_generation_is_not_released(self):
@@ -137,7 +137,7 @@ class ExactLifecycleTests(unittest.TestCase):
         with self.assertRaises(CoordinationError) as error:
             self.execute()
         self.assertIn("current authority not confirmed", str(error.exception.__notes__))
-        self.assertEqual(["claim", "acknowledge"], self.gateway.calls)
+        self.assertEqual([GENERATION_BOUND_CLAIM, "acknowledge"], self.gateway.calls)
         self.assertEqual(2, next(iter(get_state(self.store).claims.values())).generation)
 
     def test_ambiguous_ack_never_guesses_release(self):
@@ -150,7 +150,7 @@ class ExactLifecycleTests(unittest.TestCase):
         self.gateway.mutate = uncertain
         with self.assertRaisesRegex(RuntimeError, "response lost"):
             self.execute()
-        self.assertEqual(["claim", "acknowledge"], self.gateway.calls)
+        self.assertEqual([GENERATION_BOUND_CLAIM, "acknowledge"], self.gateway.calls)
         self.assertEqual(1, len(get_state(self.store).claims))
         self.checkout.assert_not_called()
 
@@ -158,7 +158,7 @@ class ExactLifecycleTests(unittest.TestCase):
         self.execute()
         with self.assertRaisesRegex(SelectionChanged, "replay"):
             self.execute()
-        self.assertEqual(["claim", "acknowledge", "claim"], self.gateway.calls)
+        self.assertEqual([GENERATION_BOUND_CLAIM, "acknowledge", GENERATION_BOUND_CLAIM], self.gateway.calls)
         self.assertEqual(1, len(get_state(self.store).claims))
 
     def test_real_actions_gateway_replay_does_not_return_second_execution(self):
@@ -179,7 +179,7 @@ class ExactLifecycleTests(unittest.TestCase):
             payload["inputs"]["operation"] for method, _, payload in fake.requests
             if method == "POST"
         ]
-        self.assertEqual(operations, ["claim", "acknowledge", "claim"])
+        self.assertEqual(operations, [GENERATION_BOUND_CLAIM, "acknowledge", GENERATION_BOUND_CLAIM])
         self.assertEqual(before, fake.store.body)
         self.checkout.assert_called_once_with()
 
@@ -196,7 +196,7 @@ class ExactLifecycleTests(unittest.TestCase):
             payload["inputs"]["operation"] for method, _, payload in fake.requests
             if method == "POST"
         ]
-        self.assertEqual(operations, ["claim"])
+        self.assertEqual(operations, [GENERATION_BOUND_CLAIM])
         self.checkout.assert_not_called()
         # Missing proof after a successful write is ambiguous, not no mutation.
         self.assertEqual(1, len(get_state(fake.store).claims))
@@ -206,7 +206,7 @@ class ExactLifecycleTests(unittest.TestCase):
         session.release(idempotency_key="fixture:finished")
         with self.assertRaisesRegex(SelectionChanged, "replay"):
             self.execute(request_id="different:attempt")
-        self.assertEqual(["claim", "acknowledge", "release", "claim"], self.gateway.calls)
+        self.assertEqual([GENERATION_BOUND_CLAIM, "acknowledge", "release", GENERATION_BOUND_CLAIM], self.gateway.calls)
         self.assertEqual({}, get_state(self.store).claims)
 
     def test_same_root_different_worker_is_idempotency_conflict(self):
@@ -218,7 +218,7 @@ class ExactLifecycleTests(unittest.TestCase):
                          result=dict(self.result, coordinator_worker_id=other),
                          match=replace(self.match, worker_id=other))
         self.assertEqual({}, get_state(self.store).claims)
-        self.assertEqual(["claim", "acknowledge", "release", "claim"], self.gateway.calls)
+        self.assertEqual([GENERATION_BOUND_CLAIM, "acknowledge", "release", GENERATION_BOUND_CLAIM], self.gateway.calls)
 
     def test_different_root_is_not_consumed_by_previous_root(self):
         session, _ = self.execute()
@@ -246,7 +246,7 @@ class ExactLifecycleTests(unittest.TestCase):
                 self.observe.side_effect = [self.row, dict(self.row, **changed)]
                 with self.assertRaises(SelectionChanged):
                     self.execute()
-                self.assertEqual(["claim", "acknowledge", "release"], self.gateway.calls)
+                self.assertEqual([GENERATION_BOUND_CLAIM, "acknowledge", "release"], self.gateway.calls)
                 self.assertEqual({}, get_state(self.store).claims)
                 self.checkout.assert_not_called()
 
@@ -310,7 +310,7 @@ class ExactLifecycleTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "cancelled") as error:
                         self.execute()
                 self.assertIn("current authority not confirmed", str(error.exception.__notes__))
-                self.assertEqual(["claim", "acknowledge"], self.gateway.calls)
+                self.assertEqual([GENERATION_BOUND_CLAIM, "acknowledge"], self.gateway.calls)
                 self.assertEqual(1, len(get_state(self.store).claims))
 
     def test_original_generation_missing_or_changed_is_refused(self):
@@ -322,7 +322,7 @@ class ExactLifecycleTests(unittest.TestCase):
         self.observe.side_effect = [self.row, dict(self.row, expected_previous_generation=1)]
         with self.assertRaisesRegex(SelectionChanged, "generation changed"):
             self.execute()
-        self.assertEqual(["claim", "acknowledge", "release"], self.gateway.calls)
+        self.assertEqual([GENERATION_BOUND_CLAIM, "acknowledge", "release"], self.gateway.calls)
 
     def test_candidate_expiry_during_preclaim_read(self):
         clock = Mock(side_effect=[NOW, NOW+timedelta(minutes=11)])
@@ -336,7 +336,7 @@ class ExactLifecycleTests(unittest.TestCase):
         with self.assertRaises(OSError) as error:
             self.execute(state_reader=reader)
         self.assertIn("recovery unconfirmed", str(error.exception.__notes__))
-        self.assertEqual(["claim", "acknowledge"], self.gateway.calls)
+        self.assertEqual([GENERATION_BOUND_CLAIM, "acknowledge"], self.gateway.calls)
         self.assertEqual(1, len(get_state(self.store).claims))
 
 
