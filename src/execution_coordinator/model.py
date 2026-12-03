@@ -7,6 +7,8 @@ from typing import Any
 
 
 MAX_IDEMPOTENCY_RECORDS = 128
+# A legacy serializer must reject this operation, not ignore its precondition.
+GENERATION_BOUND_CLAIM = "claim_generation_bound"
 
 
 class Role(StrEnum):
