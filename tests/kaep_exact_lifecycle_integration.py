@@ -234,6 +234,20 @@ def main(devflow_path: str) -> None:
             assert len(calls) == 2 and not any(url.endswith("/branches/main") for url in calls)
             assert [r[0] for r in fake.requests] == (["GET"]*3 if known_run else [])
             assert store.body == before
+            if mode in ("ack_response_lost", "release_response_lost"):
+                # A later run's receipt lacks the initial Claim's notice.
+                # Even a caller-supplied run ID may not be used as proof.
+                try:
+                    observe_exact_claim_recovery(
+                        attempt, observe_history=lambda **binding: observe_exact_implementation_history(gh, **binding),
+                        reader=actual_gateway, run_id=101,
+                    )
+                except MutationOutcomeUnknown:
+                    pass
+                else:
+                    raise AssertionError("later run accepted as Claim evidence")
+                assert all(r[0] == "GET" for r in fake.requests)
+                assert store.body == before
             print(json.dumps({"mode": mode, "result": "PASS", "fixture_posts": len(posts),
                               "recovery_posts": 0, "source_reads": len(calls),
                               "known_run": known_run, "non_authorizing": True}), flush=True)
