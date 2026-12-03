@@ -46,7 +46,7 @@ def main(devflow_path: str) -> None:
     reader = _Reader(control, task_doc)
     original = make_request("[[]]", repository=repo, issue=issue,
                             recipient="codex", intent="IMPLEMENT",
-                            request_key="kaep.exact.fixture", request_text="Fixture only",
+                            request_key="kaep.impl.g0.fixture", request_text="Fixture only",
                             expected_head=head, expect_existing_actor="kinoko34077")[0]
 
     def comment(cid, message):
