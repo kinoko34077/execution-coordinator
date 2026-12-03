@@ -131,7 +131,7 @@ class _FakeActions:
             return _Response({"workflow_run_id": self.run_id})
         if request.full_url == f"{REPO}/actions/runs/{self.run_id}/attempts/1/jobs?per_page=100":
             return _Response({"total_count": 1, "jobs": [{
-                "id": 555, "run_id": self.run_id, "run_attempt": 1,
+                "id": 555, "run_id": self.run_id,
                 "name": "mutate", "status": "completed", "conclusion": "success",
                 "check_run_url": f"{REPO}/check-runs/555",
                 **self.replay_job_changes,
@@ -216,12 +216,19 @@ class ActionsMutationGatewayTests(unittest.TestCase):
         self.assertEqual(retry.generation, first.generation)
         self.assertEqual(fake.store.body, before)
 
+    def test_exact_claim_accepts_consistent_optional_job_attempt(self):
+        fake = _FakeActions()
+        fake.replay_job_changes = {"run_attempt": 1}
+        self.assertIs(self._exact_claim(fake).replayed, False)
+
     def test_exact_claim_fails_closed_for_missing_or_wrong_run_evidence(self):
         for changes in (
             {"publish_replay_evidence": False},
             {"run_attempt": 2},
             {"replay_job_changes": {"run_id": 999}},
             {"replay_job_changes": {"run_attempt": 2}},
+            {"replay_job_changes": {"run_attempt": True}},
+            {"replay_job_changes": {"run_attempt": None}},
             {"replay_job_changes": {"name": "other"}},
             {"replay_job_changes": {"check_run_url": f"{REPO}/check-runs/999"}},
             {"replay_annotation_changes": {"message": "{}"}},
