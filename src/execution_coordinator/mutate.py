@@ -66,6 +66,11 @@ def _apply_to_state(
             "claim_source": "github_comment" if operation == "chat_claim" else "internal",
             "pickup_actor_id": verified_actor_id if operation == "chat_claim" else None,
         }
+        if "expected_previous_generation" in payload:
+            expected = payload["expected_previous_generation"]
+            if operation != "claim" or type(expected) is not int or expected < 0:
+                raise ValueError("generation precondition requires a nonnegative integer and internal claim")
+            common_claim["expected_previous_generation"] = expected
         if operation in ("claim", "chat_claim"):
             return claim(state, **common_claim)
         return takeover(state, **common_claim)
