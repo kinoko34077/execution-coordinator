@@ -1,7 +1,11 @@
 """Bounded exact-selection lifecycle; all mutations target an in-memory store."""
 from __future__ import annotations
 
+import os
+import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 from dataclasses import replace
 from datetime import timedelta
 from unittest.mock import Mock
@@ -66,6 +70,82 @@ class ExactLifecycleTests(unittest.TestCase):
                     request_id="exact:request")
         args.update(overrides)
         return execute_exact_selection(**args)
+
+    def _real_git_checkout(self):
+        # No network, target repository or ambient Git configuration. Only
+        # a disposable local repo and two commits made for this test.
+        directory = tempfile.TemporaryDirectory(prefix="kaep-exact-git-")
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        repo = root / "checkout"
+        repo.mkdir()
+        env = {key: value for key, value in os.environ.items()
+               if not key.startswith("GIT_")}
+        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+                   GIT_CEILING_DIRECTORIES=str(root))
+
+        def git(*args, cwd=repo):
+            return subprocess.run(
+                ["git", "-c", "user.name=KAEP fixture",
+                 "-c", "user.email=fixture@example.invalid", *args],
+                cwd=cwd, env=env, check=True, capture_output=True,
+                text=True, timeout=20,
+            ).stdout.strip()
+
+        git("init", "--quiet", "--object-format=sha1")
+        git("commit", "--quiet", "--allow-empty", "-m", "first fixture")
+        first = git("rev-parse", "--verify", "HEAD^{commit}")
+        git("commit", "--quiet", "--allow-empty", "-m", "second fixture")
+        second = git("rev-parse", "--verify", "HEAD^{commit}")
+        self.assertNotEqual(first, second)
+        git("checkout", "--quiet", "--detach", first)
+
+        self.binding = dict(self.binding, expected_head=first)
+        self.row = dict(self.row, expected_head=first, observed_head=first)
+        self.observe.return_value = self.row
+        self.bootstrap = replace(self.bootstrap, base_sha=first)
+        return root, git, first, second
+
+    def test_real_git_detached_head_matches_original(self):
+        _, git, first, _ = self._real_git_checkout()
+        session, request = self.execute(
+            read_checkout_head=lambda: git("rev-parse", "--verify", "HEAD^{commit}"),
+        )
+        self.assertEqual(first, request.bootstrap.base_sha)
+        self.assertEqual(first, get_state(self.store).claims[session.claim_id].base_sha)
+        self.assertEqual([GENERATION_BOUND_CLAIM, "acknowledge"], self.gateway.calls)
+
+    def test_real_git_head_moved_after_ack_rejects_and_releases(self):
+        _, git, _, second = self._real_git_checkout()
+        original_mutate = self.gateway.mutate
+
+        def mutate(**kwargs):
+            result = original_mutate(**kwargs)
+            if kwargs["operation"] == "acknowledge":
+                git("checkout", "--quiet", "--detach", second)
+            return result
+
+        self.gateway.mutate = mutate
+        with self.assertRaisesRegex(ValueError, "HEAD mismatch"):
+            self.execute(
+                read_checkout_head=lambda: git("rev-parse", "--verify", "HEAD^{commit}"),
+            )
+        self.assertEqual(second, git("rev-parse", "--verify", "HEAD^{commit}"))
+        self.assertEqual([GENERATION_BOUND_CLAIM, "acknowledge", "release"],
+                         self.gateway.calls)
+        self.assertEqual({}, get_state(self.store).claims)
+
+    def test_real_git_checkout_unreadable_rejects_and_releases(self):
+        root, git, _, _ = self._real_git_checkout()
+        missing = root / "not-a-repository"
+        missing.mkdir()
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.execute(read_checkout_head=lambda: git(
+                "rev-parse", "--verify", "HEAD^{commit}", cwd=missing,
+            ))
+        self.assertEqual([GENERATION_BOUND_CLAIM, "acknowledge", "release"],
+                         self.gateway.calls)
+        self.assertEqual({}, get_state(self.store).claims)
 
     def test_normal_returns_one_bound_request_without_dispatch(self):
         session, request = self.execute()
