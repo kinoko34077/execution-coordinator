@@ -10,7 +10,9 @@ from datetime import datetime, timedelta, timezone
 
 from execution_coordinator.github_state import GitHubApiError
 from execution_coordinator.model import CoordinatorState, ExecutionState
-from execution_coordinator.mutate import CLAIM_REPLAY_ANNOTATION_TITLE, apply_mutation, main
+from execution_coordinator.mutate import (
+    CLAIM_REPLAY_ANNOTATION_TITLE, apply_mutation, claim_replay_evidence, main,
+)
 from execution_coordinator.snapshot import parse_issue_body, render_issue_body
 
 
@@ -62,6 +64,18 @@ class MutationTests(unittest.TestCase):
         self.assertEqual(1, len(store.comments))
         self.assertIn("CLAIMED", store.comments[0])
         self.assertNotIn("worker-a", store.comments[0])
+
+    def test_claim_replay_evidence_wire_golden_value(self):
+        expected = (
+            '{"claim_id":"fixture-claim","generation":7,'
+            '"key_sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",'
+            '"replayed":true}'
+        )
+        self.assertEqual(claim_replay_evidence("abc", "fixture-claim", 7, True), expected)
+        self.assertEqual(claim_replay_evidence("abc", "fixture-claim", 7, False),
+                         expected.replace("true", "false"))
+        # One-run read-only transport observation; remove after API readback.
+        print(f"::notice title={CLAIM_REPLAY_ANNOTATION_TITLE}::{expected}", flush=True)
 
     def test_cli_emits_bounded_replay_evidence_from_actual_serialized_result(self):
         store = _FakeStore()
