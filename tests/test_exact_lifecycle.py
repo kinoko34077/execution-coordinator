@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import json
 import subprocess
 import tempfile
 import unittest
@@ -15,6 +16,9 @@ from execution_coordinator.capability import CAPABILITY_SCHEMA_VERSION, Candidat
 from execution_coordinator.execution_request import BOOTSTRAP_CONTEXT_SCHEMA_VERSION, BootstrapContext
 from execution_coordinator import engine
 from execution_coordinator.engine import CoordinationError
+from execution_coordinator.exact_claim_recovery import (
+    ExactClaimAttempt, exact_claim_keys, observe_exact_claim_recovery,
+)
 from execution_coordinator.model import GENERATION_BOUND_CLAIM, CoordinatorState, ExecutionState, Role
 from execution_coordinator.query import get_state
 from execution_coordinator.ranking import candidate_fingerprint
@@ -262,6 +266,107 @@ class ExactLifecycleTests(unittest.TestCase):
         self.assertEqual(operations, [GENERATION_BOUND_CLAIM, "acknowledge", GENERATION_BOUND_CLAIM])
         self.assertEqual(before, fake.store.body)
         self.checkout.assert_called_once_with()
+
+    def history_row(self, **changes):
+        row = dict(self.row, history_only=True, preview_only=True,
+                   issue_state_at_read="closed", is_authoritative_assignment=False,
+                   head_freshness="NOT_REVALIDATED",
+                   status="IMPLEMENTATION_CANCEL_REQUEST_OBSERVED")
+        row.pop("observed_head")
+        row.update(changes)
+        return row
+
+    def test_attempt_capture_failure_prevents_dispatch(self):
+        def fail(_attempt):
+            raise RuntimeError("fixture retention unavailable")
+        with self.assertRaisesRegex(RuntimeError, "retention unavailable"):
+            self.execute(capture_claim_attempt=fail)
+        self.assertEqual([], self.gateway.calls)
+        self.assertEqual({}, get_state(self.store).claims)
+        self.checkout.assert_not_called()
+
+    def test_actual_lost_dispatch_capture_and_readonly_history_recovery(self):
+        from execution_coordinator.actions_gateway import MutationOutcomeUnknown
+        from test_actions_gateway import _FakeActions, _gateway
+
+        class LostDispatch(_FakeActions):
+            def __call__(self, request, timeout):
+                response = super().__call__(request, timeout)
+                if request.get_method() == "POST":
+                    raise TimeoutError("fixture response lost")
+                return response
+
+        fake = LostDispatch(pending_polls=0)
+        gateway = _gateway(fake)
+        attempts = []
+        with self.assertRaises(MutationOutcomeUnknown):
+            self.execute(gateway=gateway, state_reader=fake.store,
+                         capture_claim_attempt=attempts.append)
+        attempt, = attempts
+        sent, = [p["inputs"] for method, _, p in fake.requests if method == "POST"]
+        self.assertEqual(json.loads(sent["payload_json"]), json.loads(attempt.payload_json))
+        self.assertEqual(sent["idempotency_key"], attempt.idempotency_key)
+        self.assertEqual(self.binding, json.loads(attempt.source_binding_json))
+        self.assertEqual(exact_claim_keys(self.binding)[0], attempt.idempotency_key)
+        self.assertIsNone(gateway.last_run_id)
+        # The current candidate and worker are not inputs to recovery.
+        before = fake.store.body
+        fake.requests.clear()
+        history = Mock(return_value=self.history_row())
+        observed = observe_exact_claim_recovery(attempt, observe_history=history,
+                                               reader=gateway)
+        history.assert_called_once_with(**self.binding)
+        self.assertEqual("closed", observed.issue_state_at_read)
+        self.assertEqual(1, observed.retained_record.record_generation)
+        self.assertIsNone(observed.retained_record.observed_run_id)
+        self.assertTrue(observed.non_authorizing)
+        self.assertEqual(before, fake.store.body)
+        self.assertEqual([], fake.requests)
+        self.checkout.assert_not_called()
+
+    def test_recovery_known_run_matches_original_and_rejects_changes(self):
+        from execution_coordinator.actions_gateway import MutationOutcomeUnknown
+        from test_actions_gateway import _FakeActions, _gateway
+
+        fake = _FakeActions(pending_polls=0)
+        fake.raw_state_error = TimeoutError("fixture state read lost")
+        gateway = _gateway(fake, timeout=5)
+        attempts = []
+        with self.assertRaises(MutationOutcomeUnknown):
+            self.execute(gateway=gateway, state_reader=fake.store,
+                         capture_claim_attempt=attempts.append)
+        attempt, = attempts
+        self.assertEqual(101, gateway.last_run_id)
+        fake.raw_state_error = None
+        before = fake.store.body
+        fake.requests.clear()
+        history = Mock(return_value=self.history_row(status="IMPLEMENTATION_RESULT_OBSERVED"))
+        result = observe_exact_claim_recovery(attempt, observe_history=history,
+                                             reader=gateway, run_id=gateway.last_run_id)
+        self.assertIs(result.retained_record.run_replayed, False)
+        self.assertEqual(101, result.retained_record.observed_run_id)
+        self.assertEqual(["GET", "GET", "GET"], [r[0] for r in fake.requests])
+        fake.requests.clear()
+        for change in ({"expected_previous_generation": 1},
+                       {"source_fingerprint": "d"*64},
+                       {"history_only": False},
+                       {"head_freshness": "MATCHED_AT_READ"},
+                       {"source_comment_id": True}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                observe_exact_claim_recovery(attempt,
+                    observe_history=Mock(return_value=self.history_row(**change)), reader=gateway)
+        for change in ({"worker_id": "claude:different"},
+                       {"conflict_keys": ["different"]}):
+            payload = dict(json.loads(attempt.payload_json), **change)
+            altered = ExactClaimAttempt.capture(self.binding, payload, attempt.idempotency_key)
+            with self.subTest(change=change), self.assertRaises(MutationOutcomeUnknown):
+                observe_exact_claim_recovery(altered,
+                    observe_history=Mock(return_value=self.history_row()), reader=gateway)
+        with self.assertRaises(ValueError):
+            observe_exact_claim_recovery(replace(attempt, idempotency_key="other"),
+                observe_history=history, reader=gateway)
+        self.assertEqual([], fake.requests)
+        self.assertEqual(before, fake.store.body)
 
     def test_real_actions_gateway_lost_claim_dispatch_never_acknowledges(self):
         from execution_coordinator.actions_gateway import MutationOutcomeUnknown

@@ -28,6 +28,7 @@
 - `src/execution_coordinator/ranking.py` — explicit metadata validation, hard dependency/claimability filters, and deterministic read-only frontier ranking.
 - `src/execution_coordinator/portfolio_metadata.py` — strict portfolio-v2 companion metadata binding into existing ranking/requirements evidence.
 - `src/execution_coordinator/bootstrap_pickup.py` — repository-scoped v1 plus portfolio null-target evidence composition and the existing single-selection claim bridge.
+- `src/execution_coordinator/exact_claim_recovery.py` — internal immutable pre-dispatch KAEP attempt capture and read-only history/retained Claim correlation; no retry, release or live authority. Caller owns retention and authentication. See devflow #885 and EC #222.
 - `src/execution_coordinator/actions_pickup.py` — trusted Issue-comment `/pickup`/`/release` transport, including optional Stage-1 work-class forwarding and omitted-target portfolio pickup.
 - `src/execution_coordinator/capability.py` — versioned worker evidence, exact capability/environment subset matching, and worker-local omission projections.
 - `src/execution_coordinator/autonomous.py` — bounded worker-scoped first-match selection, one serialized claim, acknowledge-before-work, and existing lifecycle release/fencing.
