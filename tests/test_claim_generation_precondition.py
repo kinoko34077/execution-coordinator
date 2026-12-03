@@ -166,11 +166,25 @@ class GenerationPreconditionTests(unittest.TestCase):
         valid = render_issue_body("state", CoordinatorState(generations={key: 1}))
         for invalid in ("state only", valid.replace(": 1", ': "1"'),
                         render_issue_body("state", CoordinatorState(
-                            generations={key.upper(): 1}))):
+                            generations={self.TASK.upper() + "|implementer": 1}))):
             self.store.body = invalid
             with self.subTest(invalid=invalid), self.assertRaises((SnapshotError, ValueError)):
                 self.select(0, "invalid")
             self.assertEqual(invalid, self.store.body)
+
+    def test_missing_precondition_cannot_downgrade_distinct_operation(self):
+        original = self.gateway.mutate
+        before = self.store.body
+
+        def strip_field(**kwargs):
+            kwargs["payload"].pop("expected_previous_generation")
+            return original(**kwargs)
+
+        self.gateway.mutate = strip_field
+        with self.assertRaises(ValueError):
+            self.select(0)
+        self.assertEqual([GENERATION_BOUND_CLAIM], self.gateway.calls)
+        self.assertEqual(before, self.store.body)
 
     def test_wrong_generation_response_stops_before_ack(self):
         first = self.select(0)
