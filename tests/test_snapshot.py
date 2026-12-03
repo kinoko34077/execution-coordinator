@@ -20,6 +20,19 @@ UTC = timezone.utc
 T0 = datetime(2026, 9, 27, 1, 0, tzinfo=UTC)
 
 
+def generation_as_string(body: str, boundary: str) -> str:
+    """Corrupt only a persisted generation's type, independent of JSON whitespace."""
+    start = body.index(BEGIN_MARKER) + len(BEGIN_MARKER)
+    end = body.index(END_MARKER, start)
+    data = json.loads(body[start:end])
+    value = data["generations"][boundary]
+    if type(value) is not int:
+        raise AssertionError("fixture must contain an integer generation")
+    data["generations"][boundary] = str(value)
+    return (body[:start] + "\n" + json.dumps(data, ensure_ascii=False)
+            + "\n" + body[end:])
+
+
 class SnapshotCodecTests(unittest.TestCase):
     def _state(self) -> CoordinatorState:
         claimed = claim(
@@ -157,7 +170,7 @@ class SnapshotCodecTests(unittest.TestCase):
         for i in range((MAX_IDEMPOTENCY_RECORDS - len(state.idempotency) - 2) // 2):
             acquired = claim(
                 state, task=f"owner/repo#{i + 10}", role=Role.IMPLEMENTER,
-                worker_id="worker fixture", now=T0, base_sha="a" * 40,
+                worker_id="worker fixture", conflict_keys=(), now=T0, base_sha="a" * 40,
                 idempotency_key=f"claim-{i:03d}",
             )
             state = release(
@@ -199,7 +212,7 @@ class SnapshotCodecTests(unittest.TestCase):
                 # The next transition must evict exactly the same key.
                 next_state = claim(
                     observed, task="owner/repo#1000", role=Role.IMPLEMENTER,
-                    worker_id="new-worker", now=T0,
+                    worker_id="new-worker", conflict_keys=(), now=T0,
                     idempotency_key="next-claim",
                 ).state
                 self.assertEqual(MAX_IDEMPOTENCY_RECORDS, len(next_state.idempotency))
