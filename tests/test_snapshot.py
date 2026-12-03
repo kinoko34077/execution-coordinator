@@ -85,6 +85,58 @@ class SnapshotCodecTests(unittest.TestCase):
         state = parse_issue_body(body)
         self.assertEqual(CoordinatorState.empty(), state)
 
+    def test_persisted_read_distinguishes_explicit_empty_from_missing(self) -> None:
+        with self.assertRaisesRegex(SnapshotError, "marker pair"):
+            parse_issue_body("human only", require_persisted_snapshot=True)
+        state = parse_issue_body(
+            render_issue_body("human", CoordinatorState.empty()),
+            require_persisted_snapshot=True,
+        )
+        self.assertEqual(state, CoordinatorState.empty())
+        self.assertEqual(parse_issue_body("human only"), CoordinatorState.empty())
+
+    def test_persisted_read_rejects_ambiguous_generation_types(self) -> None:
+        for invalid in (True, False, "1", 1.0, 1.9, -1, None):
+            with self.subTest(invalid=invalid):
+                payload = self._payload()
+                payload["generations"]["other/task#2|implementer"] = invalid
+                with self.assertRaises(SnapshotError):
+                    parse_issue_body(self._body(payload), require_persisted_snapshot=True)
+        # Legacy coercion remains intentional for existing callers only.
+        payload = self._payload()
+        key = next(iter(payload["generations"]))
+        payload["generations"][key] = "1"
+        self.assertEqual(parse_issue_body(self._body(payload)).generations[key], 1)
+
+    def test_persisted_read_rejects_claim_generation_coercion(self) -> None:
+        for invalid in (True, "1", 1.0, 1.9, 0, -1, None):
+            with self.subTest(invalid=invalid):
+                payload = self._payload()
+                next(iter(payload["claims"].values()))["generation"] = invalid
+                with self.assertRaises(SnapshotError):
+                    parse_issue_body(self._body(payload), require_persisted_snapshot=True)
+
+    def test_persisted_read_rejects_duplicate_keys_and_nonfinite_constants(self) -> None:
+        for payload in (
+            '{"schema_version":1,"claims":{},"generations":{},"generations":{},"idempotency":{}}',
+            '{"schema_version":1,"claims":{},"generations":{"task|implementer":2,"task|implementer":0},"idempotency":{}}',
+            '{"schema_version":1,"claims":{},"generations":{"task|implementer":NaN},"idempotency":{}}',
+            '{"schema_version":true,"claims":{},"generations":{},"idempotency":{}}',
+        ):
+            with self.subTest(payload=payload), self.assertRaises(SnapshotError):
+                parse_issue_body(
+                    f"{BEGIN_MARKER}\n{payload}\n{END_MARKER}",
+                    require_persisted_snapshot=True,
+                )
+
+    def test_persisted_read_preserves_real_snapshot_and_legacy_boundary_names(self) -> None:
+        expected = self._state()
+        expected.generations["owner/repo#historical-smoke|implementer"] = 4
+        actual = parse_issue_body(
+            render_issue_body("header", expected), require_persisted_snapshot=True,
+        )
+        self.assertEqual(actual, expected)
+
     def test_render_preserves_human_text_and_round_trips_deterministically(self) -> None:
         prefix = "# Execution Coordination State\n\nDo not edit the machine snapshot manually.\n"
         state = self._state()
