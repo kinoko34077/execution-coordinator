@@ -538,6 +538,8 @@ def execute_exact_selection(
                 or row.get("kind") != "REQUEST" or row.get("intent") != "IMPLEMENT"
                 or row.get("read_only") is not True
                 or row.get("can_authorize_execution") is not False
+                or type(row.get("expected_previous_generation")) is not int
+                or row["expected_previous_generation"] < 0
                 or "cancellation_observation" in row
                 or any(row.get(k) != binding[k] for k in (
                     "source_comment_id", "source_message_id", "source_fingerprint"
@@ -548,17 +550,20 @@ def execute_exact_selection(
     # No expiry pass, no broader fallback. Any original-read failure occurs
     # before the single existing Claim lane. A replay/ambiguous ACK never
     # reaches recovery or a new execution request.
-    reobserve()
+    original_generation = reobserve()["expected_previous_generation"]
     if not match.requirements.observed_at <= clock() <= match.requirements.fresh_until:
         raise SelectionChanged("exact candidate evidence expired before claim")
     session = execute_selection(
         result, live_candidates, gateway,
         claim_key=claim_key, acknowledge_key=acknowledge_key,
         base_sha=head, reject_replay=True,
+        expected_previous_generation=original_generation,
     )
     claim_id, generation = session.claim_id, session.generation
     try:
         row = reobserve()
+        if row["expected_previous_generation"] != original_generation:
+            raise SelectionChanged("original generation changed after claim")
         checkout = read_checkout_head()
         current = get_state(state_reader)
         now = clock()
