@@ -50,6 +50,7 @@ class ExactLifecycleTests(unittest.TestCase):
                         observed_head=self.HEAD, head_freshness="MATCHED_AT_READ",
                         status="IMPLEMENTATION_REQUEST_OBSERVED", kind="REQUEST",
                         intent="IMPLEMENT", read_only=True, can_authorize_execution=False,
+                        expected_previous_generation=0,
                         source_comment_id=11, source_message_id="msg_original",
                         source_fingerprint="c"*64)
         self.observe = Mock(return_value=self.row)
@@ -183,7 +184,8 @@ class ExactLifecycleTests(unittest.TestCase):
         session, _ = self.execute()
         session.release(idempotency_key="fixture:finished")
         binding = dict(self.binding, source_message_id="msg_new")
-        self.observe.return_value = dict(self.row, source_message_id="msg_new")
+        self.observe.return_value = dict(self.row, source_message_id="msg_new",
+                                         expected_previous_generation=1)
         next_session, _ = self.execute(source_binding=binding, request_id="different:request")
         self.assertEqual(2, next_session.generation)
 
@@ -270,6 +272,17 @@ class ExactLifecycleTests(unittest.TestCase):
                 self.assertIn("current authority not confirmed", str(error.exception.__notes__))
                 self.assertEqual(["claim", "acknowledge"], self.gateway.calls)
                 self.assertEqual(1, len(get_state(self.store).claims))
+
+    def test_original_generation_missing_or_changed_is_refused(self):
+        for invalid in (None, True, -1, "0"):
+            self.observe.return_value = dict(self.row, expected_previous_generation=invalid)
+            with self.assertRaises(SelectionChanged):
+                self.execute()
+        self.assertEqual([], self.gateway.calls)
+        self.observe.side_effect = [self.row, dict(self.row, expected_previous_generation=1)]
+        with self.assertRaisesRegex(SelectionChanged, "generation changed"):
+            self.execute()
+        self.assertEqual(["claim", "acknowledge", "release"], self.gateway.calls)
 
     def test_candidate_expiry_during_preclaim_read(self):
         clock = Mock(side_effect=[NOW, NOW+timedelta(minutes=11)])
