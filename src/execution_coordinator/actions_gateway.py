@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import time
+from dataclasses import dataclass, field
 from http.client import HTTPException
 from typing import Callable, TypeVar
 from urllib.error import HTTPError, URLError
@@ -10,10 +11,10 @@ from urllib.request import Request, urlopen
 
 from .engine import CoordinationError
 from .github_state import GitHubApiError, StateStoreError
-from .model import IdempotencyRecord, MutationResult
+from .model import GENERATION_BOUND_CLAIM, IdempotencyRecord, MutationResult, Role
 from .mutate import (
     CLAIM_REPLAY_ANNOTATION_TITLE, REJECTION_ANNOTATION_TITLE, claim_replay_evidence,
-    validate_generation_bound_operation,
+    validate_generation_bound_operation, _apply_to_state,
 )
 from .snapshot import SnapshotError, parse_issue_body
 
@@ -41,6 +42,17 @@ class MutationOutcomeUnknown(RuntimeError):
     This is deliberately not a ``CoordinationError``: ``AgentSession`` treats
     it as ambiguous and fences instead of assuming either outcome.
     """
+
+
+@dataclass(frozen=True, slots=True)
+class ClaimRecoveryObservation:
+    """Historical record observation, never live authority or retry permission."""
+
+    record_claim_id: str
+    record_generation: int
+    observed_run_id: int | None
+    run_replayed: bool | None
+    non_authorizing: bool = field(default=True, init=False)
 
 
 class ActionsMutationGateway:
@@ -141,7 +153,7 @@ class ActionsMutationGateway:
         read: Callable[[], _Observation],
         *,
         deadline: float,
-        run_id: int,
+        run_id: int | None,
         phase: str,
     ) -> _Observation:
         """Retry only read-side 404 within the existing observation budget.
@@ -279,6 +291,74 @@ class ActionsMutationGateway:
             ):
                 return replayed
         raise unknown()
+
+    def observe_generation_bound_claim(
+        self, *, payload: dict[str, object], idempotency_key: str,
+        run_id: int | None = None,
+    ) -> ClaimRecoveryObservation:
+        """Read the original attempt's retained record and optional run notice.
+
+        An independently authorized caller must supply the original unchanged
+        payload/key and (if known) the dispatch's own run ID. No search for a
+        missing run, no POST, no local session reconstruction, no state write.
+        A matching historical record is not proof of live ownership, external
+        effects, source freshness, or permission to retry/release.
+        """
+        if (type(payload) is not dict or type(idempotency_key) is not str
+                or not idempotency_key.strip()
+                or (run_id is not None and (type(run_id) is not int or run_id < 1))):
+            raise ValueError("invalid generation-bound claim observation input")
+        validate_generation_bound_operation(GENERATION_BOUND_CLAIM, payload)
+        deadline = self._monotonic() + self._timeout
+        if run_id is not None and self._wait_for_conclusion(
+            run_id, deadline=deadline, require_initial_attempt=True,
+        ) != "success":
+            raise MutationOutcomeUnknown("generation-bound claim run success not proven")
+
+        try:
+            state = parse_issue_body(self._observe(
+                self._state_reader, deadline=deadline, run_id=run_id,
+                phase="claim recovery snapshot",
+            ), require_persisted_snapshot=True)
+        except SnapshotError as exc:
+            raise MutationOutcomeUnknown("claim recovery snapshot invalid") from exc
+
+        def unknown() -> MutationOutcomeUnknown:
+            return MutationOutcomeUnknown("matching retained claim record not established")
+
+        record = state.idempotency.get(idempotency_key)
+        generation = payload["expected_previous_generation"] + 1
+        boundary = f"{payload['task']}|implementer"
+        if (record is None or type(record.claim_id) is not str
+                or not record.claim_id or type(record.generation) is not int
+                or record.generation != generation or len(record.events) != 1
+                or state.generations.get(boundary, 0) < generation
+                or any(key.casefold() == boundary.casefold() and key != boundary
+                       for key in state.generations)):
+            raise unknown()
+        event = record.events[0]
+        if (event.kind != "CLAIMED" or event.claim_id != record.claim_id
+                or event.task != payload["task"] or event.role is not Role.IMPLEMENTER
+                or type(event.generation) is not int or event.generation != generation):
+            raise unknown()
+        # The pure engine checks the *same* normalized request fingerprint as
+        # the writer. Only call it with the existing retained key; this is a
+        # replay lookup, not a new state transition or a serialized mutation.
+        try:
+            replay = _apply_to_state(
+                state, operation=GENERATION_BOUND_CLAIM, payload=payload,
+                idempotency_key=idempotency_key, now=event.at,
+            )
+        except (ValueError, TypeError, CoordinationError) as exc:
+            raise unknown() from exc
+        if replay.replayed is not True or replay.state is not state:
+            raise unknown()
+        run_replayed = self._claim_replayed(
+            run_id, deadline=deadline, idempotency_key=idempotency_key, record=record,
+        ) if run_id is not None else None
+        return ClaimRecoveryObservation(
+            record.claim_id, generation, run_id, run_replayed,
+        )
 
     def mutate(
         self,
