@@ -340,7 +340,7 @@ def render_issue_body(existing_body: str, state: CoordinatorState) -> str:
         state_to_data(state),
         ensure_ascii=False,
         sort_keys=False,
-        indent=2,
+        separators=(",", ":"),
     )
     block = f"{BEGIN_MARKER}\n{payload}\n{END_MARKER}"
     bounds = _marker_bounds(existing_body)
