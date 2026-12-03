@@ -401,6 +401,7 @@ def execute_selection(
     chat_source_comment_id: int | None = None,
     base_sha: str | None = None,
     reject_replay: bool = False,
+    expected_previous_generation: int | None = None,
 ) -> AgentSession:
     """Claim then acknowledge the classifier's selection.  One claim only.
 
@@ -409,6 +410,10 @@ def execute_selection(
     and ends the discovery cycle.
     """
 
+    if expected_previous_generation is not None and (
+        not reject_replay or base_sha is None or chat_source_comment_id is not None
+    ):
+        raise ValueError("generation precondition requires exact internal selection")
     if base_sha is not None and (
         type(base_sha) is not str or re.fullmatch(r"[0-9a-f]{40}", base_sha) is None
         or result.get("disposition") != "CLAIM_AND_WORK"
@@ -436,6 +441,7 @@ def execute_selection(
         conflict_keys=candidate.conflict_keys,
         source_comment_id=chat_source_comment_id,
         base_sha=base_sha,
+        expected_previous_generation=expected_previous_generation,
     )
     claimed = session.claim(idempotency_key=claim_key)
     if reject_replay and claimed.replayed:
