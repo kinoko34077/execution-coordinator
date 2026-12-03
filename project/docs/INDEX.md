@@ -20,7 +20,7 @@
 
 - `src/execution_coordinator/model.py` — runtime data model and bounded idempotency retention invariant.
 - `src/execution_coordinator/engine.py` — pure claim/lease/fencing state transitions.
-- `src/execution_coordinator/snapshot.py` — strict system-Issue snapshot codec with retention-order preservation.
+- `src/execution_coordinator/snapshot.py` — strict system-Issue snapshot codec with retention-order preservation. Writes compact JSON (schema v1, same fields and retention order); legacy whitespace-formatted snapshots remain readable.
 - `src/execution_coordinator/github_state.py` — GitHub Issue REST state adapter.
 - `src/execution_coordinator/query.py` — existing strict read-only snapshot reader; `get_state_result()` preserves validated source `updated_at` metadata.
 - `src/execution_coordinator/frontier.py` — read-only composition of trusted discovery, runtime state and claimability projections.
