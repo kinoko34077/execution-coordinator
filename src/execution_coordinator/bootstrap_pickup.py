@@ -16,7 +16,6 @@ No selection logic lives here; this module never picks a candidate itself.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import importlib
 import json
 import os
@@ -45,6 +44,9 @@ from .discovery import (
     IssueReader,
     _sections,
     _strip_code_value,
+)
+from .exact_claim_recovery import (
+    ExactClaimAttempt, exact_claim_keys, exact_source_binding, exact_source_matches, exact_task,
 )
 from .managed_frontier import ManagedFrontierResult, enumerate_managed_frontier
 from .model import ExecutionState, Role
@@ -402,6 +404,7 @@ def execute_selection(
     base_sha: str | None = None,
     reject_replay: bool = False,
     expected_previous_generation: int | None = None,
+    before_claim_dispatch: Callable[[dict[str, object]], None] | None = None,
 ) -> AgentSession:
     """Claim then acknowledge the classifier's selection.  One claim only.
 
@@ -443,7 +446,7 @@ def execute_selection(
         base_sha=base_sha,
         expected_previous_generation=expected_previous_generation,
     )
-    claimed = session.claim(idempotency_key=claim_key)
+    claimed = session.claim(idempotency_key=claim_key, before_dispatch=before_claim_dispatch)
     if reject_replay and claimed.replayed:
         raise SelectionChanged("claim replay requires reconciliation; no new execution")
     acknowledged = session.acknowledge(idempotency_key=acknowledge_key)
@@ -465,6 +468,7 @@ def execute_exact_selection(
     read_checkout_head: Callable[[], str],
     clock: Callable[[], datetime],
     request_id: str,
+    capture_claim_attempt: Callable[[ExactClaimAttempt], None] | None = None,
 ) -> tuple[AgentSession, ExecutionRequest]:
     """Internal integration candidate, not a production entry or permission gate.
 
@@ -474,23 +478,12 @@ def execute_exact_selection(
     arguments nor a successful observation grant worker authority. No dispatch.
     A returned request is bounded evidence, not an atomic external fence.
     """
-    binding = dict(source_binding)
-    if set(binding) != {
-        "repository", "issue_number", "recipient", "source_comment_id",
-        "source_message_id", "source_fingerprint", "expected_head",
-    }:
-        raise ValueError("exact original binding required")
+    binding = exact_source_binding(source_binding)
     repository = binding["repository"]
     issue = binding["issue_number"]
     head = binding["expected_head"]
     recipient = binding["recipient"]
-    if (type(repository) is not str
-            or re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository) is None
-            or type(issue) is not int or issue < 1
-            or type(head) is not str or re.fullmatch(r"[0-9a-f]{40}", head) is None
-            or type(recipient) is not str or recipient not in ("codex", "claude-code")):
-        raise ValueError("invalid exact original binding")
-    task = f"{repository}#{issue}"
+    task = exact_task(binding)
     worker = result.get("coordinator_worker_id")
     system = "codex" if recipient == "codex" else "claude"
     if (type(worker) is not str or not worker.startswith(system + ":")
@@ -518,32 +511,16 @@ def execute_exact_selection(
     # serialized engine as the only replay authority. Its retention is
     # bounded; this is not permanent consumption or permission to retry
     # after eviction.
-    source_message_id = binding["source_message_id"]
-    if (type(source_message_id) is not str
-            or re.fullmatch(r"msg_[A-Za-z0-9_-]{1,72}", source_message_id) is None):
-        raise ValueError("invalid original message ID")
-    root_key = "kaep:exact:" + hashlib.sha256(
-        json.dumps([task.casefold(), source_message_id], separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
-    claim_key, acknowledge_key, release_key = (
-        f"{root_key}:{operation}" for operation in ("claim", "ack", "release")
-    )
+    claim_key, acknowledge_key, release_key = exact_claim_keys(binding)
 
     def reobserve() -> dict[str, Any]:
         row = observe_source(**binding)
-        if (type(row) is not dict or row.get("task_ref") != task
-                or row.get("expected_head") != head or row.get("observed_head") != head
+        if (not exact_source_matches(row, binding)
+                or row.get("observed_head") != head
                 or row.get("head_freshness") != "MATCHED_AT_READ"
+                or row.get("history_only") is True
                 or row.get("status") not in ("IMPLEMENTATION_REQUEST_OBSERVED", "IMPLEMENTATION_ACK_OBSERVED")
-                or row.get("kind") != "REQUEST" or row.get("intent") != "IMPLEMENT"
-                or row.get("read_only") is not True
-                or row.get("can_authorize_execution") is not False
-                or type(row.get("expected_previous_generation")) is not int
-                or row["expected_previous_generation"] < 0
-                or "cancellation_observation" in row
-                or any(row.get(k) != binding[k] for k in (
-                    "source_comment_id", "source_message_id", "source_fingerprint"
-                ))):
+                or "cancellation_observation" in row):
             raise SelectionChanged("exact source no longer pending or bound")
         return row
 
@@ -553,11 +530,17 @@ def execute_exact_selection(
     original_generation = reobserve()["expected_previous_generation"]
     if not match.requirements.observed_at <= clock() <= match.requirements.fresh_until:
         raise SelectionChanged("exact candidate evidence expired before claim")
+    def capture(payload: dict[str, object]) -> None:
+        if payload["expected_previous_generation"] != original_generation:
+            raise SelectionChanged("captured claim generation differs from original")
+        capture_claim_attempt(ExactClaimAttempt.capture(binding, payload, claim_key))
+
     session = execute_selection(
         result, live_candidates, gateway,
         claim_key=claim_key, acknowledge_key=acknowledge_key,
         base_sha=head, reject_replay=True,
         expected_previous_generation=original_generation,
+        before_claim_dispatch=capture if capture_claim_attempt is not None else None,
     )
     claim_id, generation = session.claim_id, session.generation
     try:
