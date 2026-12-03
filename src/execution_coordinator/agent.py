@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Callable, Protocol, TypeVar
 
-from .model import Claim, ExecutionState, MutationResult, Role, WaitReason
+from .model import GENERATION_BOUND_CLAIM, Claim, ExecutionState, MutationResult, Role, WaitReason
 
 
 class MutationGateway(Protocol):
@@ -227,7 +227,8 @@ class AgentSession:
     def claim(self, *, idempotency_key: str) -> MutationResult:
         self._ensure_claimable()
         result = self._gateway.mutate(
-            operation="chat_claim" if self._source_comment_id is not None else "claim",
+            operation=(GENERATION_BOUND_CLAIM if self._expected_previous_generation is not None
+                       else "chat_claim" if self._source_comment_id is not None else "claim"),
             payload={
                 **({"source_comment_id": self._source_comment_id} if self._source_comment_id is not None else {}),
                 "task": self._task,

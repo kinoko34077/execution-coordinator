@@ -14,11 +14,12 @@ from execution_coordinator.actions_gateway import (
 from execution_coordinator.agent import AgentSession
 from execution_coordinator.engine import CoordinationError
 from execution_coordinator.github_state import GitHubApiError, StateStoreError
-from execution_coordinator.model import CoordinatorState, Role
+from execution_coordinator.model import GENERATION_BOUND_CLAIM, CoordinatorState, Role
 from execution_coordinator.mutate import (
     CLAIM_REPLAY_ANNOTATION_TITLE,
     REJECTION_ANNOTATION_TITLE,
     claim_replay_evidence,
+    validate_generation_bound_operation,
     apply_mutation,
     rejection_annotation,
 )
@@ -113,8 +114,7 @@ class _FakeActions:
                         now=self.now,
                     )
                     self.replay_annotations = []
-                    if (self.publish_replay_evidence and inputs["operation"] == "claim"
-                            and payload.get("expected_previous_generation") is not None):
+                    if self.publish_replay_evidence and inputs["operation"] == GENERATION_BOUND_CLAIM:
                         annotation = {
                             "title": CLAIM_REPLAY_ANNOTATION_TITLE,
                             "annotation_level": "notice",
@@ -198,12 +198,51 @@ class ActionsMutationGatewayTests(unittest.TestCase):
 
     def _exact_claim(self, fake):
         return _gateway(fake).mutate(
-            operation="claim",
+            operation=GENERATION_BOUND_CLAIM,
             payload={"task": "owner/repo#1", "role": "implementer",
                      "worker_id": "w1", "base_sha": "a" * 40,
                      "expected_previous_generation": 0},
             idempotency_key="exact:claim",
         )
+
+    def test_generation_bound_client_rejects_legacy_operation_before_dispatch(self):
+        fake = _FakeActions()
+        with self.assertRaises(ValueError):
+            _gateway(fake).mutate(operation="claim",
+                                  payload={"expected_previous_generation": 0},
+                                  idempotency_key="bad")
+        self.assertEqual([], fake.requests)
+
+    def test_generation_bound_validator_rejects_nonimplementer_before_dispatch(self):
+        fake = _FakeActions()
+        payload = {"task": "owner/repo#1", "role": "reviewer", "worker_id": "w1",
+                   "base_sha": "a" * 40, "expected_previous_generation": 0}
+        with self.assertRaises(ValueError):
+            validate_generation_bound_operation(GENERATION_BOUND_CLAIM, payload)
+        with self.assertRaises(ValueError):
+            _gateway(fake).mutate(operation=GENERATION_BOUND_CLAIM,
+                                  payload=payload, idempotency_key="bad")
+        self.assertEqual([], fake.requests)
+
+    def test_exact_claim_rejects_legacy_coerced_snapshot_readback(self):
+        fake = _FakeActions()
+        read_body = fake.load_body
+
+        def legacy_readback():
+            # The commit and notice are genuine; only the observation is
+            # malformed in a way the legacy decoder would coerce to integer 1.
+            body = read_body()
+            old = '"owner/repo#1|implementer": 1'
+            self.assertIn(old, body)
+            malformed = body.replace(old, '"owner/repo#1|implementer": "1"')
+            self.assertEqual(parse_issue_body(body), parse_issue_body(malformed))
+            return malformed
+
+        fake.load_body = legacy_readback
+        with self.assertRaises(MutationOutcomeUnknown):
+            self._exact_claim(fake)
+        self.assertIn("exact:claim", parse_issue_body(fake.store.body).idempotency)
+        self.assertEqual(1, sum(r[0] == "POST" for r in fake.requests))
 
     def test_exact_claim_preserves_serialized_replayed_result(self):
         fake = _FakeActions()

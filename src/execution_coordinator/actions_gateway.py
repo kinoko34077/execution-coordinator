@@ -13,6 +13,7 @@ from .github_state import GitHubApiError, StateStoreError
 from .model import IdempotencyRecord, MutationResult
 from .mutate import (
     CLAIM_REPLAY_ANNOTATION_TITLE, REJECTION_ANNOTATION_TITLE, claim_replay_evidence,
+    validate_generation_bound_operation,
 )
 from .snapshot import SnapshotError, parse_issue_body
 
@@ -286,10 +287,10 @@ class ActionsMutationGateway:
         payload: dict[str, object],
         idempotency_key: str,
     ) -> MutationResult:
+        exact_claim = validate_generation_bound_operation(operation, payload)
         run_id = self._dispatch(operation, payload, idempotency_key)
         self.last_run_id = run_id
         deadline = self._monotonic() + self._timeout
-        exact_claim = operation == "claim" and payload.get("expected_previous_generation") is not None
         conclusion = self._wait_for_conclusion(
             run_id, deadline=deadline, require_initial_attempt=exact_claim,
         )
@@ -299,7 +300,7 @@ class ActionsMutationGateway:
                 deadline=deadline,
                 run_id=run_id,
                 phase="authoritative snapshot readback",
-            ))
+            ), require_persisted_snapshot=exact_claim)
         except SnapshotError as exc:
             raise MutationOutcomeUnknown(
                 f"run {run_id} authoritative snapshot could not be validated"
