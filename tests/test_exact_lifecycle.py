@@ -24,6 +24,7 @@ from execution_coordinator.query import get_state
 from execution_coordinator.ranking import candidate_fingerprint
 from execution_coordinator.snapshot import SnapshotError, parse_issue_body, render_issue_body
 from test_bootstrap_pickup import NOW, _control, _gather, _Store, _Gateway
+from test_snapshot import generation_as_string
 
 
 class ExactLifecycleTests(unittest.TestCase):
@@ -547,9 +548,7 @@ class ExactLifecycleTests(unittest.TestCase):
 
                 def read_malformed():
                     body = self.store.body
-                    original = '"owner/repo#8|implementer": 1'
-                    self.assertIn(original, body)
-                    malformed = body.replace(original, '"owner/repo#8|implementer": "1"')
+                    malformed = generation_as_string(body, "owner/repo#8|implementer")
                     self.assertEqual(parse_issue_body(body), parse_issue_body(malformed))
                     return malformed
 

@@ -4,19 +4,33 @@ import json
 import unittest
 from datetime import datetime, timezone
 
-from execution_coordinator.engine import claim, wait
-from execution_coordinator.model import CoordinatorState, Role, WaitReason
+from execution_coordinator.engine import claim, release, wait
+from execution_coordinator.model import CoordinatorState, MAX_IDEMPOTENCY_RECORDS, Role, WaitReason
 from execution_coordinator.snapshot import (
     BEGIN_MARKER,
     END_MARKER,
     SnapshotError,
     parse_issue_body,
     render_issue_body,
+    state_to_data,
 )
 
 
 UTC = timezone.utc
 T0 = datetime(2026, 9, 27, 1, 0, tzinfo=UTC)
+
+
+def generation_as_string(body: str, boundary: str) -> str:
+    """Corrupt only a persisted generation's type, independent of JSON whitespace."""
+    start = body.index(BEGIN_MARKER) + len(BEGIN_MARKER)
+    end = body.index(END_MARKER, start)
+    data = json.loads(body[start:end])
+    value = data["generations"][boundary]
+    if type(value) is not int:
+        raise AssertionError("fixture must contain an integer generation")
+    data["generations"][boundary] = str(value)
+    return (body[:start] + "\n" + json.dumps(data, ensure_ascii=False)
+            + "\n" + body[end:])
 
 
 class SnapshotCodecTests(unittest.TestCase):
@@ -148,6 +162,65 @@ class SnapshotCodecTests(unittest.TestCase):
         self.assertEqual(1, first.count(BEGIN_MARKER))
         self.assertEqual(1, first.count(END_MARKER))
         self.assertEqual(state, parse_issue_body(first))
+
+    def test_compact_snapshot_preserves_full_retention_and_legacy_format(self) -> None:
+        # Saturate the real engine's retained-record budget without involving
+        # GitHub, including Unicode, escapes and literal spaces in values.
+        state = self._state()
+        for i in range((MAX_IDEMPOTENCY_RECORDS - len(state.idempotency) - 2) // 2):
+            acquired = claim(
+                state, task=f"owner/repo#{i + 10}", role=Role.IMPLEMENTER,
+                worker_id="worker fixture", conflict_keys=(), now=T0, base_sha="a" * 40,
+                idempotency_key=f"claim-{i:03d}",
+            )
+            state = release(
+                acquired.state, claim_id=acquired.claim_id,
+                generation=acquired.generation, now=T0,
+                idempotency_key=f"release-{i:03d}",
+            ).state
+        acquired = claim(
+            state, task="owner/repo#999", role=Role.IMPLEMENTER,
+            worker_id='worker 日本語 "fixture"', conflict_keys=("path:空 白",),
+            base_sha="b" * 40, branch="work/日本語",
+            now=T0, idempotency_key="last-claim",
+        )
+        state = wait(
+            acquired.state, claim_id=acquired.claim_id,
+            generation=acquired.generation, reason=WaitReason.CI,
+            evidence_ref='fixture "with spaces" \\ path 日本語',
+            now=T0, idempotency_key="last-wait",
+        ).state
+        self.assertEqual(MAX_IDEMPOTENCY_RECORDS, len(state.idempotency))
+        data = state_to_data(state)
+        prefix, suffix = "# Human header\n\n", "\n\nHuman suffix\n"
+        legacy = (f"{prefix}{BEGIN_MARKER}\n"
+                  + json.dumps(data, ensure_ascii=False, indent=2)
+                  + f"\n{END_MARKER}{suffix}")
+        compact = render_issue_body(legacy, state)
+        self.assertEqual(
+            prefix + BEGIN_MARKER + "\n"
+            + json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+            + "\n" + END_MARKER + suffix, compact,
+        )
+        self.assertLess(len(compact.encode("utf-8")), len(legacy.encode("utf-8")))
+        for strict in (False, True):
+            for body in (legacy, compact):
+                observed = parse_issue_body(body, require_persisted_snapshot=strict)
+                self.assertEqual(state_to_data(observed), data)
+                self.assertEqual(tuple(observed.idempotency), tuple(state.idempotency))
+                self.assertEqual(render_issue_body(compact, observed), compact)
+                # The next transition must evict exactly the same key.
+                next_state = claim(
+                    observed, task="owner/repo#1000", role=Role.IMPLEMENTER,
+                    worker_id="new-worker", conflict_keys=(), now=T0,
+                    idempotency_key="next-claim",
+                ).state
+                self.assertEqual(MAX_IDEMPOTENCY_RECORDS, len(next_state.idempotency))
+                self.assertNotIn("wait-1", next_state.idempotency)
+                self.assertEqual(
+                    tuple(next_state.idempotency),
+                    tuple(key for key in state.idempotency if key != "wait-1") + ("next-claim",),
+                )
 
     def test_serialized_timestamps_are_utc_z_only(self) -> None:
         payload = self._payload()

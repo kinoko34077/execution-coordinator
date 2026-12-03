@@ -26,6 +26,7 @@ from execution_coordinator.mutate import (
 )
 from execution_coordinator.engine import ClaimConflict
 from execution_coordinator.snapshot import parse_issue_body, render_issue_body
+from test_snapshot import generation_as_string
 
 
 NOW = datetime(2026, 9, 28, 14, 0, tzinfo=timezone.utc)
@@ -424,9 +425,7 @@ class ActionsMutationGatewayTests(unittest.TestCase):
             # The commit and notice are genuine; only the observation is
             # malformed in a way the legacy decoder would coerce to integer 1.
             body = read_body()
-            old = '"owner/repo#1|implementer": 1'
-            self.assertIn(old, body)
-            malformed = body.replace(old, '"owner/repo#1|implementer": "1"')
+            malformed = generation_as_string(body, "owner/repo#1|implementer")
             self.assertEqual(parse_issue_body(body), parse_issue_body(malformed))
             return malformed
 
