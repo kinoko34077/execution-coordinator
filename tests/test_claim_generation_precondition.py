@@ -7,9 +7,10 @@ from datetime import timedelta
 from execution_coordinator import engine
 from execution_coordinator.agent import AgentSession, AdapterProtocolError
 from execution_coordinator.bootstrap_pickup import execute_selection
-from execution_coordinator.model import MAX_IDEMPOTENCY_RECORDS, Role
+from execution_coordinator.model import GENERATION_BOUND_CLAIM, MAX_IDEMPOTENCY_RECORDS, CoordinatorState, Role
 from execution_coordinator.mutate import apply_mutation
 from execution_coordinator.query import get_state
+from execution_coordinator.snapshot import SnapshotError, render_issue_body
 from execution_coordinator.ranking import candidate_fingerprint
 from test_bootstrap_pickup import NOW, _control, _gather, _Store, _Gateway
 
@@ -74,7 +75,7 @@ class GenerationPreconditionTests(unittest.TestCase):
         with self.assertRaises(engine.StaleGeneration):
             self.select(5, "future-original")
         self.assertEqual(before, self.store.body)
-        self.assertEqual(["claim"], self.gateway.calls)
+        self.assertEqual([GENERATION_BOUND_CLAIM], self.gateway.calls)
         self.assertFalse(get_state(self.store).claims)
 
     def test_generation_precondition_requires_exact_internal_selection(self):
@@ -137,6 +138,40 @@ class GenerationPreconditionTests(unittest.TestCase):
                                idempotency_key="invalid", now=NOW, verified_actor_id=79015263)
             self.assertEqual(before, self.store.body)
 
+    def test_generation_bound_rejects_invalid_input_and_legacy_operation(self):
+        payload = {"task": self.TASK, "role": "implementer", "worker_id": "claude:s1",
+                   "base_sha": self.HEAD, "expected_previous_generation": 0}
+        before = self.store.body
+        for override in (
+            {"expected_previous_generation": None},
+            {"expected_previous_generation": True},
+            {"expected_previous_generation": -1},
+            {"expected_previous_generation": "0"},
+            {"role": "reviewer"}, {"base_sha": None}, {"base_sha": "x" * 40},
+            {"task": "owner/repo#0"}, {"task": "owner/repo#08"},
+            {"source_comment_id": 123}, {"claim_source": "github_comment"},
+        ):
+            with self.subTest(override=override), self.assertRaises(ValueError):
+                apply_mutation(self.store, operation=GENERATION_BOUND_CLAIM,
+                               payload=dict(payload, **override), idempotency_key="bad", now=NOW)
+            self.assertEqual(before, self.store.body)
+        for operation in ("claim", "chat_claim", "takeover", "acknowledge"):
+            with self.subTest(operation=operation), self.assertRaises(ValueError):
+                apply_mutation(self.store, operation=operation, payload=payload,
+                               idempotency_key="bad", now=NOW, verified_actor_id=79015263)
+            self.assertEqual(before, self.store.body)
+
+    def test_generation_bound_requires_explicit_persisted_snapshot_and_exact_boundary(self):
+        key = self.TASK + "|implementer"
+        valid = render_issue_body("state", CoordinatorState(generations={key: 1}))
+        for invalid in ("state only", valid.replace(": 1", ': "1"'),
+                        render_issue_body("state", CoordinatorState(
+                            generations={key.upper(): 1}))):
+            self.store.body = invalid
+            with self.subTest(invalid=invalid), self.assertRaises((SnapshotError, ValueError)):
+                self.select(0, "invalid")
+            self.assertEqual(invalid, self.store.body)
+
     def test_wrong_generation_response_stops_before_ack(self):
         first = self.select(0)
         first.release(idempotency_key="root:release")
@@ -144,12 +179,13 @@ class GenerationPreconditionTests(unittest.TestCase):
         # not trust that a returned generation belongs to the expected root.
         original = self.gateway.mutate
         def legacy(**kwargs):
+            kwargs["operation"] = "claim"
             kwargs["payload"].pop("expected_previous_generation", None)
             return original(**kwargs)
         self.gateway.mutate = legacy
         with self.assertRaises(AdapterProtocolError):
             self.select(0, "other-original")
-        self.assertEqual(["claim", "acknowledge", "release", "claim"], self.gateway.calls)
+        self.assertEqual([GENERATION_BOUND_CLAIM, "acknowledge", "release", "claim"], self.gateway.calls)
         self.assertEqual(2, get_state(self.store).generations[self.TASK+"|implementer"])
 
 
