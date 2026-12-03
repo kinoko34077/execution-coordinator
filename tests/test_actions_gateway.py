@@ -196,8 +196,8 @@ class ActionsMutationGatewayTests(unittest.TestCase):
         self.assertEqual("claim", dispatches[0][2]["inputs"]["operation"])
         self.assertEqual({}, dict(parse_issue_body(fake.store.body).claims))
 
-    def _exact_claim(self, fake):
-        return _gateway(fake).mutate(
+    def _exact_claim(self, fake, gateway=None):
+        return (gateway if gateway is not None else _gateway(fake)).mutate(
             operation=GENERATION_BOUND_CLAIM,
             payload={"task": "owner/repo#1", "role": "implementer",
                      "worker_id": "w1", "base_sha": "a" * 40,
@@ -243,6 +243,74 @@ class ActionsMutationGatewayTests(unittest.TestCase):
             self._exact_claim(fake)
         self.assertIn("exact:claim", parse_issue_body(fake.store.body).idempotency)
         self.assertEqual(1, sum(r[0] == "POST" for r in fake.requests))
+
+    def test_exact_claim_lost_dispatch_response_is_unknown_after_commit(self):
+        for error in (TimeoutError(), ConnectionResetError(), IncompleteRead(b"partial"),
+                      URLError("unavailable"),
+                      HTTPError(f"{REPO}/dispatches", 502, "test", {}, None)):
+            with self.subTest(error=type(error).__name__):
+                class LostResponse(_FakeActions):
+                    def __call__(self, request, timeout):
+                        response = super().__call__(request, timeout)
+                        if request.get_method() == "POST":
+                            raise error
+                        return response
+
+                fake = LostResponse()
+                gateway = _gateway(fake)
+                gateway.last_run_id = 99  # prior attempt, not this one
+                with self.assertRaisesRegex(MutationOutcomeUnknown, "dispatch outcome unknown"):
+                    self._exact_claim(fake, gateway)
+                self.assertIsNone(gateway.last_run_id)
+                self.assertIn("exact:claim", parse_issue_body(fake.store.body).idempotency)
+                self.assertEqual(["POST"], [r[0] for r in fake.requests])
+
+    def test_exact_claim_missing_run_id_does_not_reuse_prior_id(self):
+        fake = _FakeActions(run_id=None)
+        gateway = _gateway(fake)
+        gateway.last_run_id = 99
+        with self.assertRaises(MutationOutcomeUnknown):
+            self._exact_claim(fake, gateway)
+        self.assertIsNone(gateway.last_run_id)
+        self.assertIn("exact:claim", parse_issue_body(fake.store.body).idempotency)
+        self.assertEqual(["POST"], [r[0] for r in fake.requests])
+
+    def test_exact_claim_failed_run_and_evicted_record_are_unknown(self):
+        for conclusion in ("failure", "cancelled", "unknown"):
+            with self.subTest(conclusion=conclusion):
+                class FailedAfterCommit(_FakeActions):
+                    def __call__(self, request, timeout):
+                        response = super().__call__(request, timeout)
+                        if request.get_method() == "POST":
+                            state = parse_issue_body(self.store.body)
+                            assert "exact:claim" in state.idempotency
+                            # Simulate lost bounded retry evidence after a
+                            # successful save, with consumed generation retained.
+                            self.store.body = render_issue_body(
+                                self.store.body, state.with_maps(idempotency={}),
+                            )
+                            self.conclusion = conclusion
+                        return response
+
+                fake = FailedAfterCommit(pending_polls=0)
+                gateway = _gateway(fake)
+                with self.assertRaisesRegex(MutationOutcomeUnknown, "non-commit not proven"):
+                    self._exact_claim(fake, gateway)
+                self.assertEqual(101, gateway.last_run_id)
+                state = parse_issue_body(fake.store.body)
+                self.assertEqual(1, state.generations["owner/repo#1|implementer"])
+                self.assertEqual(1, len(state.claims))
+                self.assertNotIn("exact:claim", state.idempotency)
+                self.assertEqual(1, sum(r[0] == "POST" for r in fake.requests))
+
+    def test_exact_claim_no_record_and_generic_rejection_are_not_noncommit_proof(self):
+        fake = _FakeActions(conclusion="failure", commit=False)
+        fake.annotations = [{"title": REJECTION_ANNOTATION_TITLE,
+                             "message": '{"error_class":"ClaimConflict","message":"fixture"}'}]
+        with self.assertRaisesRegex(MutationOutcomeUnknown, "non-commit not proven"):
+            self._exact_claim(fake)
+        self.assertEqual(1, sum(r[0] == "POST" for r in fake.requests))
+        self.assertFalse(parse_issue_body(fake.store.body).claims)
 
     def test_exact_claim_preserves_serialized_replayed_result(self):
         fake = _FakeActions()
