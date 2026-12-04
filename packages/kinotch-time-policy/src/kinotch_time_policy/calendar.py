@@ -7,6 +7,7 @@ No network, scheduler, secret, pricing rule, or execution authority lives here.
 from __future__ import annotations
 
 from collections import OrderedDict
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from threading import Lock
 from typing import Callable, Iterable
@@ -15,6 +16,19 @@ from .holidays import DayKind, HolidaySnapshot, _utc
 from .evidence import _attach
 
 VerifiedLoader = Callable[[int], HolidaySnapshot | None]
+
+
+@dataclass(frozen=True)
+class HolidayDecision:
+    region: str
+    day: date | None
+    kind: DayKind
+    reason: str
+    source_url: str | None = None
+    revision: str | None = None
+    observed_at: datetime | None = None
+    expires_at: datetime | None = None
+    coverage_year: int | None = None
 
 
 class HolidayCalendar:
@@ -143,14 +157,25 @@ class HolidayCalendar:
                 except (ValueError, TypeError, OverflowError):
                     pass
 
+    def _lookup_locked(
+        self, day: date, now: datetime, end: datetime,
+    ) -> tuple[DayKind, HolidaySnapshot | None]:
+        snap = self._snapshots.get(day.year)
+        if not self._current(snap, now) or end > snap.expires_at:
+            return DayKind.UNKNOWN, None
+        key = (day, snap.revision)
+        if key not in self._days:
+            self._days[key] = snap.classify(day, at=now)
+            # Bounded adjacent-day memoization; no second annual calendar.
+            if len(self._days) > 8:
+                self._days.popitem(last=False)
+        self._days.move_to_end(key)
+        return self._days[key], snap
+
     def classify(
         self, day: date, *, at: datetime, through: datetime | None = None,
     ) -> DayKind:
-        """No I/O. Reuse a same-day result only while its evidence is valid.
-
-        through is an optional exclusive end of the possible billing interval;
-        a holiday exemption cannot outlive its evidence.
-        """
+        """No I/O; reuse the result while its evidence covers the interval."""
         if type(day) is not date:
             return DayKind.UNKNOWN
         try:
@@ -161,15 +186,45 @@ class HolidayCalendar:
         if end < now:
             return DayKind.UNKNOWN
         with self._lock:
-            snap = self._snapshots.get(day.year)
-            if not self._current(snap, now) or end > snap.expires_at:
-                return DayKind.UNKNOWN
-            key = (day, snap.revision)
-            if key not in self._days:
-                self._days[key] = snap.classify(day, at=now)
-                # A bounded cache covers today's and adjacent-day requests,
-                # without persisting a second derived annual calendar.
-                if len(self._days) > 8:
-                    self._days.popitem(last=False)
-            self._days.move_to_end(key)
-            return self._days[key]
+            return self._lookup_locked(day, now, end)[0]
+
+    def lookup(
+        self, day: date, *, region: str = "CN", at: datetime,
+        through: datetime | None = None,
+    ) -> HolidayDecision:
+        """Public holiday classification with same-snapshot audit metadata.
+
+        No I/O; unsupported regions, unknown dates and invalid evidence never
+        infer a holiday. Metadata and classification are read under one lock.
+        """
+        if region != "CN" or type(day) is not date:
+            return HolidayDecision(region, day if type(day) is date else None,
+                                   DayKind.UNKNOWN, "unsupported_region_or_date")
+        try:
+            now = _utc(at)
+            end = _utc(through) if through is not None else now
+        except (ValueError, TypeError, OverflowError):
+            return HolidayDecision(region, day, DayKind.UNKNOWN, "invalid_interval")
+        if end < now:
+            return HolidayDecision(region, day, DayKind.UNKNOWN, "invalid_interval")
+        with self._lock:
+            kind, snap = self._lookup_locked(day, now, end)
+            if snap is None:
+                return HolidayDecision(region, day, DayKind.UNKNOWN,
+                                       "annual_evidence_unavailable_or_expired")
+            return HolidayDecision(region, day, kind, "verified_annual_notice",
+                                   snap.source_url, snap.revision, snap.observed_at,
+                                   snap.expires_at, snap.year)
+
+    def prepare(self, day: date, *, region: str = "CN", next_year: bool = False) -> bool:
+        """Refresh the needed year once; optionally prefetch next year.
+
+        Called from the existing lifecycle, before final time sampling.
+        Next-year failure never blocks a valid current-year classification.
+        """
+        if region != "CN" or type(day) is not date:
+            return False
+        current = self.refresh(day.year)
+        if next_year and day.year < 9999:
+            self.refresh(day.year + 1)
+        return current
