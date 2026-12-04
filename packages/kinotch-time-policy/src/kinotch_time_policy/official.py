@@ -192,15 +192,10 @@ def _load_notice(locator, *, lifetime, fetch, now, urls, on_accepted=None):
     raise ValueError("no verified official annual notice available") from last_error
 
 
-def _discover_locator(year: int, *, now: Callable[[], datetime]) -> NoticeLocator | None:
-    """Use the government's public search index as a locator, not holiday data."""
-    at = _utc(now())
-    china_year = at.astimezone(timezone(timedelta(hours=8))).year
-    if type(year) is not int or year not in (china_year, china_year + 1):
-        return None
-    title = f"国务院办公厅关于{year}年部分节假日安排的通知"
+def _search_government_rows(query: str, *, now: Callable[[], datetime]) -> list | None:
+    """Bounded official search; an incomplete category is not a negative result."""
     url = "https://sousuo.www.gov.cn/search-gov/data?" + urlencode({
-        "q": title, "t": "zhengcelibrary", "p": 1, "n": 20,
+        "q": query, "t": "zhengcelibrary", "p": 1, "n": 20,
         "searchfield": "title", "type": "gwyzcwjk",
     })
     request = urllib.request.Request(url, headers={
@@ -233,6 +228,22 @@ def _discover_locator(year: int, *, now: Callable[[], datetime]) -> NoticeLocato
         # Do not infer uniqueness from a truncated result or unsupported schema.
         if type(rows) is not list or type(total) is not int or total != len(rows) or not 0 <= total <= 20:
             return None
+        return rows
+    except (OSError, http.client.HTTPException, ValueError, TypeError, AttributeError, OverflowError):
+        return None
+
+
+def _discover_locator(year: int, *, now: Callable[[], datetime]) -> NoticeLocator | None:
+    """Use the government's public search index as a locator, not holiday data."""
+    at = _utc(now())
+    china_year = at.astimezone(timezone(timedelta(hours=8))).year
+    if type(year) is not int or year not in (china_year, china_year + 1):
+        return None
+    title = f"国务院办公厅关于{year}年部分节假日安排的通知"
+    rows = _search_government_rows(title, now=now)
+    if rows is None:
+        return None
+    try:
         matches = set()
         for row in rows:
             if type(row) is not dict or not isinstance(row.get("title"), str):
