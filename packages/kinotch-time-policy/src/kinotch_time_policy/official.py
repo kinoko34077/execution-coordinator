@@ -13,6 +13,7 @@ from html.parser import HTMLParser
 import http.client
 import re
 from typing import Callable
+from types import MappingProxyType
 import urllib.request
 
 from .acquisition import _NoRedirect
@@ -113,12 +114,12 @@ class NoticeLocator:
 
 # Known first-party locators; future year discovery must yield an independently
 # verified official locator, not infer a notice or publish an unknown year.
-CN_NOTICE_LOCATORS = {
+CN_NOTICE_LOCATORS = MappingProxyType({
     2026: NoticeLocator(2026, "https://www.gov.cn/zhengce/zhengceku/202511/content_7047091.htm",
                         "国办发明电〔2025〕7号", date(2025, 11, 4)),
     2027: NoticeLocator(2027, "https://www.gov.cn/zhengce/content/202611/content_7085101.htm",
                         "国办发明电〔2026〕10号", date(2026, 11, 5)),
-}
+})
 
 
 def _article(page: OfficialPage, locator: NoticeLocator) -> str:
@@ -145,6 +146,12 @@ def load_official_notice(
     """Parse a first-party notice; freshness policy is explicit, not guessed."""
     if not isinstance(lifetime, timedelta) or not timedelta(0) < lifetime <= MAX_HOLIDAY_EVIDENCE_AGE:
         raise ValueError("official notice lifetime outside bounded policy")
+    if type(locator) is not NoticeLocator or type(locator.year) is not int:
+        raise ValueError("official notice locator is not supported")
+    pinned = CN_NOTICE_LOCATORS.get(locator.year)
+    if pinned is None or locator != pinned:
+        raise ValueError("official notice locator is not independently pinned")
+    locator = pinned
     page = fetch(locator.url)
     if not page.source_verified:
         raise ValueError("official notice page has no acquisition provenance")
