@@ -849,7 +849,7 @@ class CommandTests(unittest.TestCase):
                 patch("execution_coordinator.bootstrap_pickup.load_session", return_value={"worker_session_id": "s", "cycle": 1}), \
                 patch("execution_coordinator.bootstrap_pickup.probe_environment", return_value=({}, True)), \
                 patch("execution_coordinator.bootstrap_pickup.list_control_documents", return_value=()), \
-                patch("execution_coordinator.bootstrap_pickup.importlib.import_module", return_value=core), \
+                patch.dict("sys.modules", {"tools.devflow_mcp_core": core}), \
                 patch("execution_coordinator.bootstrap_pickup.run_pickup", side_effect=pickup), \
                 patch("sys.stdout", new_callable=io.StringIO) as output:
             self.assertEqual(0, main(["pickup", "--worker-system", "codex", "--devflow", ".",
