@@ -215,13 +215,13 @@ class AnnualSourceTests(unittest.TestCase):
             loc = CN_NOTICE_LOCATORS[item["year"]]
             pub = loc.published_on
             full = TEXT[item["year"]] + f"{pub.year}年{pub.month}月{pub.day}日 unrelated footer"
-            result = load_official_notice(loc, lifetime=timedelta(days=1),
+            result = load_official_notice(loc, lifetime=timedelta(days=1), now=lambda: OBSERVED,
                 fetch=lambda url: test_page(url, full))
             self.assertEqual(result.holidays, snapshot(item).holidays)
             self.assertEqual(result.makeup_workdays, snapshot(item).makeup_workdays)
             self.assertEqual(result.expires_at, EXPIRES)
             with self.assertRaises(ValueError):
-                load_official_notice(loc, lifetime=timedelta(days=1),
+                load_official_notice(loc, lifetime=timedelta(days=1), now=lambda: OBSERVED,
                     fetch=lambda url: test_page(url, TEXT[item["year"]]))
 
     def test_pricing_official_language_fallback(self):
@@ -233,11 +233,11 @@ class AnnualSourceTests(unittest.TestCase):
             text = ("北京时间周一至周五（不含中国法定节假日）9:00 - 12:00、14:00 - 18:00 为高峰时段；"
                     "其余时段，包括周末及中国法定节假日全天均为空闲时段。")
             return test_page(url, text)
-        result = load_official_pricing(lifetime=timedelta(days=1), fetch=fetch)
+        result = load_official_pricing(lifetime=timedelta(days=1), now=lambda: OBSERVED, fetch=fetch)
         self.assertTrue(result.holiday_exemptions_verified)
         self.assertEqual(result.expires_at, EXPIRES)
         self.assertEqual(len(calls), 2)
-        self.assertIsNone(load_official_pricing(lifetime=timedelta(days=1),
+        self.assertIsNone(load_official_pricing(lifetime=timedelta(days=1), now=lambda: OBSERVED,
             fetch=lambda url: test_page(url, "unsupported terms")))
 
     def test_raw_snapshot_reference_and_page_cannot_mint_provenance(self):
@@ -255,12 +255,12 @@ class AnnualSourceTests(unittest.TestCase):
         loc = CN_NOTICE_LOCATORS[2026]
         full = TEXT[2026] + "2025年11月4日"
         with self.assertRaises(ValueError):
-            load_official_notice(loc, lifetime=timedelta(days=1),
+            load_official_notice(loc, lifetime=timedelta(days=1), now=lambda: OBSERVED,
                 fetch=lambda url: OfficialPage(url, full, OBSERVED, "a"*64))
         terms = ("Peak hours are 01:00 - 04:00 and 06:00 - 10:00 UTC, "
                  "Monday through Friday, excluding Chinese public holidays. "
                  "All other hours are off-peak, including weekends and Chinese public holidays in full.")
-        self.assertIsNone(load_official_pricing(lifetime=timedelta(days=1),
+        self.assertIsNone(load_official_pricing(lifetime=timedelta(days=1), now=lambda: OBSERVED,
             fetch=lambda url: OfficialPage(url, terms, OBSERVED, "a"*64)))
 
     def test_official_fetch_path_attaches_provenance_and_accounts_for_age(self):
@@ -275,7 +275,7 @@ class AnnualSourceTests(unittest.TestCase):
             page = fetch_official_page(loc.url)
             self.assertTrue(page.source_verified)
             self.assertEqual(page.observed_at, OBSERVED-timedelta(seconds=60))
-            actual = load_official_notice(loc, lifetime=timedelta(days=1),
+            actual = load_official_notice(loc, lifetime=timedelta(days=1), now=lambda: OBSERVED,
                                           fetch=lambda url: page)
             self.assertTrue(actual.source_verified)
             self.assertEqual(actual.holidays, snapshot(DATA[0]).holidays)
@@ -304,7 +304,7 @@ class AnnualSourceTests(unittest.TestCase):
 
     def test_default_composition_owns_official_acquisition_and_reuses_year(self):
         calls = []
-        def read_notice(locator, *, lifetime):
+        def read_notice(locator, *, lifetime, now):
             calls.append((locator.year, lifetime))
             return snapshot(DATA[locator.year - 2026])
         def unexpected(url):
@@ -500,3 +500,46 @@ class BundledEvidenceTests(unittest.TestCase):
         with patch.object(bundled, "_ANNUAL", ((record[0], record[1], record[2],
                 record[3], record[4]+("12-04",), record[5]),)):
             self.assertIsNone(bundled.bundled_notice(2026, at=self.AT, lifetime=timedelta(days=7)))
+
+
+class OfficialRefreshFallbackTests(unittest.TestCase):
+    def test_2027_pinned_mirror_same_revision_after_stale_or_failed_primary(self):
+        loc = CN_NOTICE_LOCATORS[2027]
+        now = OBSERVED + timedelta(minutes=1)
+        full = TEXT[2027] + "2026年11月5日"
+        mirror = "https://www.gov.cn/zhengce/zhengceku/202611/content_7085102.htm"
+        for mode in ("timeout", "stale", "future", "malformed"):
+            calls = []
+            def fetch(url):
+                calls.append(url)
+                if url == loc.url:
+                    if mode == "timeout":
+                        raise TimeoutError()
+                    at = (now-timedelta(days=8) if mode == "stale" else
+                          now+timedelta(seconds=1) if mode == "future" else now)
+                    page = OfficialPage(url, "not notice" if mode == "malformed" else full, at, "a"*64)
+                    return _attach(page, "official-page", page._evidence_key())
+                self.assertEqual(url, mirror)
+                return test_page(url, full)
+            snap = load_official_notice(loc, lifetime=timedelta(days=7), fetch=fetch, now=lambda: now)
+            self.assertTrue(snap.source_verified)
+            self.assertEqual(snap.source_url, loc.url)
+            self.assertEqual(snap.revision, snapshot(DATA[1]).revision)
+            self.assertEqual(calls, [loc.url, mirror])
+
+    def test_pricing_stale_primary_uses_current_official_alternate(self):
+        now = OBSERVED + timedelta(minutes=1)
+        calls = []
+        terms = ("Peak hours are 01:00 - 04:00 and 06:00 - 10:00 UTC, "
+                 "Monday through Friday, excluding Chinese public holidays. "
+                 "All other hours are off-peak, including weekends and Chinese public holidays in full.")
+        def fetch(url):
+            calls.append(url)
+            observed = now-timedelta(days=2) if "/zh-cn/" not in url else OBSERVED
+            page = OfficialPage(url, terms, observed, "a"*64)
+            return _attach(page, "official-page", page._evidence_key())
+        price = load_official_pricing(lifetime=timedelta(days=1), now=lambda: now, fetch=fetch)
+        self.assertTrue(price.holiday_exemptions_verified)
+        self.assertEqual(price.observed_at, OBSERVED)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("/zh-cn/", price.source_url)
