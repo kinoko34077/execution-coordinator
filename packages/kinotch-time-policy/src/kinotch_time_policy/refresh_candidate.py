@@ -15,6 +15,7 @@ from .holidays import _utc
 from .official import (
     CN_NOTICE_LOCATORS, MAX_HOLIDAY_EVIDENCE_AGE, MAX_PRICING_EVIDENCE_AGE,
     OfficialPage, fetch_official_page, load_official_notice, load_discovered_notice, load_official_pricing,
+    scan_holiday_corrections,
 )
 
 _BEIJING = timezone(timedelta(hours=8))
@@ -24,6 +25,7 @@ def collect_refresh_candidate(
     *,
     now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     fetch: Callable[[str], OfficialPage] = fetch_official_page,
+    include_corrections: bool = False,
 ) -> dict:
     """Collect only the current and next Beijing year and supported price clause.
 
@@ -127,6 +129,8 @@ def collect_refresh_candidate(
     except (OSError, ValueError, TypeError, AttributeError, OverflowError, KeyError):
         pricing = {"status": failure(MAX_PRICING_EVIDENCE_AGE)}
 
+    corrections = ([scan_holiday_corrections(target, now=clock, fetch=fetch)
+                    for target in (year, year + 1)] if include_corrections else [])
     finished = clock()
     if rolled_back or finished < started:
         raise ValueError("collection clock moved backwards")
@@ -144,20 +148,25 @@ def collect_refresh_candidate(
 
     annual = [check_fresh(item) for item in annual]
     pricing = check_fresh(pricing)
-    return {
+    report = {
         "schema": "kinotch.time-policy.refresh-candidate.v1",
         "can_authorize_execution": False,
         "collected_at": finished.isoformat(),
         "annual": annual,
         "pricing": pricing,
     }
+    if include_corrections:
+        report["corrections"] = corrections
+    return report
 
 
 def main() -> int:
-    report = collect_refresh_candidate()
+    report = collect_refresh_candidate(include_corrections=True)
     print(json.dumps(report, ensure_ascii=False, sort_keys=True, indent=2))
-    return 0 if all(item["status"] == "OBSERVED_CANDIDATE"
-                    for item in [*report["annual"], report["pricing"]]) else 1
+    return 0 if (all(item["status"] == "OBSERVED_CANDIDATE"
+                     for item in [*report["annual"], report["pricing"]])
+                 and all(item["status"] == "SCANNED" and not item["candidates"]
+                         for item in report.get("corrections", []))) else 1
 
 
 if __name__ == "__main__":

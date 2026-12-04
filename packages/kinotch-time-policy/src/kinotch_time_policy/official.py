@@ -192,15 +192,10 @@ def _load_notice(locator, *, lifetime, fetch, now, urls, on_accepted=None):
     raise ValueError("no verified official annual notice available") from last_error
 
 
-def _discover_locator(year: int, *, now: Callable[[], datetime]) -> NoticeLocator | None:
-    """Use the government's public search index as a locator, not holiday data."""
-    at = _utc(now())
-    china_year = at.astimezone(timezone(timedelta(hours=8))).year
-    if type(year) is not int or year not in (china_year, china_year + 1):
-        return None
-    title = f"国务院办公厅关于{year}年部分节假日安排的通知"
+def _search_government_rows(query: str, *, now: Callable[[], datetime]) -> list | None:
+    """Bounded official search; an incomplete category is not a negative result."""
     url = "https://sousuo.www.gov.cn/search-gov/data?" + urlencode({
-        "q": title, "t": "zhengcelibrary", "p": 1, "n": 20,
+        "q": query, "t": "zhengcelibrary", "p": 1, "n": 20,
         "searchfield": "title", "type": "gwyzcwjk",
     })
     request = urllib.request.Request(url, headers={
@@ -233,6 +228,22 @@ def _discover_locator(year: int, *, now: Callable[[], datetime]) -> NoticeLocato
         # Do not infer uniqueness from a truncated result or unsupported schema.
         if type(rows) is not list or type(total) is not int or total != len(rows) or not 0 <= total <= 20:
             return None
+        return rows
+    except (OSError, http.client.HTTPException, ValueError, TypeError, AttributeError, OverflowError):
+        return None
+
+
+def _discover_locator(year: int, *, now: Callable[[], datetime]) -> NoticeLocator | None:
+    """Use the government's public search index as a locator, not holiday data."""
+    at = _utc(now())
+    china_year = at.astimezone(timezone(timedelta(hours=8))).year
+    if type(year) is not int or year not in (china_year, china_year + 1):
+        return None
+    title = f"国务院办公厅关于{year}年部分节假日安排的通知"
+    rows = _search_government_rows(title, now=now)
+    if rows is None:
+        return None
+    try:
         matches = set()
         for row in rows:
             if type(row) is not dict or not isinstance(row.get("title"), str):
@@ -256,6 +267,83 @@ def _discover_locator(year: int, *, now: Callable[[], datetime]) -> NoticeLocato
         return next(iter(matches)) if len(matches) == 1 else None
     except (OSError, http.client.HTTPException, ValueError, TypeError, AttributeError, OverflowError):
         return None
+
+
+def scan_holiday_corrections(
+    year: int, *, now: Callable[[], datetime] | None = None,
+    fetch: Callable[[str], OfficialPage] = fetch_official_page,
+) -> dict:
+    """Discover review candidates, never modify holiday classification.
+
+    Fixed title queries cover annual holiday adjustments and extensions.
+    No search outcome proves the absence of a correction, and no index
+    result is execution authority. Query only when collecting updates.
+    """
+    clock = now or (lambda: datetime.now(timezone.utc))
+    at = _utc(clock())
+    china_day = at.astimezone(timezone(timedelta(hours=8))).date()
+    if type(year) is not int or year not in (china_day.year, china_day.year + 1):
+        return {"year": year, "status": "UNSUPPORTED_YEAR", "candidates": [],
+                "proves_no_correction": False}
+    annual_title = f"国务院办公厅关于{year}年部分节假日安排的通知"
+    incomplete = False
+    candidates = {}
+    for query in (f"{year}年节假日", f"{year}年假期"):
+        rows = _search_government_rows(query, now=clock)
+        if rows is None:
+            incomplete = True
+            continue
+        for row in rows:
+            if type(row) is not dict or not isinstance(row.get("title"), str):
+                incomplete = True
+                continue
+            title = re.sub(r"\s+", "", re.sub(r"</?em>", "", row["title"]))
+            if title == annual_title or str(year) not in title:
+                continue
+            if not any(term in title for term in ("节假日", "假期", "放假", "休假")):
+                continue
+            if not any(term in title for term in ("调整", "延长", "变更", "补充", "更正", "修改", "取消")):
+                continue
+            url, pub = row.get("url"), row.get("pubtimeStr")
+            if (row.get("puborg") not in ("国务院办公厅", "国务院")
+                    or not isinstance(url, str) or _GOV_URL.fullmatch(url) is None
+                    or not isinstance(pub, str)):
+                incomplete = True
+                continue
+            try:
+                published = date.fromisoformat(pub.replace(".", "-"))
+                if published > china_day or published.year not in (year - 1, year):
+                    incomplete = True
+                    continue
+                identity = (title, published, row["puborg"])
+                if url in candidates:
+                    if candidates[url][0] != identity:
+                        incomplete = True
+                    continue
+                candidates[url] = (identity, None)
+            except (TypeError, ValueError):
+                incomplete = True
+    receipts = []
+    for url, ((title, published, issuer), _) in sorted(candidates.items()):
+        item = {"title": title, "source_url": url, "published_on": published.isoformat(),
+                "issuer": issuer, "status": "INDEX_CANDIDATE"}
+        try:
+            page = fetch(url)
+            observed = _utc(page.observed_at)
+            checked_at = _utc(clock())
+            body = re.sub(r"\s+", "", page.text)
+            if (page.url != url or not page.source_verified
+                    or not observed <= checked_at < observed + MAX_HOLIDAY_EVIDENCE_AGE
+                    or re.fullmatch(r"[0-9a-f]{64}", page.sha256) is None
+                    or title not in body):
+                raise ValueError("correction page not verified")
+            item.update(status="DOCUMENT_CANDIDATE", page_sha256=page.sha256,
+                        observed_at=observed.isoformat())
+        except (OSError, ValueError, TypeError, AttributeError, OverflowError):
+            incomplete = True
+        receipts.append(item)
+    return {"year": year, "status": "INCOMPLETE" if incomplete else "SCANNED",
+            "candidates": receipts, "proves_no_correction": False}
 
 
 def load_discovered_notice(
