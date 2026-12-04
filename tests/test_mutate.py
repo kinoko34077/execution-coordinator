@@ -8,6 +8,7 @@ from contextlib import redirect_stdout, redirect_stderr
 from unittest.mock import patch
 from datetime import datetime, timedelta, timezone
 
+from execution_coordinator.chat_authority import ChatOriginRejected
 from execution_coordinator.github_state import GitHubApiError
 from execution_coordinator.model import GENERATION_BOUND_CLAIM, CoordinatorState, ExecutionState
 from execution_coordinator.mutate import (
@@ -84,7 +85,8 @@ class MutationTests(unittest.TestCase):
         args = ["--operation", GENERATION_BOUND_CLAIM, "--payload-json", json.dumps(payload),
                 "--idempotency-key", key]
         prefix = f"::notice title={CLAIM_REPLAY_ANNOTATION_TITLE}::"
-        with patch("execution_coordinator.mutate._build_store_from_env", return_value=store):
+        with patch("execution_coordinator.mutate._build_store_from_env", return_value=store), \
+                patch("execution_coordinator.chat_authority.authorize_internal_release_dispatch", return_value=79015263):
             for replayed in (False, True):
                 output = io.StringIO()
                 with redirect_stdout(output):
@@ -111,6 +113,7 @@ class MutationTests(unittest.TestCase):
             if expected is not None:
                 payload["expected_previous_generation"] = expected
             with patch("execution_coordinator.mutate._build_store_from_env", return_value=store), \
+                 patch("execution_coordinator.chat_authority.authorize_internal_release_dispatch", return_value=79015263), \
                  redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()):
                 self.assertEqual(exit_code, main([
                     "--operation", GENERATION_BOUND_CLAIM if expected is not None else "claim",
@@ -118,6 +121,24 @@ class MutationTests(unittest.TestCase):
                     "--idempotency-key", "fixture",
                 ]))
             self.assertNotIn(prefix, output.getvalue())
+
+    def test_generation_bound_cli_rejects_untrusted_dispatch_before_store(self):
+        payload = {"task": "owner/repo#1", "role": "implementer",
+                   "worker_id": "worker-a", "base_sha": "a" * 40,
+                   "expected_previous_generation": 0}
+        with patch.dict("os.environ", {"GITHUB_ACTOR_ID": "999",
+                                      "GITHUB_ACTOR": "untrusted", "DEVFLOW_PATH": "fixture"}), \
+                patch("execution_coordinator.chat_authority.authorize_internal_release_dispatch",
+                      side_effect=ChatOriginRejected("direct mutation requester is not allowlisted")) as auth, \
+                patch("execution_coordinator.mutate._build_store_from_env") as store, \
+                redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()):
+            self.assertEqual(2, main([
+                "--operation", GENERATION_BOUND_CLAIM, "--payload-json", json.dumps(payload),
+                "--idempotency-key", "fixture",
+            ]))
+        auth.assert_called_once_with(actor_id="999", actor_login="untrusted", devflow_path="fixture")
+        store.assert_not_called()
+        self.assertNotIn(CLAIM_REPLAY_ANNOTATION_TITLE, output.getvalue())
 
     def test_renew_updates_snapshot_without_lifecycle_comment(self) -> None:
         store = _FakeStore()
