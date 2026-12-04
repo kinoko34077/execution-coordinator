@@ -1,5 +1,5 @@
 """Source format/authority tests using fixed government-derived evidence."""
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from dataclasses import replace
 from email.utils import format_datetime
 from pathlib import Path
@@ -76,6 +76,14 @@ def test_page(url, text):
 
 
 class AnnualSourceTests(unittest.TestCase):
+    def setUp(self):
+        # These tests exercise synthetic observations independent of the
+        # date-dependent immutable-source bootstrap, tested separately below.
+        for target in ("bundled_notice", "bundled_pricing"):
+            mock = patch("kinotch_time_policy.bundled." + target, return_value=None)
+            mock.start()
+            self.addCleanup(mock.stop)
+
     def test_three_routes_produce_same_verified_snapshot(self):
         for item in DATA:
             snap = snapshot(item)
@@ -396,3 +404,99 @@ class AnnualSourceTests(unittest.TestCase):
         self.assertEqual(len(calls), 4)
         self.assertTrue(price.current().source_verified)
         self.assertGreater(price.current().observed_at, initial.observed_at)
+
+
+class BundledEvidenceTests(unittest.TestCase):
+    AT = datetime(2026, 12, 4, 11, tzinfo=timezone.utc)
+
+    def test_fresh_immutable_source_cold_start_without_network_or_cache_write(self):
+        from kinotch_time_policy.bundled import bundled_notice, bundled_pricing
+        from kinotch_time_policy.deepseek_pricing import DeepSeekPricingGuard
+
+        def prohibited(*args, **kwargs):
+            self.fail("valid bundled evidence caused network access")
+        for _ in range(2):
+            with TemporaryDirectory() as root:
+                cal = build_china_calendar(directory=Path(root), now=lambda: self.AT,
+                    fetch=prohibited, government_loader=prohibited)
+                self.assertTrue(cal.prepare(date(2026, 12, 4), next_year=True))
+                for item in DATA:
+                    year = item["year"]
+                    snap = bundled_notice(year, at=self.AT, lifetime=timedelta(days=7))
+                    self.assertTrue(snap.source_verified)
+                    self.assertEqual(snap.holidays, snapshot(item).holidays)
+                    self.assertEqual(snap.makeup_workdays, snapshot(item).makeup_workdays)
+                    for day in snap.holidays:
+                        self.assertIs(cal.lookup(day, at=self.AT).kind, DayKind.HOLIDAY)
+                self.assertEqual(list(Path(root).iterdir()), [])
+                prices = PricingEvidenceCache(now=lambda: self.AT, fetch=prohibited)
+                self.assertTrue(prices.refresh())
+                p = prices.current()
+                self.assertEqual(p, bundled_pricing(at=self.AT, lifetime=timedelta(days=1)))
+                self.assertTrue(DeepSeekPricingGuard(p, now=lambda: self.AT, holidays=cal)
+                    .evaluate(duration_seconds=1).allowed)
+
+    def test_bundle_freshness_not_reset_by_restart_or_shorter_policy(self):
+        from kinotch_time_policy.bundled import bundled_notice, bundled_pricing
+        ttl = timedelta(days=7)
+        snap = bundled_notice(2026, at=self.AT, lifetime=ttl)
+        self.assertIsNone(bundled_notice(2026, at=snap.observed_at-timedelta(microseconds=1), lifetime=ttl))
+        self.assertIsNone(bundled_notice(2026, at=snap.expires_at, lifetime=ttl))
+        self.assertIsNone(bundled_notice(2026, at=self.AT, lifetime=timedelta(days=8)))
+        self.assertIsNone(bundled_notice(2026, at=self.AT, lifetime=timedelta(minutes=1)))
+        self.assertIsNone(bundled_notice(2028, at=self.AT, lifetime=ttl))
+        price = bundled_pricing(at=self.AT, lifetime=timedelta(days=1))
+        self.assertIsNone(bundled_pricing(at=price.expires_at, lifetime=timedelta(days=1)))
+        self.assertIsNone(bundled_pricing(at=self.AT, lifetime=timedelta(days=2)))
+        def down(*args, **kwargs):
+            raise OSError("simulated all sources unavailable")
+        with TemporaryDirectory() as root:
+            expired = build_china_calendar(directory=Path(root), now=lambda: snap.expires_at,
+                                            fetch=down, government_loader=down)
+            self.assertFalse(expired.prepare(date(2026, 10, 1)))
+            self.assertIs(expired.lookup(date(2026, 10, 1), at=snap.expires_at).kind, DayKind.UNKNOWN)
+            prices = PricingEvidenceCache(now=lambda: price.expires_at, fetch=down)
+            self.assertFalse(prices.refresh())
+            self.assertIsNone(prices.current())
+
+    def test_newer_verified_reference_rejects_older_bundle_and_uses_api_fallback(self):
+        from kinotch_time_policy.bundled import bundled_notice
+        original = bundled_notice(2026, at=self.AT, lifetime=timedelta(days=7))
+        changed = dict(DATA[0], holidays=[d for d in DATA[0]["holidays"] if d != "2026-10-01"])
+        newer = snapshot(changed, observed_at=self.AT-timedelta(minutes=1),
+                         expires_at=self.AT+timedelta(days=1))
+        self.assertGreater(newer.observed_at, original.observed_at)
+        ref = VerifiedAnnualReference.from_snapshot(newer)
+        calls = []
+        def fetch(url):
+            calls.append(url)
+            if "timor" in url:
+                raise TimeoutError()
+            return response(changed, False)
+        with TemporaryDirectory() as root:
+            root = Path(root)
+            cal = build_china_calendar(directory=root, reference_for=lambda year: ref,
+                now=lambda: self.AT, fetch=fetch,
+                government_loader=lambda year: self.fail("unneeded official fallback"))
+            self.assertTrue(cal.prepare(date(2026, 10, 1)))
+            self.assertEqual(len(calls), 2)
+            self.assertIs(cal.lookup(date(2026, 10, 1), at=self.AT).kind, DayKind.WORKDAY)
+            # Restart with the same trusted reference, no external I/O.
+            cal2 = build_china_calendar(directory=root, reference_for=lambda year: ref,
+                now=lambda: self.AT, fetch=lambda url: self.fail("unneeded I/O"))
+            self.assertTrue(cal2.prepare(date(2026, 10, 1)))
+            self.assertIs(cal2.lookup(date(2026, 10, 1), at=self.AT).kind, DayKind.WORKDAY)
+
+    def test_raw_cache_cannot_override_bundle_and_corrupt_bundle_revision_is_rejected(self):
+        from kinotch_time_policy import bundled
+        with TemporaryDirectory() as root:
+            root = Path(root)
+            (root/"CN-2026.json").write_text('{"holidays":["2026-12-04"],"makeup_workdays":[]}')
+            cal = build_china_calendar(directory=root, now=lambda: self.AT,
+                fetch=lambda url: self.fail("unexpected public I/O"))
+            self.assertTrue(cal.prepare(date(2026, 12, 4)))
+            self.assertIs(cal.lookup(date(2026, 12, 4), at=self.AT).kind, DayKind.WORKDAY)
+        record = bundled._ANNUAL[0]
+        with patch.object(bundled, "_ANNUAL", ((record[0], record[1], record[2],
+                record[3], record[4]+("12-04",), record[5]),)):
+            self.assertIsNone(bundled.bundled_notice(2026, at=self.AT, lifetime=timedelta(days=7)))
