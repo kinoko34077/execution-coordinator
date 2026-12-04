@@ -1,5 +1,11 @@
 # Current State
 
+## 2026-12-04 共通休日・DeepSeek料金パッケージ — ソース単体受入
+
+- [#235](https://github.com/kinoko34077/execution-coordinator/issues/235) / [PR #236](https://github.com/kinoko34077/execution-coordinator/pull/236) を main `376222dc965cc5869209a5fb39c80551f5942896` へ統合。`packages/kinotch-time-policy` は Python 3.10+ の独立パッケージ。PR Verify 47306354970（599全体／34共有試験・wheel）、post-main Verify 47306881938 成功。正式Review 6186553704、独立差分Review阻害なし。
+- 公式年別休日・料金情報、ローカル日分類、取得失敗時の切替と再取得抑制、有限全区間の料金判定を共有。利用方法は package README。既存Gateway/queue/Operationの実行経路はまだ未接続。新規課金、権限、credential、deploy、schedule変更なし。
+- devflow #1276 M4の全体運用受入と #1281 展開は未完。プロセス間の保護証拠供給、公式訂正・未知年の発見、上流の実行区間保証は別途確定する。ソース統合を実稼働・実課金の受入と混同しない。
+
 ## 2026-11-15 current paid-Provider policy vs. implemented gate
 
 - **Current policy:** the blanket prohibition on fee-bearing AI/API Provider launches was lifted on 2026-11-13 ([devflow #541](https://github.com/kinoko34077/devflow/issues/541), [Control #107](https://github.com/kinoko34077/devflow/issues/107)). Each fee-bearing launch now requires a direct, individual, explicit human approval that specifies the target Provider/model, the executed Task and its scope, the billed authentication path, the cost ceiling/end condition, and the security gate. Free investigation, CI, existing-API use and offline implementation may continue.
