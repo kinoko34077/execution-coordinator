@@ -623,6 +623,34 @@ def list_control_documents(token: str, reader: IssueReader) -> tuple[IssueDocume
     return tuple(reader.read_issue(DEVFLOW, number) for number in sorted(control_numbers))
 
 
+def list_exact_control_document(repository: str, reader: IssueReader, *, core: Any, github_reader: Any) -> tuple[IssueDocument, ...]:
+    """Resolve one Control through devflow's canonical read-only service.
+
+    Do not fall back to portfolio discovery when the canonical resolution or
+    exact detail read fails. Resolution and detail are separate observations;
+    require matching identity and sections before composing the frontier.
+    """
+    try:
+        control = core.DevflowService(github_reader).get_repository_control(repository)
+        number = control["issue_number"]
+        if type(number) is not int or number < 1 or control["repository"] != repository:
+            raise ValueError("invalid resolved Control identity")
+        document = reader.read_issue(DEVFLOW, number)
+        if (
+            document.repository != DEVFLOW
+            or document.number != number
+            or document.state != "open"
+            or document.is_pull_request
+            or document.title != control["title"]
+            or document.html_url != control["url"]
+            or core.parse_sections(document.body, reject_duplicates=True) != control["sections"]
+        ):
+            raise ValueError("resolved Control changed before exact detail read")
+        return (document,)
+    except Exception as exc:
+        raise ControlListingError("exact Control could not be resolved and verified") from exc
+
+
 def _expire_stale_before_pickup(
     *,
     state_reader: StateReader,
@@ -948,6 +976,14 @@ def main(argv: list[str] | None = None) -> int:
             "read_head": lambda repository: head_reader.get_branch_head(repository, "main"),
         }
     try:
+        if not agents:
+            control_documents = ()
+        elif exact:
+            control_documents = list_exact_control_document(
+                args.target, reader, core=core, github_reader=head_reader
+            )
+        else:
+            control_documents = list_control_documents(token, reader)
         outcome = run_pickup(
             target_repository=args.target,
             observation=observation,
@@ -956,7 +992,7 @@ def main(argv: list[str] | None = None) -> int:
             devflow_tools=tools,
             issue_reader=reader,
             state_reader=state,
-            control_documents=list_control_documents(token, reader) if agents else (),
+            control_documents=control_documents,
             agents_md_read=agents,
             now=now,
             gateway_factory=(lambda: ActionsMutationGateway(token=token, repository=ec, state_reader=state.load_body))
@@ -964,6 +1000,8 @@ def main(argv: list[str] | None = None) -> int:
             else None,
             **exact_options,
         )
+    except ControlListingError as exc:
+        parser.error(str(exc))
     except tools.chat_worker_bootstrap.ContractError as exc:
         detail = getattr(exc, "detail", str(exc))
         parser.error(f"pickup request rejected: {detail}")
