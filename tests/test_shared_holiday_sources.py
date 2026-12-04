@@ -10,6 +10,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "packages/kinotch-t
 from kinotch_time_policy.calendar import HolidayCalendar
 from kinotch_time_policy.acquisition import build_china_calendar, fetch_public_json
 from kinotch_time_policy.storage import AnnualNoticeFiles
+from kinotch_time_policy.official import (
+    CN_NOTICE_LOCATORS, OfficialPage, load_official_notice, load_official_pricing,
+)
 from kinotch_time_policy.holidays import DayKind
 from kinotch_time_policy.sources import (
     VerifiedAnnualReference, timor_loader, holiday_cn_loader,
@@ -188,3 +191,33 @@ class AnnualSourceTests(unittest.TestCase):
             reply.read.return_value = b'{"code":0,"code":1}'
             with self.assertRaises(ValueError):
                 fetch_public_json(url)
+
+    def test_official_article_identity_signature_and_lifetime(self):
+        for item in DATA:
+            loc = CN_NOTICE_LOCATORS[item["year"]]
+            pub = loc.published_on
+            full = TEXT[item["year"]] + f"{pub.year}年{pub.month}月{pub.day}日 unrelated footer"
+            result = load_official_notice(loc, lifetime=timedelta(days=1),
+                fetch=lambda url: OfficialPage(url, full, OBSERVED, "a"*64))
+            self.assertEqual(result.holidays, snapshot(item).holidays)
+            self.assertEqual(result.makeup_workdays, snapshot(item).makeup_workdays)
+            self.assertEqual(result.expires_at, EXPIRES)
+            with self.assertRaises(ValueError):
+                load_official_notice(loc, lifetime=timedelta(days=1),
+                    fetch=lambda url: OfficialPage(url, TEXT[item["year"]], OBSERVED, "a"*64))
+
+    def test_pricing_official_language_fallback(self):
+        calls = []
+        def fetch(url):
+            calls.append(url)
+            if "/zh-cn/" not in url:
+                raise TimeoutError()
+            text = ("北京时间周一至周五（不含中国法定节假日）9:00 - 12:00、14:00 - 18:00 为高峰时段；"
+                    "其余时段，包括周末及中国法定节假日全天均为空闲时段。")
+            return OfficialPage(url, text, OBSERVED, "a"*64)
+        result = load_official_pricing(lifetime=timedelta(days=1), fetch=fetch)
+        self.assertTrue(result.holiday_exemptions_verified)
+        self.assertEqual(result.expires_at, EXPIRES)
+        self.assertEqual(len(calls), 2)
+        self.assertIsNone(load_official_pricing(lifetime=timedelta(days=1),
+            fetch=lambda url: OfficialPage(url, "unsupported terms", OBSERVED, "a"*64)))
