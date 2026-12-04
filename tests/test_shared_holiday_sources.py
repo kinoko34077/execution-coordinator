@@ -14,6 +14,7 @@ from kinotch_time_policy.acquisition import build_china_calendar, fetch_public_j
 from kinotch_time_policy.storage import AnnualNoticeFiles
 from kinotch_time_policy.official import (
     CN_NOTICE_LOCATORS, OfficialPage, fetch_official_page, load_official_notice, load_official_pricing,
+    PricingEvidenceCache,
 )
 from kinotch_time_policy.holidays import DayKind, HolidaySnapshot
 from kinotch_time_policy.evidence import _attach
@@ -356,3 +357,42 @@ class AnnualSourceTests(unittest.TestCase):
             self.assertFalse(cal.prepare(date(2026, 10, 1)))
             self.assertIs(cal.lookup(date(2026, 10, 1), at=OBSERVED+timedelta(minutes=1)).kind,
                           DayKind.UNKNOWN)
+
+    def test_pricing_cache_reuses_observation_and_recovers_after_expiry(self):
+        current = [OBSERVED]
+        calls = []
+        terms = ("Peak hours are 01:00 - 04:00 and 06:00 - 10:00 UTC, "
+                 "Monday through Friday, excluding Chinese public holidays. "
+                 "All other hours are off-peak, including weekends and Chinese public holidays in full.")
+        outage = [False]
+        def fetch(url):
+            calls.append(url)
+            if outage[0]:
+                raise TimeoutError()
+            page = OfficialPage(url, terms, current[0], "a"*64)
+            return _attach(page, "official-page", page._evidence_key())
+        price = PricingEvidenceCache(now=lambda: current[0], fetch=fetch,
+                                     lifetime=timedelta(hours=12),
+                                     retry_after=timedelta(minutes=1))
+        self.assertIsNone(price.current())
+        self.assertTrue(price.refresh())
+        initial = price.current()
+        self.assertTrue(initial.source_verified)
+        for _ in range(20):
+            self.assertTrue(price.refresh())
+            self.assertIs(price.current(), initial)
+        self.assertEqual(len(calls), 1)
+        current[0] += timedelta(hours=12)
+        outage[0] = True
+        self.assertIsNone(price.current())
+        self.assertFalse(price.refresh())
+        self.assertEqual(len(calls), 3)
+        for _ in range(5):
+            self.assertFalse(price.refresh())
+        self.assertEqual(len(calls), 3)
+        current[0] += timedelta(minutes=1)
+        outage[0] = False
+        self.assertTrue(price.refresh())
+        self.assertEqual(len(calls), 4)
+        self.assertTrue(price.current().source_verified)
+        self.assertGreater(price.current().observed_at, initial.observed_at)
