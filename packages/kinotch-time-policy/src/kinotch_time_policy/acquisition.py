@@ -1,7 +1,7 @@
 """Default credential-free public source composition; no execution authority."""
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import http.client
 import json
 from pathlib import Path
@@ -10,7 +10,8 @@ from typing import Callable
 import urllib.request
 
 from .calendar import HolidayCalendar, VerifiedLoader
-from .sources import FetchJSON, ReferenceForYear, timor_loader, holiday_cn_loader
+from .sources import FetchJSON, ReferenceForYear, VerifiedAnnualReference, timor_loader, holiday_cn_loader
+from .holidays import HolidaySnapshot, _utc
 from .storage import AnnualNoticeFiles, _unique_object
 
 _MAX_RESPONSE = 128 * 1024
@@ -50,22 +51,77 @@ def fetch_public_json(url: str) -> object:
 
 
 def build_china_calendar(
-    *, directory: Path, reference_for: ReferenceForYear,
-    government_loader: VerifiedLoader,
+    *, directory: Path,
+    reference_for: ReferenceForYear | None = None,
+    government_loader: VerifiedLoader | None = None,
     fetch: FetchJSON = fetch_public_json,
     now: Callable[[], datetime] | None = None,
     retry_after: timedelta = timedelta(minutes=5),
+    notice_lifetime: timedelta = timedelta(days=7),
 ) -> HolidayCalendar:
-    """Compose one local-first service; external loaders are refresh-only.
+    """Self-contained CN annual acquisition, no consumer-specific source code.
 
-    reference_for and government_loader belong to the independent official
-    evidence owner. A newly verified official revision must be supplied by
-    that owner before third-party data or a local payload can inherit it.
-    No unverified API result extends the official evidence expiry.
+    A trusted owner may supply an already verified current reference, e.g.
+    when reconstructing a lost payload. Without one, go directly to the
+    official notice: fetching third-party data first cannot prove freshness.
+    The first independently verified result wins. Official acquisition seeds
+    the in-process reference automatically; the local file contains only
+    the annual exception payload, never authority or invented freshness.
+
+    No new scheduler, credentials, cross-process trust or execution rights.
+    The existing lifecycle invokes refresh for required years.
     """
-    files = AnnualNoticeFiles(directory, reference_for)
+    # Delayed import avoids a cycle with official's shared HTTP handler.
+    from .official import CN_NOTICE_LOCATORS, MAX_HOLIDAY_EVIDENCE_AGE, load_official_notice
+
+    if (not isinstance(notice_lifetime, timedelta)
+            or not timedelta(0) < notice_lifetime <= MAX_HOLIDAY_EVIDENCE_AGE):
+        raise ValueError("notice lifetime outside bounded policy")
+    clock = now or (lambda: datetime.now(timezone.utc))
+    acquired: dict[int, VerifiedAnnualReference] = {}
+
+    def current_reference(year: int) -> VerifiedAnnualReference | None:
+        at = _utc(clock())
+        own = acquired.get(year)
+        # Use the latest verified observation if a trusted host already
+        # owns one. An expired reference cannot trigger unnecessary I/O.
+        supplied = reference_for(year) if reference_for is not None else None
+        candidates = [
+            ref for ref in (own, supplied)
+            if type(ref) is VerifiedAnnualReference and ref.year == year
+            and ref.source_verified and ref.observed_at <= at < ref.expires_at
+        ]
+        if not candidates:
+            return None
+        best = max(candidates, key=lambda ref: ref.observed_at)
+        if any(ref.observed_at == best.observed_at and ref != best for ref in candidates):
+            return None
+        return best
+
+    def official(year: int) -> HolidaySnapshot | None:
+        if government_loader is not None:
+            snap = government_loader(year)
+        else:
+            loc = CN_NOTICE_LOCATORS.get(year)
+            if loc is None:
+                return None
+            snap = load_official_notice(loc, lifetime=notice_lifetime)
+        if (type(snap) is not HolidaySnapshot or snap.year != year
+                or not snap.source_verified
+                or not snap.observed_at <= _utc(clock()) < snap.expires_at):
+            return None
+        ref = VerifiedAnnualReference.from_snapshot(snap)
+        previous = acquired.get(year)
+        if previous is not None and (ref.observed_at < previous.observed_at
+                                     or (ref.observed_at == previous.observed_at
+                                         and ref != previous)):
+            return None
+        acquired[year] = ref
+        return snap
+
+    files = AnnualNoticeFiles(directory, current_reference)
     return HolidayCalendar(
-        (files.load, timor_loader(fetch, reference_for),
-         holiday_cn_loader(fetch, reference_for), government_loader),
-        now=now, retry_after=retry_after, remember=files.save,
+        (files.load, timor_loader(fetch, current_reference),
+         holiday_cn_loader(fetch, current_reference), official),
+        now=clock, retry_after=retry_after, remember=files.save,
     )
