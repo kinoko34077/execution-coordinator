@@ -1,0 +1,129 @@
+"""Default credential-free public source composition; no execution authority."""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import http.client
+import json
+from pathlib import Path
+import re
+from typing import Callable
+import urllib.request
+
+from .calendar import HolidayCalendar, VerifiedLoader
+from .sources import FetchJSON, ReferenceForYear, VerifiedAnnualReference, timor_loader, holiday_cn_loader
+from .holidays import HolidaySnapshot, _utc
+from .storage import AnnualNoticeFiles, _unique_object
+
+_MAX_RESPONSE = 128 * 1024
+_ENDPOINTS = re.compile(
+    r"(?:https://timor\.tech/api/holiday/year/\d{4}/|"
+    r"https://raw\.githubusercontent\.com/NateScarlet/holiday-cn/master/\d{4}\.json)"
+)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def fetch_public_json(url: str) -> object:
+    """Fixed public GET, no credentials/redirects, bounded body/socket timeout.
+
+    The timeout is a socket-operation bound, not a hard end-to-end DNS
+    deadline. Runtime owners with stricter deadlines may inject a verified
+    bounded fetch transport. This function is never called by classify().
+    """
+    if not isinstance(url, str) or _ENDPOINTS.fullmatch(url) is None:
+        raise ValueError("unsupported public annual source")
+    request = urllib.request.Request(url, headers={
+        "Accept": "application/json",
+        "User-Agent": "kinotch-time-policy/0.1",
+    }, method="GET")
+    opener = urllib.request.build_opener(_NoRedirect)
+    try:
+        with opener.open(request, timeout=5) as response:
+            raw = response.read(_MAX_RESPONSE + 1)
+    except http.client.HTTPException as error:
+        raise OSError("public annual response incomplete") from error
+    if len(raw) > _MAX_RESPONSE:
+        raise ValueError("public annual response too large")
+    return json.loads(raw, object_pairs_hook=_unique_object)
+
+
+def build_china_calendar(
+    *, directory: Path,
+    reference_for: ReferenceForYear | None = None,
+    government_loader: VerifiedLoader | None = None,
+    fetch: FetchJSON = fetch_public_json,
+    now: Callable[[], datetime] | None = None,
+    retry_after: timedelta = timedelta(minutes=5),
+    notice_lifetime: timedelta = timedelta(days=7),
+) -> HolidayCalendar:
+    """Self-contained CN annual acquisition, no consumer-specific source code.
+
+    A trusted owner may supply an already verified current reference, e.g.
+    when reconstructing a lost payload. Without one, go directly to the
+    official notice: fetching third-party data first cannot prove freshness.
+    The first independently verified result wins. Official acquisition seeds
+    the in-process reference automatically; the local file contains only
+    the annual exception payload, never authority or invented freshness.
+
+    No new scheduler, credentials, cross-process trust or execution rights.
+    The existing lifecycle invokes refresh for required years.
+    """
+    # Delayed import avoids a cycle with official's shared HTTP handler.
+    from .official import CN_NOTICE_LOCATORS, MAX_HOLIDAY_EVIDENCE_AGE, load_official_notice
+
+    if (not isinstance(notice_lifetime, timedelta)
+            or not timedelta(0) < notice_lifetime <= MAX_HOLIDAY_EVIDENCE_AGE):
+        raise ValueError("notice lifetime outside bounded policy")
+    clock = now or (lambda: datetime.now(timezone.utc))
+    acquired: dict[int, VerifiedAnnualReference] = {}
+
+    def current_reference(year: int) -> VerifiedAnnualReference | None:
+        at = _utc(clock())
+        own = acquired.get(year)
+        # Use the latest verified observation if a trusted host already
+        # owns one. An expired reference cannot trigger unnecessary I/O.
+        supplied = reference_for(year) if reference_for is not None else None
+        candidates = [
+            ref for ref in (own, supplied)
+            if type(ref) is VerifiedAnnualReference and ref.year == year
+            and ref.source_verified and ref.observed_at <= at < ref.expires_at
+        ]
+        if not candidates:
+            return None
+        best = max(candidates, key=lambda ref: ref.observed_at)
+        if any(ref.observed_at == best.observed_at and ref != best for ref in candidates):
+            return None
+        return best
+
+    def official(year: int) -> HolidaySnapshot | None:
+        if government_loader is not None:
+            snap = government_loader(year)
+        else:
+            loc = CN_NOTICE_LOCATORS.get(year)
+            if loc is None:
+                return None
+            snap = load_official_notice(loc, lifetime=notice_lifetime)
+        if (type(snap) is not HolidaySnapshot or snap.year != year
+                or not snap.source_verified
+                or not snap.observed_at <= _utc(clock()) < snap.expires_at):
+            return None
+        ref = VerifiedAnnualReference.from_snapshot(snap)
+        supplied = reference_for(year) if reference_for is not None else None
+        for previous in (acquired.get(year), supplied):
+            if (type(previous) is VerifiedAnnualReference and previous.year == year
+                    and previous.source_verified
+                    and (ref.observed_at < previous.observed_at
+                         or (ref.observed_at == previous.observed_at and ref != previous))):
+                return None
+        acquired[year] = ref
+        return snap
+
+    files = AnnualNoticeFiles(directory, current_reference)
+    return HolidayCalendar(
+        (files.load, timor_loader(fetch, current_reference),
+         holiday_cn_loader(fetch, current_reference), official),
+        now=clock, retry_after=retry_after, remember=files.save,
+    )

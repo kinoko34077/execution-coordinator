@@ -74,3 +74,32 @@ jobs:
           else:
               raise AssertionError("installed package accepted a malformed snapshot")
           PY
+
+      # The shared policy is also consumed by Python 3.10 environments.
+      # Reuse this verification job; do not add a runner or runtime trigger.
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+        with:
+          python-version: '3.10'
+      - name: Shared time policy Python 3.10 regression and independent install
+        run: |
+          python -W error -m unittest discover -s tests -p 'test_shared_*.py' -v
+          mkdir -p "$RUNNER_TEMP/time-policy-wheel" "$RUNNER_TEMP/time-policy-install"
+          python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/time-policy-wheel" packages/kinotch-time-policy
+          python -m pip install --no-deps --no-index \
+            --find-links "$RUNNER_TEMP/time-policy-wheel" \
+            --target "$RUNNER_TEMP/time-policy-install" kinotch-time-policy
+          cd "$RUNNER_TEMP"
+          PYTHONPATH="$RUNNER_TEMP/time-policy-install" python - <<'PY'
+          from pathlib import Path
+          import os
+          import kinotch_time_policy
+          from kinotch_time_policy.calendar import HolidayCalendar
+          from kinotch_time_policy.sources import timor_loader, holiday_cn_loader
+          from kinotch_time_policy.deepseek_pricing import DeepSeekPricingGuard
+
+          installed_root = (Path(os.environ["RUNNER_TEMP"]) / "time-policy-install").resolve()
+          assert Path(kinotch_time_policy.__file__).resolve().is_relative_to(installed_root)
+          assert callable(HolidayCalendar)
+          assert callable(DeepSeekPricingGuard)
+          assert callable(timor_loader) and callable(holiday_cn_loader)
+          PY

@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kinotch-time-policy"
+version = "0.1.0"
+description = "Dependency-free local holiday and time-policy contracts"
+requires-python = ">=3.10"
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["kinotch_time_policy*"]

@@ -1,0 +1,398 @@
+"""Source format/authority tests using fixed government-derived evidence."""
+from datetime import date, timedelta
+from dataclasses import replace
+from email.utils import format_datetime
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import MagicMock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "packages/kinotch-time-policy/src"))
+from kinotch_time_policy.calendar import HolidayCalendar
+from kinotch_time_policy.acquisition import build_china_calendar, fetch_public_json
+from kinotch_time_policy.storage import AnnualNoticeFiles
+from kinotch_time_policy.official import (
+    CN_NOTICE_LOCATORS, OfficialPage, fetch_official_page, load_official_notice, load_official_pricing,
+    PricingEvidenceCache,
+)
+from kinotch_time_policy.holidays import DayKind, HolidaySnapshot
+from kinotch_time_policy.evidence import _attach
+from kinotch_time_policy.sources import (
+    VerifiedAnnualReference, timor_loader, holiday_cn_loader,
+    parse_verified_government_notice,
+)
+from test_shared_holiday_calendar import DATA, OBSERVED, EXPIRES, snapshot
+
+
+def response(item, timor):
+    rows = [{"date": day, ("holiday" if timor else "isOffDay"): holiday}
+            for holiday, dates in ((True, item["holidays"]), (False, item["makeup_workdays"]))
+            for day in dates]
+    if timor:
+        return {"code": 0, "holiday": {row["date"][5:]: row for row in rows}}
+    return {"year": item["year"], "papers": [item["source_url"]], "days": rows}
+
+
+# Fixed schedule facts transcribed from the two State Council notices.
+# No response obtained during a test can grant current evidence.
+TEXT = {
+    2026: """国务院办公厅关于2026年部分节假日安排的通知
+国办发明电〔2025〕7号
+一、元旦：1月1日（周四）至3日（周六）放假调休，共3天。1月4日（周日）上班。
+二、春节：2月15日（周日）至23日（周一）放假调休，共9天。2月14日（周六）、2月28日（周六）上班。
+三、清明节：4月4日（周六）至6日（周一）放假，共3天。
+四、劳动节：5月1日（周五）至5日（周二）放假调休，共5天。5月9日（周六）上班。
+五、端午节：6月19日（周五）至21日（周日）放假，共3天。
+六、中秋节：9月25日（周五）至27日（周日）放假，共3天。
+七、国庆节：10月1日（周四）至7日（周三）放假调休，共7天。9月20日（周日）、10月10日（周六）上班。
+国务院办公厅""",
+    2027: """国务院办公厅关于2027年部分节假日安排的通知
+国办发明电〔2026〕10号
+一、元旦：1月1日（周五）至3日（周日）放假，共3天。
+二、春节：2月5日（农历除夕、周五）至13日（农历正月初八、周六）放假调休，共9天。1月31日（周日）、2月14日（周日）上班。
+三、清明节：4月3日（周六）至5日（周一）放假，共3天。
+四、劳动节：5月1日（周六）至5日（周三）放假调休，共5天。5月8日（周六）上班。
+五、端午节：6月9日（周三）放假，共1天。
+六、中秋节：9月15日（周三）放假，共1天。
+七、国庆节：10月1日（周五）至7日（周四）放假调休，共7天。9月26日（周日）、10月9日（周六）上班。
+鼓励单位和个人结合落实带薪年休假等制度，实际形成较长假期，推动错峰出行。
+国务院办公厅""",
+}
+
+
+def government(item, text=None):
+    result = parse_verified_government_notice(
+        TEXT[item["year"]] if text is None else text,
+        year=item["year"], source_url=item["source_url"],
+        notice_id=item["notice_id"], published_on=date.fromisoformat(item["published_on"]),
+        observed_at=OBSERVED, expires_at=EXPIRES)
+    return _attach(result, "annual-notice", result._evidence_key())
+
+
+def test_page(url, text):
+    page = OfficialPage(url, text, OBSERVED, "a"*64)
+    return _attach(page, "official-page", page._evidence_key())
+
+
+class AnnualSourceTests(unittest.TestCase):
+    def test_three_routes_produce_same_verified_snapshot(self):
+        for item in DATA:
+            snap = snapshot(item)
+            ref = VerifiedAnnualReference.from_snapshot(snap)
+            self.assertEqual(timor_loader(lambda url: response(item, True), lambda year: ref)(item["year"]), snap)
+            self.assertEqual(holiday_cn_loader(lambda url: response(item, False), lambda year: ref)(item["year"]), snap)
+            self.assertEqual(government(item), snap)
+
+    def test_mismatched_partial_and_empty_payloads_cannot_extend_authority(self):
+        item = DATA[0]
+        ref = VerifiedAnnualReference.from_snapshot(snapshot(item))
+        payload = response(item, True)
+        payload["holiday"].pop("01-01")
+        with self.assertRaises(ValueError):
+            timor_loader(lambda url: payload, lambda year: ref)(2026)
+        payload = response(item, False)
+        payload["days"].append({"date": "2026-12-04", "isOffDay": True})
+        with self.assertRaises(ValueError):
+            holiday_cn_loader(lambda url: payload, lambda year: ref)(2026)
+        payload = response(item, False)
+        payload["days"] = []
+        with self.assertRaises(ValueError):
+            holiday_cn_loader(lambda url: payload, lambda year: ref)(2026)
+        payload = response(item, False)
+        payload["papers"] = []
+        with self.assertRaises(ValueError):
+            holiday_cn_loader(lambda url: payload, lambda year: ref)(2026)
+        # No verified reference means no network and no authority.
+        def prohibited(url):
+            self.fail("source queried without a verified reference")
+        self.assertIsNone(timor_loader(prohibited, lambda year: None)(2026))
+
+    def test_fallback_to_government_and_stop_after_success(self):
+        item = DATA[0]
+        ref = VerifiedAnnualReference.from_snapshot(snapshot(item))
+        calls = []
+        def fetch(url):
+            calls.append(url)
+            if "timor.tech" in url:
+                raise TimeoutError()
+            return {"year": 2026, "papers": [], "days": []}
+        def official(year):
+            calls.append("government")
+            return government(item)
+        cal = HolidayCalendar([timor_loader(fetch, lambda year: ref),
+                               holiday_cn_loader(fetch, lambda year: ref),
+                               official], now=lambda: OBSERVED)
+        self.assertTrue(cal.refresh(2026))
+        self.assertEqual(calls, [
+            "https://timor.tech/api/holiday/year/2026/",
+            "https://raw.githubusercontent.com/NateScarlet/holiday-cn/master/2026.json",
+            "government"])
+        self.assertIs(cal.classify(date(2026, 10, 1), at=OBSERVED), DayKind.HOLIDAY)
+        self.assertTrue(cal.refresh(2026))
+        self.assertEqual(len(calls), 3)
+
+    def test_unsupported_government_text_does_not_guess(self):
+        text = TEXT[2027]
+        for bad in (text.replace("共9天", "共8天"),
+                    text.replace("三、清明节", "三、其他"),
+                    text.replace("9月26日", "9月31日"),
+                    text.replace("10月9日（周六）上班。", "10月9日（周六）上班。10月16日上班。"),
+                    text.replace("国办发明电〔2026〕10号", "不同通知")):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                government(DATA[1], bad)
+
+    def test_atomic_local_first_store_reuse_and_corrupt_recovery(self):
+        item = DATA[0]
+        reference = VerifiedAnnualReference.from_snapshot(snapshot(item))
+        calls = []
+        def fetch(url):
+            calls.append(url)
+            return response(item, True)
+        def official(year):
+            self.fail("government fallback not needed")
+        with TemporaryDirectory() as root:
+            root = Path(root)
+            def new_calendar():
+                return build_china_calendar(directory=root, reference_for=lambda year: reference,
+                                            government_loader=official, fetch=fetch,
+                                            now=lambda: OBSERVED)
+            first = new_calendar()
+            self.assertTrue(first.refresh(2026))
+            self.assertEqual(len(calls), 1)
+            saved = root / "CN-2026.json"
+            self.assertTrue(saved.is_file())
+            original = saved.read_bytes()
+            stamp = saved.stat().st_mtime_ns
+            second = new_calendar()
+            self.assertTrue(second.refresh(2026))
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(saved.stat().st_mtime_ns, stamp)
+            self.assertIs(second.classify(date(2026, 10, 1), at=OBSERVED), DayKind.HOLIDAY)
+            saved.write_text('{"holidays":["2026-12-04"],"makeup_workdays":[]}', encoding="utf-8")
+            third = new_calendar()
+            self.assertTrue(third.refresh(2026))
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(saved.read_bytes(), original)
+            self.assertEqual([p.name for p in root.iterdir()], ["CN-2026.json"])
+            with self.assertRaises(ValueError):
+                AnnualNoticeFiles(root, lambda year: None).save(snapshot(item))
+
+    def test_fixed_public_transport_and_response_bound(self):
+        url = "https://timor.tech/api/holiday/year/2026/"
+        with self.assertRaises(ValueError):
+            fetch_public_json("https://example.org/2026.json")
+        with self.assertRaises(ValueError):
+            fetch_public_json(url + "?token=not-allowed")
+        with patch("kinotch_time_policy.acquisition.urllib.request.build_opener") as build:
+            opener = build.return_value
+            reply = MagicMock()
+            opener.open.return_value.__enter__.return_value = reply
+            reply.read.return_value = b'{"code":0,"holiday":{}}'
+            self.assertEqual(fetch_public_json(url)["code"], 0)
+            request = opener.open.call_args.args[0]
+            self.assertEqual(request.full_url, url)
+            self.assertEqual(request.get_method(), "GET")
+            self.assertFalse(request.has_header("Authorization"))
+            self.assertEqual(opener.open.call_args.kwargs["timeout"], 5)
+            reply.read.return_value = b"x" * (128 * 1024 + 1)
+            with self.assertRaises(ValueError):
+                fetch_public_json(url)
+            reply.read.return_value = b'{"code":0,"code":1}'
+            with self.assertRaises(ValueError):
+                fetch_public_json(url)
+
+    def test_official_article_identity_signature_and_lifetime(self):
+        for item in DATA:
+            loc = CN_NOTICE_LOCATORS[item["year"]]
+            pub = loc.published_on
+            full = TEXT[item["year"]] + f"{pub.year}年{pub.month}月{pub.day}日 unrelated footer"
+            result = load_official_notice(loc, lifetime=timedelta(days=1),
+                fetch=lambda url: test_page(url, full))
+            self.assertEqual(result.holidays, snapshot(item).holidays)
+            self.assertEqual(result.makeup_workdays, snapshot(item).makeup_workdays)
+            self.assertEqual(result.expires_at, EXPIRES)
+            with self.assertRaises(ValueError):
+                load_official_notice(loc, lifetime=timedelta(days=1),
+                    fetch=lambda url: test_page(url, TEXT[item["year"]]))
+
+    def test_pricing_official_language_fallback(self):
+        calls = []
+        def fetch(url):
+            calls.append(url)
+            if "/zh-cn/" not in url:
+                raise TimeoutError()
+            text = ("北京时间周一至周五（不含中国法定节假日）9:00 - 12:00、14:00 - 18:00 为高峰时段；"
+                    "其余时段，包括周末及中国法定节假日全天均为空闲时段。")
+            return test_page(url, text)
+        result = load_official_pricing(lifetime=timedelta(days=1), fetch=fetch)
+        self.assertTrue(result.holiday_exemptions_verified)
+        self.assertEqual(result.expires_at, EXPIRES)
+        self.assertEqual(len(calls), 2)
+        self.assertIsNone(load_official_pricing(lifetime=timedelta(days=1),
+            fetch=lambda url: test_page(url, "unsupported terms")))
+
+    def test_raw_snapshot_reference_and_page_cannot_mint_provenance(self):
+        item = DATA[0]
+        raw = HolidaySnapshot.from_verified_notice(item, observed_at=OBSERVED, expires_at=EXPIRES)
+        self.assertFalse(raw.source_verified)
+        self.assertFalse(HolidayCalendar().install_verified(raw, at=OBSERVED))
+        with self.assertRaises(ValueError):
+            VerifiedAnnualReference.from_snapshot(raw)
+        verified = VerifiedAnnualReference.from_snapshot(snapshot(item))
+        fake = replace(verified, revision=raw.revision)
+        self.assertFalse(fake.source_verified)
+        with self.assertRaises(ValueError):
+            fake.accept(set(raw.holidays), set(raw.makeup_workdays))
+        loc = CN_NOTICE_LOCATORS[2026]
+        full = TEXT[2026] + "2025年11月4日"
+        with self.assertRaises(ValueError):
+            load_official_notice(loc, lifetime=timedelta(days=1),
+                fetch=lambda url: OfficialPage(url, full, OBSERVED, "a"*64))
+        terms = ("Peak hours are 01:00 - 04:00 and 06:00 - 10:00 UTC, "
+                 "Monday through Friday, excluding Chinese public holidays. "
+                 "All other hours are off-peak, including weekends and Chinese public holidays in full.")
+        self.assertIsNone(load_official_pricing(lifetime=timedelta(days=1),
+            fetch=lambda url: OfficialPage(url, terms, OBSERVED, "a"*64)))
+
+    def test_official_fetch_path_attaches_provenance_and_accounts_for_age(self):
+        loc = CN_NOTICE_LOCATORS[2026]
+        full = "<html><body>" + TEXT[2026] + "2025年11月4日</body></html>"
+        with patch("kinotch_time_policy.official.urllib.request.build_opener") as build:
+            opener = build.return_value
+            reply = MagicMock()
+            opener.open.return_value.__enter__.return_value = reply
+            reply.read.return_value = full.encode("utf-8")
+            reply.headers = {"Date": format_datetime(OBSERVED, usegmt=True), "Age": "60"}
+            page = fetch_official_page(loc.url)
+            self.assertTrue(page.source_verified)
+            self.assertEqual(page.observed_at, OBSERVED-timedelta(seconds=60))
+            actual = load_official_notice(loc, lifetime=timedelta(days=1),
+                                          fetch=lambda url: page)
+            self.assertTrue(actual.source_verified)
+            self.assertEqual(actual.holidays, snapshot(DATA[0]).holidays)
+            self.assertFalse(replace(page, text=page.text+" changed").source_verified)
+            with self.assertRaises(ValueError):
+                fetch_official_page("https://example.org/notice")
+
+    def test_official_evidence_lifetime_ceiling(self):
+        with self.assertRaises(ValueError):
+            load_official_notice(CN_NOTICE_LOCATORS[2026], lifetime=timedelta(days=8))
+        with self.assertRaises(ValueError):
+            load_official_pricing(lifetime=timedelta(days=2))
+
+    def test_untrusted_notice_locator_rejected_before_acquisition(self):
+        loc = CN_NOTICE_LOCATORS[2026]
+        def prohibited(url):
+            self.fail("unpinned locator reached network")
+        for fake in (replace(loc, url="https://www.gov.cn/zhengce/content/202511/content_123.htm"),
+                     replace(loc, notice_id="different notice"),
+                     replace(loc, published_on=date(2025, 11, 5)),
+                     replace(loc, year=2028)):
+            with self.subTest(locator=fake), self.assertRaises(ValueError):
+                load_official_notice(fake, lifetime=timedelta(days=1), fetch=prohibited)
+        with self.assertRaises(TypeError):
+            CN_NOTICE_LOCATORS[2028] = replace(loc, year=2028)
+
+    def test_default_composition_owns_official_acquisition_and_reuses_year(self):
+        calls = []
+        def read_notice(locator, *, lifetime):
+            calls.append((locator.year, lifetime))
+            return snapshot(DATA[locator.year - 2026])
+        def unexpected(url):
+            self.fail("third-party I/O without current verified reference")
+        with TemporaryDirectory() as root, patch(
+                "kinotch_time_policy.official.load_official_notice", side_effect=read_notice):
+            root = Path(root)
+            cal = build_china_calendar(directory=root, fetch=unexpected,
+                                        now=lambda: OBSERVED, notice_lifetime=timedelta(days=1))
+            day = date(2026, 10, 1)
+            self.assertTrue(cal.prepare(day, next_year=True))
+            for _ in range(12):
+                self.assertTrue(cal.prepare(day, next_year=True))
+                result = cal.lookup(day, at=OBSERVED)
+                self.assertIs(result.kind, DayKind.HOLIDAY)
+                self.assertEqual(result.region, "CN")
+                self.assertEqual(result.coverage_year, 2026)
+                self.assertEqual(result.revision, snapshot(DATA[0]).revision)
+                self.assertEqual(result.observed_at, OBSERVED)
+                self.assertEqual(result.expires_at, EXPIRES)
+            self.assertEqual(calls, [(2026, timedelta(days=1)), (2027, timedelta(days=1))])
+            self.assertTrue((root / "CN-2026.json").is_file())
+            self.assertTrue((root / "CN-2027.json").is_file())
+            self.assertFalse(cal.prepare(day, region="JP"))
+            self.assertIs(cal.lookup(day, region="JP", at=OBSERVED).kind, DayKind.UNKNOWN)
+            expired = cal.lookup(day, at=EXPIRES)
+            self.assertIs(expired.kind, DayKind.UNKNOWN)
+            self.assertIsNone(expired.source_url)
+            self.assertEqual(len(calls), 2)
+
+    def test_expired_reference_does_not_trigger_third_party_calls(self):
+        old = VerifiedAnnualReference.from_snapshot(snapshot(DATA[0]))
+        calls = []
+        def missing(year):
+            calls.append(year)
+            return None
+        def unexpected(url):
+            self.fail("expired official reference caused external API acquisition")
+        with TemporaryDirectory() as root:
+            cal = build_china_calendar(directory=Path(root), reference_for=lambda year: old,
+                                        government_loader=missing, fetch=unexpected,
+                                        now=lambda: EXPIRES)
+            for _ in range(4):
+                self.assertFalse(cal.prepare(date(2026, 10, 1)))
+            self.assertEqual(calls, [2026])
+            self.assertIs(cal.lookup(date(2026, 10, 1), at=EXPIRES).kind, DayKind.UNKNOWN)
+
+    def test_cold_start_older_official_cannot_override_newer_reference(self):
+        item = DATA[0]
+        newer = snapshot(item, observed_at=OBSERVED+timedelta(minutes=1))
+        ref = VerifiedAnnualReference.from_snapshot(newer)
+        def unavailable(url):
+            raise OSError("external outage")
+        with TemporaryDirectory() as root:
+            cal = build_china_calendar(directory=Path(root), reference_for=lambda year: ref,
+                                        government_loader=lambda year: snapshot(item),
+                                        fetch=unavailable, now=lambda: OBSERVED+timedelta(minutes=1))
+            self.assertFalse(cal.prepare(date(2026, 10, 1)))
+            self.assertIs(cal.lookup(date(2026, 10, 1), at=OBSERVED+timedelta(minutes=1)).kind,
+                          DayKind.UNKNOWN)
+
+    def test_pricing_cache_reuses_observation_and_recovers_after_expiry(self):
+        current = [OBSERVED]
+        calls = []
+        terms = ("Peak hours are 01:00 - 04:00 and 06:00 - 10:00 UTC, "
+                 "Monday through Friday, excluding Chinese public holidays. "
+                 "All other hours are off-peak, including weekends and Chinese public holidays in full.")
+        outage = [False]
+        def fetch(url):
+            calls.append(url)
+            if outage[0]:
+                raise TimeoutError()
+            page = OfficialPage(url, terms, current[0], "a"*64)
+            return _attach(page, "official-page", page._evidence_key())
+        price = PricingEvidenceCache(now=lambda: current[0], fetch=fetch,
+                                     lifetime=timedelta(hours=12),
+                                     retry_after=timedelta(minutes=1))
+        self.assertIsNone(price.current())
+        self.assertTrue(price.refresh())
+        initial = price.current()
+        self.assertTrue(initial.source_verified)
+        for _ in range(20):
+            self.assertTrue(price.refresh())
+            self.assertIs(price.current(), initial)
+        self.assertEqual(len(calls), 1)
+        current[0] += timedelta(hours=12)
+        outage[0] = True
+        self.assertIsNone(price.current())
+        self.assertFalse(price.refresh())
+        self.assertEqual(len(calls), 3)
+        for _ in range(5):
+            self.assertFalse(price.refresh())
+        self.assertEqual(len(calls), 3)
+        current[0] += timedelta(minutes=1)
+        outage[0] = False
+        self.assertTrue(price.refresh())
+        self.assertEqual(len(calls), 4)
+        self.assertTrue(price.current().source_verified)
+        self.assertGreater(price.current().observed_at, initial.observed_at)
