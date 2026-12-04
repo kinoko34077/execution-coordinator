@@ -179,6 +179,68 @@ class ListControlDocumentsTests(unittest.TestCase):
         reader.read_issue.assert_not_called()
 
 
+class ExactControlDocumentTests(unittest.TestCase):
+    def test_reuses_canonical_resolution_and_reads_only_selected_detail(self):
+        from execution_coordinator.bootstrap_pickup import list_exact_control_document
+
+        document = _doc("kinoko34077/devflow", 15, "body", title="[REPO] dev_agent")
+        sections = {"Repository": "kinoko34077/dev_agent"}
+        service = unittest.mock.Mock()
+        service.get_repository_control.return_value = {
+            "issue_number": 15, "repository": "kinoko34077/dev_agent",
+            "title": document.title, "url": document.html_url, "sections": sections,
+        }
+        core = types.SimpleNamespace(
+            DevflowService=unittest.mock.Mock(return_value=service),
+            parse_sections=unittest.mock.Mock(return_value=sections),
+        )
+        reader = unittest.mock.Mock()
+        reader.read_issue.return_value = document
+        github_reader = object()
+        self.assertEqual((document,), list_exact_control_document(
+            "kinoko34077/dev_agent", reader, core=core, github_reader=github_reader))
+        core.DevflowService.assert_called_once_with(github_reader)
+        service.get_repository_control.assert_called_once_with("kinoko34077/dev_agent")
+        reader.read_issue.assert_called_once_with("kinoko34077/devflow", 15)
+        core.parse_sections.assert_called_once_with("body", reject_duplicates=True)
+
+    def test_rejects_unresolved_or_changed_control_without_broad_fallback(self):
+        from execution_coordinator.bootstrap_pickup import list_exact_control_document, ControlListingError
+        from dataclasses import replace
+
+        document = _doc("kinoko34077/devflow", 15, "body", title="[REPO] dev_agent")
+        original = {"issue_number": 15, "repository": "kinoko34077/dev_agent",
+                    "title": document.title, "url": document.html_url,
+                    "sections": {"Repository": "kinoko34077/dev_agent"}}
+        for change, detail, parsed in [
+            ({"issue_number": True}, document, original["sections"]),
+            ({"repository": "kinoko34077/other"}, document, original["sections"]),
+            ({}, replace(document, state="closed"), original["sections"]),
+            ({}, replace(document, title="[REPO] other"), original["sections"]),
+            ({}, replace(document, is_pull_request=True), original["sections"]),
+            ({}, document, {"Repository": "kinoko34077/other"}),
+        ]:
+            with self.subTest(change=change, detail=detail, parsed=parsed):
+                service = unittest.mock.Mock()
+                service.get_repository_control.return_value = dict(original, **change)
+                core = types.SimpleNamespace(
+                    DevflowService=unittest.mock.Mock(return_value=service),
+                    parse_sections=unittest.mock.Mock(return_value=parsed),
+                )
+                reader = unittest.mock.Mock()
+                reader.read_issue.return_value = detail
+                with self.assertRaises(ControlListingError):
+                    list_exact_control_document("kinoko34077/dev_agent", reader,
+                                                core=core, github_reader=object())
+        service = unittest.mock.Mock()
+        service.get_repository_control.side_effect = RuntimeError("ambiguous")
+        reader = unittest.mock.Mock()
+        core = types.SimpleNamespace(DevflowService=lambda _: service)
+        with self.assertRaises(ControlListingError):
+            list_exact_control_document("kinoko34077/dev_agent", reader, core=core, github_reader=object())
+        reader.read_issue.assert_not_called()
+
+
 class _Store:
     def __init__(self):
         self.body = render_issue_body("# state\n", CoordinatorState.empty())
@@ -848,7 +910,8 @@ class CommandTests(unittest.TestCase):
         with patch("execution_coordinator.bootstrap_pickup.load_devflow_tools", return_value=tools), \
                 patch("execution_coordinator.bootstrap_pickup.load_session", return_value={"worker_session_id": "s", "cycle": 1}), \
                 patch("execution_coordinator.bootstrap_pickup.probe_environment", return_value=({}, True)), \
-                patch("execution_coordinator.bootstrap_pickup.list_control_documents", return_value=()), \
+                patch("execution_coordinator.bootstrap_pickup.list_control_documents") as broad, \
+                patch("execution_coordinator.bootstrap_pickup.list_exact_control_document", return_value=()) as scoped, \
                 patch.dict("sys.modules", {"tools.devflow_mcp_core": core}), \
                 patch("execution_coordinator.bootstrap_pickup.run_pickup", side_effect=pickup), \
                 patch("sys.stdout", new_callable=io.StringIO) as output:
@@ -856,6 +919,10 @@ class CommandTests(unittest.TestCase):
                                      "--target", "owner/repo", "--target-task-ref", "owner/repo#8",
                                      "--expected-head", head]))
             result = json.loads(output.getvalue())
+        broad.assert_not_called()
+        scoped.assert_called_once()
+        self.assertEqual("owner/repo", scoped.call_args.args[0])
+        self.assertIs(reader, scoped.call_args.kwargs["github_reader"])
         reader.get_branch_head.assert_called_once_with("owner/repo", "main")
         self.assertIsNone(result["claim_id"])
         self.assertEqual(observation, result["exact_target_observation"])
