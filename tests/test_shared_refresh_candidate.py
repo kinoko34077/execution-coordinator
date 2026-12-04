@@ -122,6 +122,27 @@ class RefreshCandidateTests(unittest.TestCase):
         self.assertEqual(item["retrieved_url"], alternate)
         self.assertEqual(item["page_sha256"], "b"*64)
 
+    def test_candidate_receipt_is_explicit_not_last_observed_page(self):
+        from kinotch_time_policy.official import load_official_notice
+        extra = "https://www.gov.cn/zhengce/zhengceku/202611/content_7085102.htm"
+        def wrapped(locator, **kwargs):
+            result = load_official_notice(locator, **kwargs)
+            if locator.year == 2027:
+                kwargs["fetch"](extra)
+            return result
+        def fetch(url):
+            page = fixture_page(url)
+            if url == extra:
+                page = _attach(replace(page, sha256="b"*64), "official-page",
+                               replace(page, sha256="b"*64)._evidence_key())
+            return page
+        with patch("kinotch_time_policy.refresh_candidate.load_official_notice", side_effect=wrapped):
+            report = collect_refresh_candidate(now=lambda: OBSERVED, fetch=fetch)
+        item = report["annual"][1]
+        self.assertEqual(item["status"], "OBSERVED_CANDIDATE")
+        self.assertEqual(item["retrieved_url"], CN_NOTICE_LOCATORS[2027].url)
+        self.assertEqual(item["page_sha256"], "a"*64)
+
     def test_clock_rollback_and_cli_status(self):
         clock=iter([OBSERVED]+[OBSERVED-timedelta(seconds=1)]*20)
         with self.assertRaises(ValueError):
