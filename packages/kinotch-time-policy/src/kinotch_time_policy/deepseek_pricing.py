@@ -183,6 +183,8 @@ class DeepSeekPricingGuard:
     peak windows. Callers must pass a
     finite positive request window; an unknown or over-large window fails
     closed. The complete interval must be covered by current pricing evidence.
+    A consumer may retain its existing start-only pre-peak safety margin;
+    this is not a billing interval or a substitute for the duration bound.
     """
 
     def __init__(
@@ -192,9 +194,16 @@ class DeepSeekPricingGuard:
         now: Callable[[], datetime] | None = None,
         max_request_seconds: float = 300.0,
         holidays: HolidayCalendar | None = None,
+        pre_peak_start_buffer_seconds: int = 0,
     ) -> None:
         if not _finite_positive(max_request_seconds):
             raise ValueError("max_request_seconds must be finite and positive")
+        # All supported peak windows begin at or after 08:00 Beijing time.
+        # A same-day start margin cannot extend to the preceding civil day.
+        if (type(pre_peak_start_buffer_seconds) is not int
+                or not 0 <= pre_peak_start_buffer_seconds <= 8 * 3600):
+            raise ValueError("pre-peak start buffer must stay within the Beijing date")
+        self._start_buffer = timedelta(seconds=pre_peak_start_buffer_seconds)
         self.calendar = calendar
         self.holidays = holidays
         self._now = now or (lambda: datetime.now(timezone.utc))
@@ -264,7 +273,8 @@ class DeepSeekPricingGuard:
                             else DayKind.UNKNOWN)
                     if kind is not DayKind.HOLIDAY:
                         for peak_start, peak_end in _daily_windows(cursor, calendar.peak_windows_utc):
-                            if started < peak_end and end > peak_start:
+                            if ((started < peak_end and end > peak_start)
+                                    or peak_start - self._start_buffer <= started < peak_start):
                                 next_safe = peak_end
                                 break
                 if next_safe is not None or cursor == last_day:
