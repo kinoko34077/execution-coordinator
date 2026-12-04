@@ -1,0 +1,173 @@
+"""Representative offline M2/M3 regression; no provider or network calls."""
+from dataclasses import replace
+from datetime import date, datetime, timedelta, timezone
+import sys
+from pathlib import Path
+from threading import Event, Thread
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "packages/kinotch-time-policy/src"))
+from kinotch_time_policy.calendar import HolidayCalendar
+from kinotch_time_policy.holidays import DayKind, HolidaySnapshot
+from kinotch_time_policy.deepseek_pricing import (
+    DeepSeekPricingCalendar, DeepSeekPricingGuard, _daily_windows, _is_weekend,
+)
+from test_shared_holiday_calendar import DATA, OBSERVED, EXPIRES, snapshot
+
+UTC = timezone.utc
+
+
+def at(year, month, day, hour=0, minute=0, second=0):
+    return datetime(year, month, day, hour, minute, second, tzinfo=UTC)
+
+
+def fixture(year, now, expiry=None):
+    return snapshot(DATA[year - 2026], observed_at=now - timedelta(days=1),
+                    expires_at=expiry or now + timedelta(days=10))
+
+
+class CalendarReuseTests(unittest.TestCase):
+    def test_fallback_first_success_and_same_day_reuse(self):
+        calls = []
+        def down(year):
+            calls.append("down")
+            raise TimeoutError()
+        def success(year):
+            calls.append("success")
+            return snapshot()
+        def unused(year):
+            calls.append("unused")
+            return None
+        cal = HolidayCalendar([down, success, unused], now=lambda: OBSERVED)
+        day = date(2026, 10, 1)
+        self.assertTrue(cal.refresh(2026))
+        self.assertTrue(cal.refresh(2026))
+        with patch.object(HolidaySnapshot, "classify", autospec=True,
+                          side_effect=HolidaySnapshot.classify) as classify:
+            for _ in range(10):
+                self.assertIs(cal.classify(day, at=OBSERVED), DayKind.HOLIDAY)
+            self.assertEqual(classify.call_count, 1)
+            self.assertIs(cal.classify(day + timedelta(days=1), at=OBSERVED), DayKind.HOLIDAY)
+            self.assertEqual(classify.call_count, 2)
+        self.assertEqual(calls, ["down", "success"])
+
+    def test_all_failed_backoff_recovery_and_expiry(self):
+        clock = [OBSERVED]
+        calls = []
+        def load(year):
+            calls.append(year)
+            if len(calls) == 1:
+                return None
+            return snapshot(expires_at=clock[0] + timedelta(days=1))
+        cal = HolidayCalendar([load], now=lambda: clock[0], retry_after=timedelta(minutes=1))
+        day = date(2026, 10, 1)
+        self.assertFalse(cal.refresh(2026))
+        self.assertFalse(cal.refresh(2026))
+        self.assertEqual(calls, [2026])
+        self.assertIs(cal.classify(day, at=clock[0]), DayKind.UNKNOWN)
+        clock[0] += timedelta(minutes=1)
+        self.assertTrue(cal.refresh(2026))
+        self.assertIs(cal.classify(day, at=clock[0]), DayKind.HOLIDAY)
+        self.assertIs(cal.classify(day, at=clock[0], through=clock[0]+timedelta(days=2)), DayKind.UNKNOWN)
+
+    def test_invalidation_and_bad_replacement(self):
+        cal = HolidayCalendar()
+        original = snapshot()
+        self.assertTrue(cal.install_verified(original, at=OBSERVED))
+        day = date(2026, 10, 1)
+        self.assertIs(cal.classify(day, at=OBSERVED), DayKind.HOLIDAY)
+        self.assertFalse(cal.install_verified(replace(original, revision="fake"), at=OBSERVED))
+        self.assertIs(cal.classify(day, at=OBSERVED), DayKind.HOLIDAY)
+        new_time = OBSERVED + timedelta(minutes=1)
+        corrected = dict(DATA[0], holidays=[d for d in DATA[0]["holidays"] if d != day.isoformat()])
+        newer = snapshot(corrected, observed_at=new_time)
+        self.assertTrue(cal.install_verified(newer, at=new_time))
+        self.assertIs(cal.classify(day, at=new_time), DayKind.WORKDAY)
+        self.assertFalse(cal.install_verified(original, at=new_time))
+        self.assertIs(cal.classify(day, at=EXPIRES), DayKind.UNKNOWN)
+
+    def test_concurrent_refresh_does_not_block_reader(self):
+        started, release = Event(), Event()
+        calls = []
+        def slow(year):
+            calls.append(year)
+            started.set()
+            if not release.wait(2):
+                raise TimeoutError()
+            return snapshot()
+        cal = HolidayCalendar([slow], now=lambda: OBSERVED)
+        t = Thread(target=cal.refresh, args=(2026,))
+        t.start()
+        try:
+            self.assertTrue(started.wait(1))
+            self.assertFalse(cal.refresh(2026))
+            self.assertIs(cal.classify(date(2026, 10, 1), at=OBSERVED), DayKind.UNKNOWN)
+        finally:
+            release.set()
+            t.join(3)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(calls, [2026])
+        self.assertIs(cal.classify(date(2026, 10, 1), at=OBSERVED), DayKind.HOLIDAY)
+
+
+class SharedPricingTests(unittest.TestCase):
+    def setUp(self):
+        _daily_windows.cache_clear()
+        _is_weekend.cache_clear()
+
+    def decision(self, now, duration=1, holidays=None, expires=None):
+        evidence = DeepSeekPricingCalendar(
+            "https://api-docs.deepseek.com/quick_start/pricing/",
+            now - timedelta(days=1), expires or now + timedelta(days=2))
+        return DeepSeekPricingGuard(evidence, now=lambda: now, holidays=holidays).evaluate(
+            duration_seconds=duration)
+
+    def test_weekends_and_holiday_skip_window_calculation(self):
+        for now in (at(2026, 10, 1, 2), at(2026, 10, 10, 2), at(2027, 1, 31, 7)):
+            cal = HolidayCalendar()
+            self.assertTrue(cal.install_verified(fixture(now.year, now), at=now))
+            self.assertTrue(self.decision(now, holidays=cal).allowed)
+        self.assertEqual(_daily_windows.cache_info().misses, 0)
+        self.assertTrue(self.decision(at(2027, 1, 31, 2)).allowed)
+
+    def test_unknown_weekday_and_daily_windows_reused(self):
+        now = at(2026, 12, 4, 2)
+        cal = HolidayCalendar()
+        for _ in range(10):
+            self.assertFalse(self.decision(now, holidays=cal).allowed)
+        self.assertEqual(_daily_windows.cache_info().misses, 1)
+        self.assertTrue(self.decision(at(2026, 12, 4, 4), holidays=cal).allowed)
+        self.assertEqual(_daily_windows.cache_info().misses, 1)
+
+    def test_all_half_open_boundaries_and_crossing(self):
+        for hour, start in ((1, True), (4, False), (6, True), (10, False)):
+            boundary = at(2026, 12, 4, hour)
+            for seconds, expected in ((-1, start), (0, not start), (1, not start)):
+                with self.subTest(hour=hour, seconds=seconds):
+                    self.assertEqual(self.decision(boundary + timedelta(seconds=seconds)).allowed, expected)
+        self.assertFalse(self.decision(at(2026, 12, 4, 0, 59, 59), duration=2).allowed)
+
+    def test_beijing_day_and_year_boundary(self):
+        now = at(2026, 12, 31, 15, 59, 59)
+        cal = HolidayCalendar()
+        for year in (2026, 2027):
+            self.assertTrue(cal.install_verified(fixture(year, now), at=now))
+        self.assertTrue(self.decision(now, duration=2, holidays=cal).allowed)
+        self.assertTrue(self.decision(at(2027, 1, 1, 2), holidays=cal).allowed)
+
+    def test_holiday_evidence_must_cover_interval_and_price_expiry(self):
+        now = at(2026, 10, 1, 2)
+        cal = HolidayCalendar()
+        self.assertTrue(cal.install_verified(fixture(2026, now, now+timedelta(seconds=1)), at=now))
+        self.assertTrue(self.decision(now, duration=1, holidays=cal).allowed)
+        self.assertFalse(self.decision(now, duration=2, holidays=cal).allowed)
+        self.assertFalse(self.decision(now, duration=2, holidays=cal,
+                                       expires=now+timedelta(seconds=1)).allowed)
+
+    def test_invalid_request_and_unknown_price_fail_closed(self):
+        now = at(2026, 10, 10, 2)
+        self.assertFalse(DeepSeekPricingGuard(None, now=lambda: now).evaluate(duration_seconds=1).allowed)
+        for duration in (None, 0, -1, True, float("inf"), float("nan"), 301):
+            with self.subTest(duration=duration):
+                self.assertFalse(self.decision(now, duration=duration).allowed)
