@@ -87,6 +87,24 @@ class CalendarReuseTests(unittest.TestCase):
         self.assertFalse(cal.install_verified(original, at=new_time))
         self.assertIs(cal.classify(day, at=EXPIRES), DayKind.UNKNOWN)
 
+    def test_mutable_input_is_normalized_and_unchanged_revision_is_reused(self):
+        cal = HolidayCalendar()
+        original = snapshot()
+        mutable = set(original.holidays)
+        direct = replace(original, holidays=mutable)
+        self.assertTrue(cal.install_verified(direct, at=OBSERVED))
+        mutable.clear()
+        day = date(2026, 10, 1)
+        with patch.object(HolidaySnapshot, "classify", autospec=True,
+                          side_effect=HolidaySnapshot.classify) as classify:
+            self.assertIs(cal.classify(day, at=OBSERVED), DayKind.HOLIDAY)
+            new_time = OBSERVED + timedelta(minutes=1)
+            refreshed = snapshot(observed_at=new_time, expires_at=EXPIRES+timedelta(days=1))
+            self.assertTrue(cal.install_verified(refreshed, at=new_time))
+            self.assertIs(cal.classify(day, at=new_time), DayKind.HOLIDAY)
+            self.assertEqual(classify.call_count, 1)
+        self.assertFalse(cal.install_verified(replace(original, observed_at=OBSERVED.replace(tzinfo=None)), at=OBSERVED))
+
     def test_concurrent_refresh_does_not_block_reader(self):
         started, release = Event(), Event()
         calls = []
@@ -171,3 +189,19 @@ class SharedPricingTests(unittest.TestCase):
         for duration in (None, 0, -1, True, float("inf"), float("nan"), 301):
             with self.subTest(duration=duration):
                 self.assertFalse(self.decision(now, duration=duration).allowed)
+
+    def test_old_guard_clock_fraction_and_duration_protection(self):
+        now = at(2026, 12, 4, 1)
+        evidence = DeepSeekPricingCalendar("https://api-docs.deepseek.com/quick_start/pricing/",
+                                           now-timedelta(days=1), now+timedelta(days=1))
+        calls = []
+        def clock():
+            calls.append(1)
+            return now
+        guard = DeepSeekPricingGuard(evidence, now=clock)
+        self.assertFalse(guard.evaluate(started_at=now-timedelta(hours=1), duration_seconds=1).allowed)
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(guard.evaluate(duration_seconds=0.00000001).allowed)
+        self.assertEqual(len(calls), 2)
+        self.assertFalse(guard.evaluate(duration_seconds=10**1000).allowed)
+        self.assertFalse(DeepSeekPricingGuard(evidence, now=lambda: now.replace(tzinfo=None)).evaluate(duration_seconds=1).allowed)
