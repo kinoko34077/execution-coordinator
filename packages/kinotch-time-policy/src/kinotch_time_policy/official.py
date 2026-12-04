@@ -123,8 +123,14 @@ CN_NOTICE_LOCATORS = MappingProxyType({
 })
 
 
+_CN_NOTICE_MIRRORS = MappingProxyType({
+    2027: ("https://www.gov.cn/zhengce/zhengceku/202611/content_7085102.htm",),
+})
+
+
 def _article(page: OfficialPage, locator: NoticeLocator) -> str:
-    if page.url != locator.url or _GOV_URL.fullmatch(page.url) is None:
+    if (page.url not in (locator.url, *_CN_NOTICE_MIRRORS.get(locator.year, ()))
+            or _GOV_URL.fullmatch(page.url) is None):
         raise ValueError("official notice URL mismatch")
     text = re.sub(r"\s+", "", page.text)
     title = f"国务院办公厅关于{locator.year}年部分节假日安排的通知"
@@ -153,15 +159,21 @@ def load_official_notice(
     if pinned is None or locator != pinned:
         raise ValueError("official notice locator is not independently pinned")
     locator = pinned
-    page = fetch(locator.url)
-    if not page.source_verified:
-        raise ValueError("official notice page has no acquisition provenance")
-    observed = _utc(page.observed_at)
-    snapshot = parse_verified_government_notice(
-        _article(page, locator), year=locator.year, source_url=locator.url,
-        notice_id=locator.notice_id, published_on=locator.published_on,
-        observed_at=observed, expires_at=observed + lifetime)
-    return _attach(snapshot, "annual-notice", snapshot._evidence_key())
+    last_error = None
+    for url in (locator.url, *_CN_NOTICE_MIRRORS.get(locator.year, ())):
+        try:
+            page = fetch(url)
+            if page.url != url or not page.source_verified:
+                raise ValueError("official notice page has no acquisition provenance")
+            observed = _utc(page.observed_at)
+            snapshot = parse_verified_government_notice(
+                _article(page, locator), year=locator.year, source_url=locator.url,
+                notice_id=locator.notice_id, published_on=locator.published_on,
+                observed_at=observed, expires_at=observed + lifetime)
+            return _attach(snapshot, "annual-notice", snapshot._evidence_key())
+        except (OSError, ValueError, TypeError, AttributeError, OverflowError) as error:
+            last_error = error
+    raise ValueError("no verified official annual notice available") from last_error
 
 
 def load_official_pricing(
