@@ -273,3 +273,9 @@ class AnnualSourceTests(unittest.TestCase):
             self.assertFalse(replace(page, text=page.text+" changed").source_verified)
             with self.assertRaises(ValueError):
                 fetch_official_page("https://example.org/notice")
+
+    def test_official_evidence_lifetime_ceiling(self):
+        with self.assertRaises(ValueError):
+            load_official_notice(CN_NOTICE_LOCATORS[2026], lifetime=timedelta(days=8))
+        with self.assertRaises(ValueError):
+            load_official_pricing(lifetime=timedelta(days=2))
