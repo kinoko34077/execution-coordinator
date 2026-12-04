@@ -292,3 +292,67 @@ class AnnualSourceTests(unittest.TestCase):
                 load_official_notice(fake, lifetime=timedelta(days=1), fetch=prohibited)
         with self.assertRaises(TypeError):
             CN_NOTICE_LOCATORS[2028] = replace(loc, year=2028)
+
+    def test_default_composition_owns_official_acquisition_and_reuses_year(self):
+        calls = []
+        def read_notice(locator, *, lifetime):
+            calls.append((locator.year, lifetime))
+            return snapshot(DATA[locator.year - 2026])
+        def unexpected(url):
+            self.fail("third-party I/O without current verified reference")
+        with TemporaryDirectory() as root, patch(
+                "kinotch_time_policy.official.load_official_notice", side_effect=read_notice):
+            root = Path(root)
+            cal = build_china_calendar(directory=root, fetch=unexpected,
+                                        now=lambda: OBSERVED, notice_lifetime=timedelta(days=1))
+            day = date(2026, 10, 1)
+            self.assertTrue(cal.prepare(day, next_year=True))
+            for _ in range(12):
+                self.assertTrue(cal.prepare(day, next_year=True))
+                result = cal.lookup(day, at=OBSERVED)
+                self.assertIs(result.kind, DayKind.HOLIDAY)
+                self.assertEqual(result.region, "CN")
+                self.assertEqual(result.coverage_year, 2026)
+                self.assertEqual(result.revision, snapshot(DATA[0]).revision)
+                self.assertEqual(result.observed_at, OBSERVED)
+                self.assertEqual(result.expires_at, EXPIRES)
+            self.assertEqual(calls, [(2026, timedelta(days=1)), (2027, timedelta(days=1))])
+            self.assertTrue((root / "CN-2026.json").is_file())
+            self.assertTrue((root / "CN-2027.json").is_file())
+            self.assertFalse(cal.prepare(day, region="JP"))
+            self.assertIs(cal.lookup(day, region="JP", at=OBSERVED).kind, DayKind.UNKNOWN)
+            expired = cal.lookup(day, at=EXPIRES)
+            self.assertIs(expired.kind, DayKind.UNKNOWN)
+            self.assertIsNone(expired.source_url)
+            self.assertEqual(len(calls), 2)
+
+    def test_expired_reference_does_not_trigger_third_party_calls(self):
+        old = VerifiedAnnualReference.from_snapshot(snapshot(DATA[0]))
+        calls = []
+        def missing(year):
+            calls.append(year)
+            return None
+        def unexpected(url):
+            self.fail("expired official reference caused external API acquisition")
+        with TemporaryDirectory() as root:
+            cal = build_china_calendar(directory=Path(root), reference_for=lambda year: old,
+                                        government_loader=missing, fetch=unexpected,
+                                        now=lambda: EXPIRES)
+            for _ in range(4):
+                self.assertFalse(cal.prepare(date(2026, 10, 1)))
+            self.assertEqual(calls, [2026])
+            self.assertIs(cal.lookup(date(2026, 10, 1), at=EXPIRES).kind, DayKind.UNKNOWN)
+
+    def test_cold_start_older_official_cannot_override_newer_reference(self):
+        item = DATA[0]
+        newer = snapshot(item, observed_at=OBSERVED+timedelta(minutes=1))
+        ref = VerifiedAnnualReference.from_snapshot(newer)
+        def unavailable(url):
+            raise OSError("external outage")
+        with TemporaryDirectory() as root:
+            cal = build_china_calendar(directory=Path(root), reference_for=lambda year: ref,
+                                        government_loader=lambda year: snapshot(item),
+                                        fetch=unavailable, now=lambda: OBSERVED+timedelta(minutes=1))
+            self.assertFalse(cal.prepare(date(2026, 10, 1)))
+            self.assertIs(cal.lookup(date(2026, 10, 1), at=OBSERVED+timedelta(minutes=1)).kind,
+                          DayKind.UNKNOWN)
