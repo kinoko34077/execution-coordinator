@@ -5,7 +5,7 @@ admission. The trusted runtime owner supplies the evidence lifetime policy.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from hashlib import sha256
@@ -18,6 +18,7 @@ import urllib.request
 from .acquisition import _NoRedirect
 from .deepseek_pricing import DeepSeekPricingCalendar
 from .holidays import HolidaySnapshot, _utc
+from .evidence import _attach, _verified
 from .sources import parse_verified_government_notice
 
 _PRICE_EN = "https://api-docs.deepseek.com/quick_start/pricing/"
@@ -34,6 +35,14 @@ class OfficialPage:
     text: str
     observed_at: datetime
     sha256: str
+    _proof: object = field(default=None, init=False, compare=False, repr=False)
+
+    def _evidence_key(self) -> tuple:
+        return (self.url, self.text, self.observed_at, self.sha256)
+
+    @property
+    def source_verified(self) -> bool:
+        return _verified(self, "official-page", self._evidence_key())
 
 
 class _VisibleText(HTMLParser):
@@ -86,8 +95,9 @@ def fetch_official_page(url: str) -> OfficialPage:
     # brand-new observation. The host's trusted UTC clock is the upper bound.
     observed = min(datetime.now(timezone.utc), _utc(parsedate_to_datetime(response_date)))
     observed -= timedelta(seconds=int(age))
-    return OfficialPage(url, _visible(raw.decode("utf-8")), observed,
+    page = OfficialPage(url, _visible(raw.decode("utf-8")), observed,
                         sha256(raw).hexdigest())
+    return _attach(page, "official-page", page._evidence_key())
 
 
 @dataclass(frozen=True)
@@ -133,11 +143,14 @@ def load_official_notice(
     if not isinstance(lifetime, timedelta) or lifetime <= timedelta(0):
         raise ValueError("positive official notice lifetime required")
     page = fetch(locator.url)
+    if not page.source_verified:
+        raise ValueError("official notice page has no acquisition provenance")
     observed = _utc(page.observed_at)
-    return parse_verified_government_notice(
+    snapshot = parse_verified_government_notice(
         _article(page, locator), year=locator.year, source_url=locator.url,
         notice_id=locator.notice_id, published_on=locator.published_on,
         observed_at=observed, expires_at=observed + lifetime)
+    return _attach(snapshot, "annual-notice", snapshot._evidence_key())
 
 
 def load_official_pricing(
@@ -150,12 +163,13 @@ def load_official_pricing(
     for url in (_PRICE_EN, _PRICE_CN):
         try:
             page = fetch(url)
-            if page.url != url:
+            if page.url != url or not page.source_verified:
                 continue
             observed = _utc(page.observed_at)
-            return DeepSeekPricingCalendar.from_verified_terms(
+            calendar = DeepSeekPricingCalendar.from_verified_terms(
                 page.text, source_url=url, observed_at=observed,
                 expires_at=observed + lifetime)
+            return _attach(calendar, "pricing-terms", calendar._evidence_key())
         except (OSError, ValueError, TypeError, OverflowError):
             continue
     return None
