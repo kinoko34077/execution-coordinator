@@ -29,3 +29,5 @@ _ANNUAL = (
 # official parser, against this response hash and CDN-adjusted observation.
 _PRICE_OBSERVED = "2026-12-04T09:28:15+00:00"
 _PRICE_PAGE_SHA256 = "92048d20fbc5dd6be1f045cb3d09c706a8a60262f638cfe5f2688be0053ed157"
+
+_PRICE_SOURCE_URL = "https://api-docs.deepseek.com/quick_start/pricing/"
