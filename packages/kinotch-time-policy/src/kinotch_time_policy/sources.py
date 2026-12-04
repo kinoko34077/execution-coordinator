@@ -8,12 +8,13 @@ official verification first.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 import re
 from typing import Callable
 
 from .calendar import VerifiedLoader
+from .evidence import _attach, _verified
 from .holidays import HolidaySnapshot, _date
 
 
@@ -26,13 +27,27 @@ class VerifiedAnnualReference:
     observed_at: datetime
     expires_at: datetime
     revision: str
+    _proof: object = field(default=None, init=False, compare=False, repr=False)
+
+    def _evidence_key(self) -> tuple:
+        return (self.year, self.source_url, self.notice_id, self.published_on,
+                self.observed_at, self.expires_at, self.revision)
+
+    @property
+    def source_verified(self) -> bool:
+        return _verified(self, "annual-reference", self._evidence_key())
 
     @classmethod
     def from_snapshot(cls, snap: HolidaySnapshot) -> VerifiedAnnualReference:
-        return cls(snap.year, snap.source_url, snap.notice_id, snap.published_on,
-                   snap.observed_at, snap.expires_at, snap.revision)
+        if not snap.source_verified:
+            raise ValueError("annual reference requires official acquisition provenance")
+        ref = cls(snap.year, snap.source_url, snap.notice_id, snap.published_on,
+                  snap.observed_at, snap.expires_at, snap.revision)
+        return _attach(ref, "annual-reference", ref._evidence_key())
 
     def accept(self, holidays: set[date], makeup: set[date]) -> HolidaySnapshot:
+        if not self.source_verified:
+            raise ValueError("annual reference has no official acquisition provenance")
         snap = HolidaySnapshot.from_verified_notice({
             "region": "CN", "year": self.year, "complete": True,
             "source_url": self.source_url, "notice_id": self.notice_id,
@@ -42,7 +57,7 @@ class VerifiedAnnualReference:
         }, observed_at=self.observed_at, expires_at=self.expires_at)
         if snap.revision != self.revision:
             raise ValueError("annual source differs from verified official notice")
-        return snap
+        return _attach(snap, "annual-notice", snap._evidence_key())
 
 
 FetchJSON = Callable[[str], object]
