@@ -111,11 +111,13 @@ def build_china_calendar(
                 or not snap.observed_at <= _utc(clock()) < snap.expires_at):
             return None
         ref = VerifiedAnnualReference.from_snapshot(snap)
-        previous = acquired.get(year)
-        if previous is not None and (ref.observed_at < previous.observed_at
-                                     or (ref.observed_at == previous.observed_at
-                                         and ref != previous)):
-            return None
+        supplied = reference_for(year) if reference_for is not None else None
+        for previous in (acquired.get(year), supplied):
+            if (type(previous) is VerifiedAnnualReference and previous.year == year
+                    and previous.source_verified
+                    and (ref.observed_at < previous.observed_at
+                         or (ref.observed_at == previous.observed_at and ref != previous))):
+                return None
         acquired[year] = ref
         return snap
 
