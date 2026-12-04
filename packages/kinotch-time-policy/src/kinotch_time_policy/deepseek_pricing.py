@@ -107,7 +107,7 @@ class DeepSeekPricingCalendar:
         cls, text: str, *, source_url: str, observed_at: datetime,
         expires_at: datetime,
     ) -> DeepSeekPricingCalendar:
-        """Recognize the supported official English clause, not its authority.
+        """Recognize the supported official English/Chinese clause, not its authority.
 
         The evidence owner must retrieve current official terms independently,
         verify the relevant model/scope, and set the observation lifetime.
@@ -122,7 +122,14 @@ class DeepSeekPricingCalendar:
             r"Monday through Friday, excluding Chinese public holidays\. "
             r"All other hours are off-peak, including weekends and Chinese public holidays in full\."
         )
-        if re.search(pattern, normalized, flags=re.IGNORECASE) is None:
+        chinese = re.sub(r"\s+", "", normalized)
+        chinese_pattern = (
+            r"北京时间周一至周五（不含中国法定节假日）"
+            r"9:00-12:00、14:00-18:00为高峰时段；"
+            r"其余时段，包括周末及中国法定节假日全天均为空闲时段。"
+        )
+        if (re.search(pattern, normalized, flags=re.IGNORECASE) is None
+                and re.search(chinese_pattern, chinese) is None):
             raise ValueError("unsupported or incomplete official pricing clause")
         return cls(source_url, observed_at, expires_at, _PEAK_WINDOWS_UTC, True)
 
