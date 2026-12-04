@@ -10,6 +10,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "packages/kinotch-time-policy/src"))
 from kinotch_time_policy.calendar import HolidayCalendar
 from kinotch_time_policy.holidays import DayKind, HolidaySnapshot
+from kinotch_time_policy.evidence import _attach
 from kinotch_time_policy.deepseek_pricing import (
     DeepSeekPricingCalendar, DeepSeekPricingGuard, _daily_windows, _is_weekend,
 )
@@ -92,7 +93,8 @@ class CalendarReuseTests(unittest.TestCase):
         original = snapshot()
         mutable = set(original.holidays)
         direct = replace(original, holidays=mutable)
-        self.assertTrue(cal.install_verified(direct, at=OBSERVED))
+        self.assertFalse(cal.install_verified(direct, at=OBSERVED))
+        self.assertTrue(cal.install_verified(original, at=OBSERVED))
         mutable.clear()
         day = date(2026, 10, 1)
         with patch.object(HolidaySnapshot, "classify", autospec=True,
@@ -138,7 +140,8 @@ class SharedPricingTests(unittest.TestCase):
         evidence = DeepSeekPricingCalendar(
             "https://api-docs.deepseek.com/quick_start/pricing/",
             now - timedelta(days=1), expires or now + timedelta(days=2),
-            holiday_exemptions_verified=True)
+            holiday_terms_matched=True)
+        _attach(evidence, "pricing-terms", evidence._evidence_key())
         return DeepSeekPricingGuard(evidence, now=lambda: now, holidays=holidays).evaluate(
             duration_seconds=duration)
 
@@ -195,6 +198,7 @@ class SharedPricingTests(unittest.TestCase):
         now = at(2026, 12, 4, 1)
         evidence = DeepSeekPricingCalendar("https://api-docs.deepseek.com/quick_start/pricing/",
                                            now-timedelta(days=1), now+timedelta(days=1))
+        _attach(evidence, "pricing-terms", evidence._evidence_key())
         calls = []
         def clock():
             calls.append(1)
@@ -219,7 +223,16 @@ class SharedPricingTests(unittest.TestCase):
                  "All other hours are off-peak, including weekends and Chinese public holidays in full.")
         verified = DeepSeekPricingCalendar.from_verified_terms(terms, source_url=url,
             observed_at=now-timedelta(days=1), expires_at=now+timedelta(days=1))
+        self.assertFalse(verified.source_verified)
+        self.assertFalse(verified.holiday_exemptions_verified)
+        denied = DeepSeekPricingGuard(verified, now=lambda: now, holidays=cal).evaluate(duration_seconds=1)
+        self.assertFalse(denied.allowed)
+        self.assertEqual(denied.reason_code, "deepseek_pricing_evidence_unverified")
+        _attach(verified, "pricing-terms", verified._evidence_key())
         self.assertTrue(DeepSeekPricingGuard(verified, now=lambda: now, holidays=cal).evaluate(duration_seconds=1).allowed)
+        forged = replace(verified, expires_at=now+timedelta(days=100))
+        self.assertFalse(forged.source_verified)
+        self.assertFalse(DeepSeekPricingGuard(forged, now=lambda: now, holidays=cal).evaluate(duration_seconds=1).allowed)
         for bad in (terms.replace("excluding", "including"), terms.replace("01:00", "02:00"),
                     terms.split("All other")[0]):
             with self.assertRaises(ValueError):
