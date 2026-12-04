@@ -47,6 +47,7 @@ class RefreshCandidateTests(unittest.TestCase):
             self.assertEqual(set(entry["holidays"]), set(expected["holidays"]))
             self.assertEqual(set(entry["makeup_workdays"]), set(expected["makeup_workdays"]))
             self.assertEqual(entry["page_sha256"], "a"*64)
+            self.assertEqual(entry["retrieved_url"], entry["source_url"])
             self.assertEqual(entry["observed_at"], OBSERVED.isoformat())
             self.assertEqual(entry["expires_at"], (OBSERVED+timedelta(days=7)).isoformat())
         price = report["pricing"]
@@ -96,13 +97,33 @@ class RefreshCandidateTests(unittest.TestCase):
         def fetch(url):
             calls.append(url)
             return fixture_page(url, at)
-        report = collect_refresh_candidate(now=lambda: at, fetch=fetch)
+        with patch("kinotch_time_policy.refresh_candidate.load_discovered_notice", return_value=None) as discovery:
+            report = collect_refresh_candidate(now=lambda: at, fetch=fetch)
+        self.assertEqual(discovery.call_args.args, (2028,))
         self.assertEqual([item["year"] for item in report["annual"]], [2027,2028])
         self.assertEqual(report["annual"][1], {"year":2028,"status":"UNPINNED_YEAR"})
         self.assertEqual(len(calls),2)
 
+    def test_mirror_observation_keeps_canonical_identity_and_actual_hash(self):
+        primary = CN_NOTICE_LOCATORS[2027].url
+        alternate = "https://www.gov.cn/zhengce/zhengceku/202611/content_7085102.htm"
+        def fetch(url):
+            if url == primary:
+                raise TimeoutError()
+            if url == alternate:
+                original = fixture_page(primary)
+                page = OfficialPage(url, original.text, original.observed_at, "b"*64)
+                return _attach(page, "official-page", page._evidence_key())
+            return fixture_page(url)
+        report = collect_refresh_candidate(now=lambda: OBSERVED, fetch=fetch)
+        item = report["annual"][1]
+        self.assertEqual(item["status"], "OBSERVED_CANDIDATE")
+        self.assertEqual(item["source_url"], primary)
+        self.assertEqual(item["retrieved_url"], alternate)
+        self.assertEqual(item["page_sha256"], "b"*64)
+
     def test_clock_rollback_and_cli_status(self):
-        clock=iter([OBSERVED,OBSERVED-timedelta(seconds=1)])
+        clock=iter([OBSERVED]+[OBSERVED-timedelta(seconds=1)]*20)
         with self.assertRaises(ValueError):
             collect_refresh_candidate(now=lambda:next(clock), fetch=fixture_page)
         for state, status in (("OBSERVED_CANDIDATE",0),("UNAVAILABLE",1)):
