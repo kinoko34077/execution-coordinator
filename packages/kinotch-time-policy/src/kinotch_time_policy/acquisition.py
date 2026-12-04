@@ -68,17 +68,35 @@ def build_china_calendar(
     the in-process reference automatically; the local file contains only
     the annual exception payload, never authority or invented freshness.
 
-    No new scheduler, credentials, cross-process trust or execution rights.
+    The reviewed immutable package supplies bounded bootstrap observations.
+    No new scheduler, credentials or execution rights; a raw cache file
+    still cannot confer cross-process authority.
     The existing lifecycle invokes refresh for required years.
     """
     # Delayed import avoids a cycle with official's shared HTTP handler.
     from .official import CN_NOTICE_LOCATORS, MAX_HOLIDAY_EVIDENCE_AGE, load_official_notice
+    from .bundled import bundled_notice
 
     if (not isinstance(notice_lifetime, timedelta)
             or not timedelta(0) < notice_lifetime <= MAX_HOLIDAY_EVIDENCE_AGE):
         raise ValueError("notice lifetime outside bounded policy")
     clock = now or (lambda: datetime.now(timezone.utc))
     acquired: dict[int, VerifiedAnnualReference] = {}
+    bundled: dict[int, HolidaySnapshot] = {}
+
+    def local_bundle(year: int) -> HolidaySnapshot | None:
+        at = _utc(clock())
+        saved = bundled.get(year)
+        if saved is not None:
+            return saved if saved.observed_at <= at < saved.expires_at else None
+        snap = bundled_notice(year, at=at, lifetime=notice_lifetime)
+        if snap is not None:
+            bundled[year] = snap
+        return snap
+
+    def bundle_reference(year: int) -> VerifiedAnnualReference | None:
+        snap = local_bundle(year)
+        return VerifiedAnnualReference.from_snapshot(snap) if snap is not None else None
 
     def current_reference(year: int) -> VerifiedAnnualReference | None:
         at = _utc(clock())
@@ -87,7 +105,7 @@ def build_china_calendar(
         # owns one. An expired reference cannot trigger unnecessary I/O.
         supplied = reference_for(year) if reference_for is not None else None
         candidates = [
-            ref for ref in (own, supplied)
+            ref for ref in (own, supplied, bundle_reference(year))
             if type(ref) is VerifiedAnnualReference and ref.year == year
             and ref.source_verified and ref.observed_at <= at < ref.expires_at
         ]
@@ -97,6 +115,14 @@ def build_china_calendar(
         if any(ref.observed_at == best.observed_at and ref != best for ref in candidates):
             return None
         return best
+
+    def bundled_loader(year: int) -> HolidaySnapshot | None:
+        snap = local_bundle(year)
+        ref = current_reference(year)
+        if snap is None or ref is None:
+            return None
+        # The package's older data cannot mask a newer trusted observation.
+        return snap if VerifiedAnnualReference.from_snapshot(snap) == ref else None
 
     def official(year: int) -> HolidaySnapshot | None:
         if government_loader is not None:
@@ -112,7 +138,7 @@ def build_china_calendar(
             return None
         ref = VerifiedAnnualReference.from_snapshot(snap)
         supplied = reference_for(year) if reference_for is not None else None
-        for previous in (acquired.get(year), supplied):
+        for previous in (acquired.get(year), supplied, bundle_reference(year)):
             if (type(previous) is VerifiedAnnualReference and previous.year == year
                     and previous.source_verified
                     and (ref.observed_at < previous.observed_at
@@ -122,8 +148,14 @@ def build_china_calendar(
         return snap
 
     files = AnnualNoticeFiles(directory, current_reference)
+    def remember(snap: HolidaySnapshot) -> None:
+        # The immutable installed package already contains this annual data.
+        # Do not write a redundant copy merely to survive a restart.
+        if local_bundle(snap.year) != snap:
+            files.save(snap)
+
     return HolidayCalendar(
-        (files.load, timor_loader(fetch, current_reference),
+        (bundled_loader, files.load, timor_loader(fetch, current_reference),
          holiday_cn_loader(fetch, current_reference), official),
-        now=clock, retry_after=retry_after, remember=files.save,
+        now=clock, retry_after=retry_after, remember=remember,
     )
