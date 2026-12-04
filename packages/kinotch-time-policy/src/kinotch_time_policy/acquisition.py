@@ -74,7 +74,7 @@ def build_china_calendar(
     The existing lifecycle invokes refresh for required years.
     """
     # Delayed import avoids a cycle with official's shared HTTP handler.
-    from .official import CN_NOTICE_LOCATORS, MAX_HOLIDAY_EVIDENCE_AGE, load_official_notice
+    from .official import CN_NOTICE_LOCATORS, MAX_HOLIDAY_EVIDENCE_AGE, load_official_notice, load_discovered_notice
     from .bundled import bundled_notice
 
     if (not isinstance(notice_lifetime, timedelta)
@@ -130,8 +130,9 @@ def build_china_calendar(
         else:
             loc = CN_NOTICE_LOCATORS.get(year)
             if loc is None:
-                return None
-            snap = load_official_notice(loc, lifetime=notice_lifetime, now=clock)
+                snap = load_discovered_notice(year, lifetime=notice_lifetime, now=clock)
+            else:
+                snap = load_official_notice(loc, lifetime=notice_lifetime, now=clock)
         if (type(snap) is not HolidaySnapshot or snap.year != year
                 or not snap.source_verified
                 or not snap.observed_at <= _utc(clock()) < snap.expires_at):
