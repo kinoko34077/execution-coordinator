@@ -85,10 +85,11 @@ def verify_chat_origin(
 
 
 def authorize_internal_release_dispatch(*, actor_id: object, actor_login: object, devflow_path: str) -> int:
-    """Allow existing machine lifecycle release or canonical human GitHub principal.
+    """Verify the existing Actions dispatcher or canonical human GitHub principal.
 
-    Unlike chat release, this path can only release INTERNAL claims; the engine
-    rejects use against chat-claimed or old unowned claims.
+    The historical function name is retained for compatibility. This is a
+    transport principal check, not operation-specific or worker authorization.
+    Internal release remains subject to the engine's ownership checks.
     """
     root = str(Path(devflow_path).resolve())
     if root not in sys.path:

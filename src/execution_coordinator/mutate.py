@@ -249,7 +249,7 @@ def main(argv: list[str] | None = None) -> int:
         if not isinstance(payload, dict):
             raise ValueError("payload JSON must be an object")
         verified_actor_id = None
-        if args.operation in ("release", "chat_claim", "chat_release", "fail"):
+        if args.operation in ("release", "chat_claim", "chat_release", "fail", GENERATION_BOUND_CLAIM):
             from .chat_authority import authorize_internal_release_dispatch
             # A workflow-dispatch actor must independently be allowed to invoke
             # the serializer. GitHub comment text cannot grant Actions power.
