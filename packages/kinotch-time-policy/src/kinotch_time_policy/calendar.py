@@ -49,12 +49,18 @@ class HolidayCalendar:
 
     @staticmethod
     def _current(snap: HolidaySnapshot | None, at: datetime) -> bool:
-        return snap is not None and snap.observed_at <= at < snap.expires_at
+        try:
+            return isinstance(snap, HolidaySnapshot) and snap.observed_at <= at < snap.expires_at
+        except (TypeError, ValueError, OverflowError):
+            return False
 
     def install_verified(self, snap: HolidaySnapshot, *, at: datetime) -> bool:
         """Install independently verified current data; never infer authority."""
-        now = _utc(at)
-        if not isinstance(snap, HolidaySnapshot) or not self._current(snap, now):
+        try:
+            now = _utc(at)
+        except (ValueError, TypeError, OverflowError):
+            return False
+        if not self._current(snap, now):
             return False
         # Revalidate the typed value too: direct dataclass construction must
         # not bypass structural validation (source authenticity is external).
@@ -70,6 +76,9 @@ class HolidayCalendar:
             return False
         if checked != snap:
             return False
+        # Store only the reconstructed immutable object; a directly constructed
+        # dataclass may have mutable sets that compare equal to frozensets.
+        snap = checked
         with self._lock:
             previous = self._snapshots.get(snap.year)
             if previous is not None:
@@ -81,16 +90,20 @@ class HolidayCalendar:
                     return True
             self._snapshots[snap.year] = snap
             self._retry_at.pop(snap.year, None)
-            for key in tuple(self._days):
-                if key[0].year == snap.year:
-                    del self._days[key]
+            if previous is None or previous.revision != snap.revision:
+                for key in tuple(self._days):
+                    if key[0].year == snap.year:
+                        del self._days[key]
             return True
 
     def refresh(self, year: int) -> bool:
         """Try each verified loader at most once for a missing/expired year."""
         if not self._valid_year(year):
             return False
-        now = _utc(self._now())
+        try:
+            now = _utc(self._now())
+        except (ValueError, TypeError, OverflowError):
+            return False
         with self._lock:
             if self._current(self._snapshots.get(year), now):
                 return True
@@ -113,9 +126,12 @@ class HolidayCalendar:
         finally:
             with self._lock:
                 self._refreshing.discard(year)
-                finished = _utc(self._now())
-                if not self._current(self._snapshots.get(year), finished):
-                    self._retry_at[year] = finished + self._retry_after
+                try:
+                    finished = _utc(self._now())
+                    if not self._current(self._snapshots.get(year), finished):
+                        self._retry_at[year] = finished + self._retry_after
+                except (ValueError, TypeError, OverflowError):
+                    pass
 
     def classify(
         self, day: date, *, at: datetime, through: datetime | None = None,
