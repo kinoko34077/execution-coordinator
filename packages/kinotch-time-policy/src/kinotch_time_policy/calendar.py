@@ -12,6 +12,7 @@ from threading import Lock
 from typing import Callable, Iterable
 
 from .holidays import DayKind, HolidaySnapshot, _utc
+from .evidence import _attach
 
 VerifiedLoader = Callable[[int], HolidaySnapshot | None]
 
@@ -62,7 +63,7 @@ class HolidayCalendar:
             now = _utc(at)
         except (ValueError, TypeError, OverflowError):
             return False
-        if not self._current(snap, now):
+        if not self._current(snap, now) or not snap.source_verified:
             return False
         # Revalidate the typed value too: direct dataclass construction must
         # not bypass structural validation (source authenticity is external).
@@ -80,7 +81,7 @@ class HolidayCalendar:
             return False
         # Store only the reconstructed immutable object; a directly constructed
         # dataclass may have mutable sets that compare equal to frozensets.
-        snap = checked
+        snap = _attach(checked, "annual-notice", checked._evidence_key())
         with self._lock:
             previous = self._snapshots.get(snap.year)
             if previous is not None:
