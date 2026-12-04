@@ -11,12 +11,12 @@ import re
 import sys
 from typing import Callable
 
-from .bundled_data import _ANNUAL, _PRICE_OBSERVED, _PRICE_PAGE_SHA256
+from .bundled_data import _ANNUAL, _PRICE_OBSERVED, _PRICE_PAGE_SHA256, _PRICE_SOURCE_URL
 from .deepseek_pricing import _PEAK_WINDOWS_UTC
 from .holidays import HolidaySnapshot, _utc
 from .official import (
     CN_NOTICE_LOCATORS, MAX_HOLIDAY_EVIDENCE_AGE, MAX_PRICING_EVIDENCE_AGE,
-    _CN_NOTICE_MIRRORS, _PRICE_EN, OfficialPage, fetch_official_page,
+    _CN_NOTICE_MIRRORS, _PRICE_EN, _PRICE_CN, OfficialPage, fetch_official_page,
 )
 from .refresh_candidate import collect_refresh_candidate, _BEIJING
 
@@ -99,13 +99,15 @@ def _render(report: dict, *, now: datetime) -> str:
         receipts.append(f"# {target} retrieved from {item['retrieved_url']}")
     price = report["pricing"]
     observed, _, digest = _observation(price, collected, now, MAX_PRICING_EVIDENCE_AGE)
-    _require(price["source_url"] == _PRICE_EN and price["retrieved_url"] == _PRICE_EN
+    source = price["source_url"]
+    _require(source in (_PRICE_EN, _PRICE_CN) and price["retrieved_url"] == source
              and price["holiday_terms_matched"] is True and
              price["peak_windows_utc"] == [[s.isoformat(), e.isoformat()]
                                            for s, e in _PEAK_WINDOWS_UTC],
              "price clause or source differs from supported immutable bundle")
     old_at = _timestamp(_PRICE_OBSERVED)
-    _require(observed > old_at or (observed == old_at and digest == _PRICE_PAGE_SHA256),
+    _require(observed > old_at or (observed == old_at and digest == _PRICE_PAGE_SHA256
+                  and source == _PRICE_SOURCE_URL),
              "price observation regressed or conflicts")
     return (
         '"""Reviewed immutable observation literals; not an external cache."""\n\n'
@@ -116,6 +118,7 @@ def _render(report: dict, *, now: datetime) -> str:
         + "_ANNUAL = " + pprint.pformat(tuple(records), width=88) + "\n\n"
         + f"_PRICE_OBSERVED = {observed.isoformat()!r}\n"
         + f"_PRICE_PAGE_SHA256 = {digest!r}\n"
+        + f"_PRICE_SOURCE_URL = {source!r}\n"
     )
 
 
