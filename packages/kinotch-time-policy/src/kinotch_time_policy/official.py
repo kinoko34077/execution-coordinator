@@ -153,6 +153,7 @@ def load_official_notice(
     locator: NoticeLocator, *, lifetime: timedelta,
     fetch: Callable[[str], OfficialPage] = fetch_official_page,
     now: Callable[[], datetime] | None = None,
+    on_accepted: Callable[[OfficialPage], None] | None = None,
 ) -> HolidaySnapshot:
     """Parse a first-party notice; freshness policy is explicit, not guessed."""
     if not isinstance(lifetime, timedelta) or not timedelta(0) < lifetime <= MAX_HOLIDAY_EVIDENCE_AGE:
@@ -163,10 +164,11 @@ def load_official_notice(
     if pinned is None or locator != pinned:
         raise ValueError("official notice locator is not independently pinned")
     return _load_notice(pinned, lifetime=lifetime, fetch=fetch, now=now,
-                        urls=(pinned.url, *_CN_NOTICE_MIRRORS.get(pinned.year, ())))
+                        urls=(pinned.url, *_CN_NOTICE_MIRRORS.get(pinned.year, ())),
+                        on_accepted=on_accepted)
 
 
-def _load_notice(locator, *, lifetime, fetch, now, urls):
+def _load_notice(locator, *, lifetime, fetch, now, urls, on_accepted=None):
     last_error = None
     for url in urls:
         try:
@@ -181,7 +183,10 @@ def _load_notice(locator, *, lifetime, fetch, now, urls):
                 _article(page, locator), year=locator.year, source_url=locator.url,
                 notice_id=locator.notice_id, published_on=locator.published_on,
                 observed_at=observed, expires_at=observed + lifetime)
-            return _attach(snapshot, "annual-notice", snapshot._evidence_key())
+            verified = _attach(snapshot, "annual-notice", snapshot._evidence_key())
+            if on_accepted is not None:
+                on_accepted(page)
+            return verified
         except (OSError, ValueError, TypeError, AttributeError, OverflowError) as error:
             last_error = error
     raise ValueError("no verified official annual notice available") from last_error
@@ -257,6 +262,7 @@ def load_discovered_notice(
     year: int, *, lifetime: timedelta,
     fetch: Callable[[str], OfficialPage] = fetch_official_page,
     now: Callable[[], datetime] | None = None,
+    on_accepted: Callable[[OfficialPage], None] | None = None,
 ) -> HolidaySnapshot | None:
     """Discover an unpinned current/next year's annual notice and verify its body.
 
@@ -275,7 +281,7 @@ def load_discovered_notice(
         return None
     try:
         return _load_notice(locator, lifetime=lifetime, fetch=fetch, now=clock,
-                            urls=(locator.url,))
+                            urls=(locator.url,), on_accepted=on_accepted)
     except (OSError, ValueError, TypeError, AttributeError, OverflowError):
         return None
 
@@ -284,6 +290,7 @@ def load_official_pricing(
     *, lifetime: timedelta,
     fetch: Callable[[str], OfficialPage] = fetch_official_page,
     now: Callable[[], datetime] | None = None,
+    on_accepted: Callable[[OfficialPage], None] | None = None,
 ) -> DeepSeekPricingCalendar | None:
     """First supported verified official pricing clause; no paid API call."""
     if not isinstance(lifetime, timedelta) or not timedelta(0) < lifetime <= MAX_PRICING_EVIDENCE_AGE:
@@ -300,7 +307,10 @@ def load_official_pricing(
             calendar = DeepSeekPricingCalendar.from_verified_terms(
                 page.text, source_url=url, observed_at=observed,
                 expires_at=observed + lifetime)
-            return _attach(calendar, "pricing-terms", calendar._evidence_key())
+            verified = _attach(calendar, "pricing-terms", calendar._evidence_key())
+            if on_accepted is not None:
+                on_accepted(page)
+            return verified
         except (OSError, ValueError, TypeError, OverflowError):
             continue
     return None
