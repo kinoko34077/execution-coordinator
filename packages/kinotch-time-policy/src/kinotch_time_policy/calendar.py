@@ -31,12 +31,14 @@ class HolidayCalendar:
         *,
         now: Callable[[], datetime] | None = None,
         retry_after: timedelta = timedelta(minutes=5),
+        remember: Callable[[HolidaySnapshot], None] | None = None,
     ) -> None:
         if not isinstance(retry_after, timedelta) or retry_after <= timedelta(0):
             raise ValueError("positive refresh retry interval required")
         self._loaders = tuple(loaders)
         self._now = now or (lambda: datetime.now(timezone.utc))
         self._retry_after = retry_after
+        self._remember = remember
         self._snapshots: dict[int, HolidaySnapshot] = {}
         self._days: OrderedDict[tuple[date, str], DayKind] = OrderedDict()
         self._retry_at: dict[int, datetime] = {}
@@ -117,6 +119,13 @@ class HolidayCalendar:
                     if candidate is None or candidate.year != year:
                         continue
                     if self.install_verified(candidate, at=_utc(self._now())):
+                        if self._remember is not None:
+                            try:
+                                self._remember(candidate)
+                            except (OSError, ValueError, TypeError, OverflowError):
+                                # Persistence failure does not invalidate already
+                                # verified in-memory evidence.
+                                pass
                         return True
                 except (OSError, ValueError, TypeError, AttributeError, OverflowError):
                     # Adapters normalize remote/schema/verification failures
