@@ -13,7 +13,7 @@ from .evidence import _attach
 from .holidays import HolidaySnapshot, _utc
 from .deepseek_pricing import DeepSeekPricingCalendar
 
-from .bundled_data import _ANNUAL, _PRICE_OBSERVED, _PRICE_PAGE_SHA256
+from .bundled_data import _ANNUAL, _PRICE_OBSERVED, _PRICE_PAGE_SHA256, _PRICE_SOURCE_URL
 
 
 def bundled_notice(year: int, *, at: datetime, lifetime: timedelta) -> HolidaySnapshot | None:
@@ -51,7 +51,7 @@ def bundled_notice(year: int, *, at: datetime, lifetime: timedelta) -> HolidaySn
 
 
 def bundled_pricing(*, at: datetime, lifetime: timedelta) -> DeepSeekPricingCalendar | None:
-    from .official import MAX_PRICING_EVIDENCE_AGE, _PRICE_EN
+    from .official import MAX_PRICING_EVIDENCE_AGE, _PRICE_EN, _PRICE_CN
 
     if not isinstance(lifetime, timedelta) or not timedelta(0) < lifetime <= MAX_PRICING_EVIDENCE_AGE:
         return None
@@ -63,7 +63,9 @@ def bundled_pricing(*, at: datetime, lifetime: timedelta) -> DeepSeekPricingCale
             return None
         # The reviewed package is the evidence owner of this fixed observation.
         # No caller-supplied terms, windows, URL, or timestamp are accepted.
-        price = DeepSeekPricingCalendar(_PRICE_EN, observed, expires,
+        if _PRICE_SOURCE_URL not in (_PRICE_EN, _PRICE_CN):
+            return None
+        price = DeepSeekPricingCalendar(_PRICE_SOURCE_URL, observed, expires,
                                         holiday_terms_matched=True)
         return _attach(price, "pricing-terms", price._evidence_key())
     except (ValueError, TypeError, OverflowError):
