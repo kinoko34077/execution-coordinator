@@ -136,13 +136,14 @@ class SharedPricingTests(unittest.TestCase):
         _daily_windows.cache_clear()
         _is_weekend.cache_clear()
 
-    def decision(self, now, duration=1, holidays=None, expires=None):
+    def decision(self, now, duration=1, holidays=None, expires=None, buffer=0):
         evidence = DeepSeekPricingCalendar(
             "https://api-docs.deepseek.com/quick_start/pricing/",
             now - timedelta(days=1), expires or now + timedelta(days=2),
             holiday_terms_matched=True)
         _attach(evidence, "pricing-terms", evidence._evidence_key())
-        return DeepSeekPricingGuard(evidence, now=lambda: now, holidays=holidays).evaluate(
+        return DeepSeekPricingGuard(evidence, now=lambda: now, holidays=holidays,
+                                    pre_peak_start_buffer_seconds=buffer).evaluate(
             duration_seconds=duration)
 
     def test_weekends_and_holiday_skip_window_calculation(self):
@@ -238,3 +239,27 @@ class SharedPricingTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 DeepSeekPricingCalendar.from_verified_terms(bad, source_url=url,
                     observed_at=now-timedelta(days=1), expires_at=now+timedelta(days=1))
+
+    def test_gateway_start_margin_is_separate_from_billing_interval(self):
+        for hour in (1, 6):
+            peak = at(2026, 12, 4, hour)
+            boundary = peak - timedelta(minutes=2)
+            self.assertTrue(self.decision(boundary-timedelta(microseconds=1), buffer=120).allowed)
+            denied = self.decision(boundary, buffer=120)
+            self.assertFalse(denied.allowed)
+            self.assertEqual(denied.next_safe_at, at(2026, 12, 4, 4 if hour == 1 else 10))
+            self.assertTrue(self.decision(boundary).allowed)
+            # A request started before the safety margin can end within it;
+            # the start-only margin does not invent an expensive billing period.
+            self.assertTrue(self.decision(boundary-timedelta(seconds=30), duration=60, buffer=120).allowed)
+            self.assertFalse(self.decision(boundary-timedelta(seconds=30), duration=151, buffer=120).allowed)
+        for now in (at(2026, 10, 1, 0, 58), at(2026, 10, 10, 0, 58)):
+            cal = HolidayCalendar()
+            self.assertTrue(cal.install_verified(fixture(now.year, now), at=now))
+            self.assertTrue(self.decision(now, holidays=cal, buffer=120).allowed)
+        self.assertFalse(self.decision(at(2026, 12, 4, 0, 58), buffer=120).allowed)
+        self.assertTrue(self.decision(at(2026, 10, 10, 0, 58), buffer=120).allowed)
+        self.assertFalse(self.decision(at(2026, 10, 10, 0, 58), duration=None, buffer=120).allowed)
+        for bad in (-1, True, 1.5, 28801):
+            with self.assertRaises(ValueError):
+                DeepSeekPricingGuard(None, pre_peak_start_buffer_seconds=bad)
