@@ -1,0 +1,142 @@
+"""Prepare a data-only source replacement for review, never install or publish.
+
+The installed reviewed package remains the authority. This command neither
+attaches provenance nor accepts a caller-selected report or destination.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import pprint
+import re
+import sys
+from typing import Callable
+
+from .bundled_data import _ANNUAL, _PRICE_OBSERVED, _PRICE_PAGE_SHA256
+from .deepseek_pricing import _PEAK_WINDOWS_UTC
+from .holidays import HolidaySnapshot, _utc
+from .official import (
+    CN_NOTICE_LOCATORS, MAX_HOLIDAY_EVIDENCE_AGE, MAX_PRICING_EVIDENCE_AGE,
+    _CN_NOTICE_MIRRORS, _PRICE_EN, OfficialPage, fetch_official_page,
+)
+from .refresh_candidate import collect_refresh_candidate, _BEIJING
+
+
+def _require(condition: bool, message: str) -> None:
+    if not condition:
+        raise ValueError(message)
+
+
+def _timestamp(value: str) -> datetime:
+    _require(type(value) is str, "invalid observation timestamp")
+    stamp = _utc(datetime.fromisoformat(value))
+    _require(stamp.isoformat() == value, "noncanonical UTC timestamp")
+    return stamp
+
+
+def _observation(item: dict, collected: datetime, now: datetime, lifetime):
+    _require(type(item) is dict and item.get("status") == "OBSERVED_CANDIDATE",
+             "observation unavailable")
+    observed = _timestamp(item["observed_at"])
+    expires = _timestamp(item["expires_at"])
+    _require(expires == observed + lifetime and observed <= collected <= now < expires,
+             "observation stale, future or inconsistent")
+    digest = item["page_sha256"]
+    _require(type(digest) is str and re.fullmatch(r"[0-9a-f]{64}", digest) is not None,
+             "invalid page digest")
+    return observed, expires, digest
+
+
+def _render(report: dict, *, now: datetime) -> str:
+    """Structural validation only; a rendered proposal is not a verified bundle."""
+    now = _utc(now)
+    _require(type(report) is dict and report.get("schema") ==
+             "kinotch.time-policy.refresh-candidate.v1"
+             and report.get("can_authorize_execution") is False,
+             "invalid candidate envelope")
+    collected = _timestamp(report["collected_at"])
+    _require(collected <= now, "collection clock moved backwards")
+    year = collected.astimezone(_BEIJING).year
+    _require(now.astimezone(_BEIJING).year == year, "collection crossed Beijing year")
+    years = [year, year + 1]
+    annual, corrections = report["annual"], report["corrections"]
+    for rows in (annual, corrections):
+        _require(type(rows) is list and len(rows) == 2 and
+                 all(type(row) is dict and type(row.get("year")) is int for row in rows)
+                 and [row["year"] for row in rows] == years, "invalid year coverage")
+    for scan in corrections:
+        _require(scan.get("status") == "SCANNED" and scan.get("candidates") == []
+                 and scan.get("proves_no_correction") is False,
+                 "correction candidate or incomplete scan requires review")
+    previous = {record[0]: record for record in _ANNUAL}
+    records, receipts = [], []
+    for item in annual:
+        target = item["year"]
+        locator = CN_NOTICE_LOCATORS.get(target)
+        _require(locator is not None, "unpinned year requires a reviewed locator")
+        observed, expires, digest = _observation(
+            item, collected, now, MAX_HOLIDAY_EVIDENCE_AGE)
+        _require(item["source_url"] == locator.url and
+                 item["retrieved_url"] in (locator.url, *_CN_NOTICE_MIRRORS.get(target, ()))
+                 and item["notice_id"] == locator.notice_id and
+                 item["published_on"] == locator.published_on.isoformat(),
+                 "notice identity or retrieved URL mismatch")
+        snap = HolidaySnapshot.from_verified_notice({
+            "region": "CN", "year": target, "complete": True,
+            "source_url": locator.url, "notice_id": locator.notice_id,
+            "published_on": locator.published_on.isoformat(),
+            "holidays": item["holidays"], "makeup_workdays": item["makeup_workdays"],
+        }, observed_at=observed, expires_at=expires)
+        _require(snap.revision == item["revision"], "annual revision mismatch")
+        record = (target, observed.isoformat(), digest, snap.revision,
+                  tuple(d.isoformat()[5:] for d in sorted(snap.holidays)),
+                  tuple(d.isoformat()[5:] for d in sorted(snap.makeup_workdays)))
+        old = previous.get(target)
+        if old is not None:
+            old_at = _timestamp(old[1])
+            _require(observed > old_at or (observed == old_at and record == old),
+                     "annual observation regressed or conflicts")
+        records.append(record)
+        receipts.append(f"# {target} retrieved from {item['retrieved_url']}")
+    price = report["pricing"]
+    observed, _, digest = _observation(price, collected, now, MAX_PRICING_EVIDENCE_AGE)
+    _require(price["source_url"] == _PRICE_EN and price["retrieved_url"] == _PRICE_EN
+             and price["holiday_terms_matched"] is True and
+             price["peak_windows_utc"] == [[s.isoformat(), e.isoformat()]
+                                           for s, e in _PEAK_WINDOWS_UTC],
+             "price clause or source differs from supported immutable bundle")
+    old_at = _timestamp(_PRICE_OBSERVED)
+    _require(observed > old_at or (observed == old_at and digest == _PRICE_PAGE_SHA256),
+             "price observation regressed or conflicts")
+    return (
+        '"""Reviewed immutable observation literals; not an external cache."""\n\n'
+        "# REVIEW CANDIDATE ONLY — independently verify the observations before adoption.\n"
+        f"# Collected at {collected.isoformat()} (not an observation time).\n"
+        "# Bounded correction scan does not prove absence of corrections.\n"
+        + "\n".join(receipts) + "\n"
+        + "_ANNUAL = " + pprint.pformat(tuple(records), width=88) + "\n\n"
+        + f"_PRICE_OBSERVED = {observed.isoformat()!r}\n"
+        + f"_PRICE_PAGE_SHA256 = {digest!r}\n"
+    )
+
+
+def prepare_bundle_candidate(
+    *, now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+    fetch: Callable[[str], OfficialPage] = fetch_official_page,
+) -> str:
+    """Collect directly and return a review proposal without mutating any file."""
+    report = collect_refresh_candidate(now=now, fetch=fetch, include_corrections=True)
+    return _render(report, now=now())
+
+
+def main() -> int:
+    try:
+        candidate = prepare_bundle_candidate()
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        print("Bundle proposal unavailable; retain existing reviewed data.", file=sys.stderr)
+        return 1
+    print(candidate, end="")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
