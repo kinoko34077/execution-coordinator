@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from functools import lru_cache
 import math
+import re
 from typing import Callable
 from urllib.parse import urlparse
 
@@ -68,6 +69,7 @@ class DeepSeekPricingCalendar:
     observed_at: datetime
     expires_at: datetime
     peak_windows_utc: tuple[tuple[time, time], ...] = _PEAK_WINDOWS_UTC
+    holiday_exemptions_verified: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.source_url, str) or not self.source_url.strip():
@@ -81,6 +83,8 @@ class DeepSeekPricingCalendar:
         expires = _utc(self.expires_at, "expires_at")
         if expires <= observed:
             raise ValueError("expires_at must be after observed_at")
+        if type(self.holiday_exemptions_verified) is not bool:
+            raise ValueError("holiday exemption evidence must be explicit")
         if not isinstance(self.peak_windows_utc, tuple) or not self.peak_windows_utc:
             raise ValueError("peak_windows_utc must be a non-empty tuple")
         previous_end = None
@@ -97,6 +101,30 @@ class DeepSeekPricingCalendar:
         object.__setattr__(self, "source_url", self.source_url.strip())
         object.__setattr__(self, "observed_at", observed)
         object.__setattr__(self, "expires_at", expires)
+
+    @classmethod
+    def from_verified_terms(
+        cls, text: str, *, source_url: str, observed_at: datetime,
+        expires_at: datetime,
+    ) -> DeepSeekPricingCalendar:
+        """Recognize the supported official English clause, not its authority.
+
+        The evidence owner must retrieve current official terms independently,
+        verify the relevant model/scope, and set the observation lifetime.
+        Unknown or changed wording is rejected rather than silently reusing
+        a prior exemption. This parser does not fetch or grant billing access.
+        """
+        if not isinstance(text, str) or len(text) > 500_000:
+            raise ValueError("invalid pricing terms")
+        normalized = re.sub(r"\s+", " ", text.replace("–", "-").replace("—", "-"))
+        pattern = (
+            r"Peak hours are 01:00\s*-\s*04:00 and 06:00\s*-\s*10:00 UTC, "
+            r"Monday through Friday, excluding Chinese public holidays\. "
+            r"All other hours are off-peak, including weekends and Chinese public holidays in full\."
+        )
+        if re.search(pattern, normalized, flags=re.IGNORECASE) is None:
+            raise ValueError("unsupported or incomplete official pricing clause")
+        return cls(source_url, observed_at, expires_at, _PEAK_WINDOWS_UTC, True)
 
     def is_current(self, at: datetime) -> bool:
         current = _utc(at, "at")
@@ -208,7 +236,8 @@ class DeepSeekPricingGuard:
                         cursor + timedelta(days=1), time.min, tzinfo=_BEIJING
                     ).astimezone(timezone.utc)
                     kind = (self.holidays.classify(cursor, at=current, through=through)
-                            if self.holidays is not None else DayKind.UNKNOWN)
+                            if self.holidays is not None and calendar.holiday_exemptions_verified
+                            else DayKind.UNKNOWN)
                     if kind is not DayKind.HOLIDAY:
                         for peak_start, peak_end in _daily_windows(cursor, calendar.peak_windows_utc):
                             if started < peak_end and end > peak_start:
