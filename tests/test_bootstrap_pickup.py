@@ -792,6 +792,74 @@ class _Profile:
 class CommandTests(unittest.TestCase):
     tools = types.SimpleNamespace(chat_worker_profile=_Profile)
 
+    def test_cli_exact_rejects_invalid_or_executable_before_io(self):
+        from execution_coordinator.bootstrap_pickup import main
+
+        base = ["pickup", "--worker-system", "codex", "--devflow", "."]
+        valid = ["--target", "owner/repo", "--target-task-ref", "owner/repo#8",
+                 "--expected-head", "a" * 40]
+        invalid = [
+            valid + ["--execute"],
+            valid[:-2],
+            valid[2:],
+            valid[:2] + ["--expected-head", "a" * 40],
+            valid[:3] + ["owner/other#8"] + valid[4:],
+            valid[:3] + ["owner/repo#0"] + valid[4:],
+            valid[:-1] + ["a" * 39],
+            valid[:-1] + ["A" * 40],
+        ]
+        for options in invalid:
+            with self.subTest(options=options), \
+                    patch("execution_coordinator.bootstrap_pickup.load_devflow_tools") as load, \
+                    patch("execution_coordinator.bootstrap_pickup.load_session") as session, \
+                    patch("execution_coordinator.bootstrap_pickup.list_control_documents") as controls, \
+                    patch("execution_coordinator.bootstrap_pickup.run_pickup") as pickup, \
+                    patch("sys.stderr", new_callable=io.StringIO), self.assertRaises(SystemExit) as exc:
+                main(base + options)
+                self.assertEqual(2, exc.exception.code)
+                load.assert_not_called()
+                session.assert_not_called()
+                controls.assert_not_called()
+                pickup.assert_not_called()
+
+    def test_cli_exact_uses_canonical_head_reader_and_no_gateway(self):
+        from execution_coordinator.bootstrap_pickup import main
+        from unittest.mock import Mock
+
+        head = "a" * 40
+        observation = {"task_ref": "owner/repo#8", "expected_head": head,
+                       "head_matched_at_both_reads": True, "read_only": True,
+                       "can_authorize_execution": False}
+        reader = Mock()
+        reader.get_branch_head.return_value = head
+        core = types.SimpleNamespace(GitHubReader=Mock(return_value=reader))
+        tools = types.SimpleNamespace(chat_worker_profile=types.SimpleNamespace(OBSERVATION_SCHEMA="v1"),
+                                     chat_worker_bootstrap=types.SimpleNamespace(ContractError=ValueError))
+
+        def pickup(**kwargs):
+            self.assertEqual("owner/repo", kwargs["target_repository"])
+            self.assertEqual("owner/repo#8", kwargs["target_task_ref"])
+            self.assertEqual(head, kwargs["expected_head"])
+            self.assertIsNone(kwargs["gateway_factory"])
+            self.assertEqual(head, kwargs["read_head"]("owner/repo"))
+            return {"result": {"disposition": "NO_ELIGIBLE_WORK"},
+                    "claim_id": None, "exact_target_observation": observation}
+
+        with patch("execution_coordinator.bootstrap_pickup.load_devflow_tools", return_value=tools), \
+                patch("execution_coordinator.bootstrap_pickup.load_session", return_value={"worker_session_id": "s", "cycle": 1}), \
+                patch("execution_coordinator.bootstrap_pickup.probe_environment", return_value=({}, True)), \
+                patch("execution_coordinator.bootstrap_pickup.list_control_documents", return_value=()), \
+                patch("execution_coordinator.bootstrap_pickup.importlib.import_module", return_value=core), \
+                patch("execution_coordinator.bootstrap_pickup.run_pickup", side_effect=pickup), \
+                patch("sys.stdout", new_callable=io.StringIO) as output:
+            self.assertEqual(0, main(["pickup", "--worker-system", "codex", "--devflow", ".",
+                                     "--target", "owner/repo", "--target-task-ref", "owner/repo#8",
+                                     "--expected-head", head]))
+            result = json.loads(output.getvalue())
+        reader.get_branch_head.assert_called_once_with("owner/repo", "main")
+        self.assertIsNone(result["claim_id"])
+        self.assertEqual(observation, result["exact_target_observation"])
+
     def test_probes_reflect_real_checks_only(self):
         from execution_coordinator.bootstrap_pickup import probe_environment
 
