@@ -279,3 +279,16 @@ class AnnualSourceTests(unittest.TestCase):
             load_official_notice(CN_NOTICE_LOCATORS[2026], lifetime=timedelta(days=8))
         with self.assertRaises(ValueError):
             load_official_pricing(lifetime=timedelta(days=2))
+
+    def test_untrusted_notice_locator_rejected_before_acquisition(self):
+        loc = CN_NOTICE_LOCATORS[2026]
+        def prohibited(url):
+            self.fail("unpinned locator reached network")
+        for fake in (replace(loc, url="https://www.gov.cn/zhengce/content/202511/content_123.htm"),
+                     replace(loc, notice_id="different notice"),
+                     replace(loc, published_on=date(2025, 11, 5)),
+                     replace(loc, year=2028)):
+            with self.subTest(locator=fake), self.assertRaises(ValueError):
+                load_official_notice(fake, lifetime=timedelta(days=1), fetch=prohibited)
+        with self.assertRaises(TypeError):
+            CN_NOTICE_LOCATORS[2028] = replace(loc, year=2028)
