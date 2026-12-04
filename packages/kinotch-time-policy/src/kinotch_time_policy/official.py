@@ -14,6 +14,7 @@ import http.client
 import re
 from typing import Callable
 from types import MappingProxyType
+from threading import Lock
 import urllib.request
 
 from .acquisition import _NoRedirect
@@ -183,3 +184,84 @@ def load_official_pricing(
         except (OSError, ValueError, TypeError, OverflowError):
             continue
     return None
+
+
+class PricingEvidenceCache:
+    """Reuse one verified pricing observation; acquisition is refresh-only.
+
+    Owned by the existing trusted host lifecycle, not by individual
+    requests. The guard samples the real clock again immediately before
+    dispatch and checks the full interval. No final permission is cached.
+    """
+
+    def __init__(
+        self, *, lifetime: timedelta = MAX_PRICING_EVIDENCE_AGE,
+        retry_after: timedelta = timedelta(minutes=5),
+        now: Callable[[], datetime] | None = None,
+        fetch: Callable[[str], OfficialPage] = fetch_official_page,
+    ) -> None:
+        if not isinstance(lifetime, timedelta) or not timedelta(0) < lifetime <= MAX_PRICING_EVIDENCE_AGE:
+            raise ValueError("official pricing lifetime outside bounded policy")
+        if not isinstance(retry_after, timedelta) or retry_after <= timedelta(0):
+            raise ValueError("positive retry interval required")
+        self._lifetime = lifetime
+        self._retry_after = retry_after
+        self._now = now or (lambda: datetime.now(timezone.utc))
+        self._fetch = fetch
+        self._evidence: DeepSeekPricingCalendar | None = None
+        self._retry_at: datetime | None = None
+        self._refreshing = False
+        self._lock = Lock()
+
+    def _current_locked(self, at: datetime) -> DeepSeekPricingCalendar | None:
+        item = self._evidence
+        if item is not None and item.source_verified and item.is_current(at):
+            return item
+        return None
+
+    def current(self) -> DeepSeekPricingCalendar | None:
+        """Return current evidence or None; never perform public I/O."""
+        try:
+            at = _utc(self._now())
+        except (ValueError, TypeError, OverflowError):
+            return None
+        with self._lock:
+            return self._current_locked(at)
+
+    def refresh(self) -> bool:
+        """Refresh missing/expired evidence, without parallel duplicate I/O."""
+        try:
+            at = _utc(self._now())
+        except (ValueError, TypeError, OverflowError):
+            return False
+        with self._lock:
+            if self._current_locked(at) is not None:
+                return True
+            if self._refreshing or (self._retry_at is not None and at < self._retry_at):
+                return False
+            self._refreshing = True
+        try:
+            candidate = load_official_pricing(lifetime=self._lifetime, fetch=self._fetch)
+            at = _utc(self._now())
+            if (type(candidate) is not DeepSeekPricingCalendar
+                    or not candidate.source_verified or not candidate.is_current(at)):
+                return False
+            with self._lock:
+                previous = self._evidence
+                if previous is not None and (candidate.observed_at < previous.observed_at
+                        or (candidate.observed_at == previous.observed_at and candidate != previous)):
+                    return False
+                self._evidence = candidate
+                self._retry_at = None
+                return True
+        except (OSError, ValueError, TypeError, AttributeError, OverflowError):
+            return False
+        finally:
+            with self._lock:
+                self._refreshing = False
+                try:
+                    finished = _utc(self._now())
+                    if self._current_locked(finished) is None:
+                        self._retry_at = finished + self._retry_after
+                except (ValueError, TypeError, OverflowError):
+                    pass
