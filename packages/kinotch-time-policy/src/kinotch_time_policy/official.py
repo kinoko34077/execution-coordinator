@@ -1,0 +1,161 @@
+"""Direct, read-only official evidence acquisition for the supported rules.
+
+No inference, authentication, arbitrary proxy, scheduler or production
+admission. The trusted runtime owner supplies the evidence lifetime policy.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
+from hashlib import sha256
+from html.parser import HTMLParser
+import http.client
+import re
+from typing import Callable
+import urllib.request
+
+from .acquisition import _NoRedirect
+from .deepseek_pricing import DeepSeekPricingCalendar
+from .holidays import HolidaySnapshot, _utc
+from .sources import parse_verified_government_notice
+
+_PRICE_EN = "https://api-docs.deepseek.com/quick_start/pricing/"
+_PRICE_CN = "https://api-docs.deepseek.com/zh-cn/quick_start/pricing/"
+_GOV_URL = re.compile(
+    r"https://www\.gov\.cn/zhengce/(?:zhengceku|content)/\d{6}/content_\d+\.htm"
+)
+_MAX_HTML = 512 * 1024
+
+
+@dataclass(frozen=True)
+class OfficialPage:
+    url: str
+    text: str
+    observed_at: datetime
+    sha256: str
+
+
+class _VisibleText(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+        self.hidden = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in {"script", "style"}:
+            self.hidden += 1
+
+    def handle_endtag(self, tag):
+        if tag in {"script", "style"} and self.hidden:
+            self.hidden -= 1
+
+    def handle_data(self, data):
+        if not self.hidden:
+            self.parts.append(data)
+
+
+def _visible(html: str) -> str:
+    parser = _VisibleText()
+    parser.feed(html)
+    parser.close()
+    return " ".join(parser.parts)
+
+
+def fetch_official_page(url: str) -> OfficialPage:
+    """Fixed official HTTPS GET; no redirects, credentials or unbounded body."""
+    if not isinstance(url, str) or (
+        url not in {_PRICE_EN, _PRICE_CN} and _GOV_URL.fullmatch(url) is None
+    ):
+        raise ValueError("unsupported official notice/pricing URL")
+    request = urllib.request.Request(url, headers={
+        "Accept": "text/html", "User-Agent": "kinotch-time-policy/0.1",
+        "Cache-Control": "no-cache",
+    }, method="GET")
+    opener = urllib.request.build_opener(_NoRedirect)
+    try:
+        with opener.open(request, timeout=5) as response:
+            raw = response.read(_MAX_HTML + 1)
+            response_date = response.headers.get("Date")
+            age = response.headers.get("Age", "0")
+    except http.client.HTTPException as error:
+        raise OSError("official response incomplete") from error
+    if len(raw) > _MAX_HTML or not response_date or not age.isascii() or not age.isdecimal():
+        raise ValueError("official response metadata or size invalid")
+    # Account for CDN cache age instead of treating a cached response as a
+    # brand-new observation. The host's trusted UTC clock is the upper bound.
+    observed = min(datetime.now(timezone.utc), _utc(parsedate_to_datetime(response_date)))
+    observed -= timedelta(seconds=int(age))
+    return OfficialPage(url, _visible(raw.decode("utf-8")), observed,
+                        sha256(raw).hexdigest())
+
+
+@dataclass(frozen=True)
+class NoticeLocator:
+    year: int
+    url: str
+    notice_id: str
+    published_on: date
+
+
+# Known first-party locators; future year discovery must yield an independently
+# verified official locator, not infer a notice or publish an unknown year.
+CN_NOTICE_LOCATORS = {
+    2026: NoticeLocator(2026, "https://www.gov.cn/zhengce/zhengceku/202511/content_7047091.htm",
+                        "国办发明电〔2025〕7号", date(2025, 11, 4)),
+    2027: NoticeLocator(2027, "https://www.gov.cn/zhengce/content/202611/content_7085101.htm",
+                        "国办发明电〔2026〕10号", date(2026, 11, 5)),
+}
+
+
+def _article(page: OfficialPage, locator: NoticeLocator) -> str:
+    if page.url != locator.url or _GOV_URL.fullmatch(page.url) is None:
+        raise ValueError("official notice URL mismatch")
+    text = re.sub(r"\s+", "", page.text)
+    title = f"国务院办公厅关于{locator.year}年部分节假日安排的通知"
+    first = text.find("一、元旦：")
+    start = text.rfind(title, 0, first) if first >= 0 else -1
+    if start < 0 or locator.notice_id not in text[start:first]:
+        raise ValueError("official notice title/identity not established")
+    pub = locator.published_on
+    signature = f"国务院办公厅{pub.year}年{pub.month}月{pub.day}日"
+    end = text.find(signature, first)
+    if end < 0:
+        raise ValueError("official notice signature/date not established")
+    return text[start:end + len(signature)]
+
+
+def load_official_notice(
+    locator: NoticeLocator, *, lifetime: timedelta,
+    fetch: Callable[[str], OfficialPage] = fetch_official_page,
+) -> HolidaySnapshot:
+    """Parse a first-party notice; freshness policy is explicit, not guessed."""
+    if not isinstance(lifetime, timedelta) or lifetime <= timedelta(0):
+        raise ValueError("positive official notice lifetime required")
+    page = fetch(locator.url)
+    observed = _utc(page.observed_at)
+    return parse_verified_government_notice(
+        _article(page, locator), year=locator.year, source_url=locator.url,
+        notice_id=locator.notice_id, published_on=locator.published_on,
+        observed_at=observed, expires_at=observed + lifetime)
+
+
+def load_official_pricing(
+    *, lifetime: timedelta,
+    fetch: Callable[[str], OfficialPage] = fetch_official_page,
+) -> DeepSeekPricingCalendar | None:
+    """First supported verified official pricing clause; no paid API call."""
+    if not isinstance(lifetime, timedelta) or lifetime <= timedelta(0):
+        raise ValueError("positive official pricing lifetime required")
+    for url in (_PRICE_EN, _PRICE_CN):
+        try:
+            page = fetch(url)
+            if page.url != url:
+                continue
+            observed = _utc(page.observed_at)
+            return DeepSeekPricingCalendar.from_verified_terms(
+                page.text, source_url=url, observed_at=observed,
+                expires_at=observed + lifetime)
+        except (OSError, ValueError, TypeError, OverflowError):
+            continue
+    return None
