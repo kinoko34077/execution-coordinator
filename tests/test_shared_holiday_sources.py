@@ -524,7 +524,7 @@ class OfficialRefreshFallbackTests(unittest.TestCase):
             snap = load_official_notice(loc, lifetime=timedelta(days=7), fetch=fetch, now=lambda: now)
             self.assertTrue(snap.source_verified)
             self.assertEqual(snap.source_url, loc.url)
-            self.assertEqual(snap.revision, snapshot(DATA[1]).revision)
+            self.assertEqual(snap.revision, snapshot(dict(DATA[1], source_url=loc.url)).revision)
             self.assertEqual(calls, [loc.url, mirror])
 
     def test_pricing_stale_primary_uses_current_official_alternate(self):
