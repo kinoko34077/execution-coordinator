@@ -11,7 +11,7 @@ from test_shared_refresh_candidate import fixture_page
 from kinotch_time_policy import bundled
 from kinotch_time_policy.bundle_candidate import _render, prepare_bundle_candidate, main
 from kinotch_time_policy.refresh_candidate import collect_refresh_candidate
-from kinotch_time_policy.official import CN_NOTICE_LOCATORS, OfficialPage
+from kinotch_time_policy.official import CN_NOTICE_LOCATORS, OfficialPage, _PRICE_EN, _PRICE_CN
 from kinotch_time_policy.evidence import _attach
 
 
@@ -41,7 +41,7 @@ class BundleCandidateTests(unittest.TestCase):
             self.assertEqual(len(node.targets), 1)
             self.assertIsInstance(node.targets[0], ast.Name)
             values[node.targets[0].id] = ast.literal_eval(node.value)
-        self.assertEqual(set(values), {"_ANNUAL", "_PRICE_OBSERVED", "_PRICE_PAGE_SHA256"})
+        self.assertEqual(set(values), {"_ANNUAL", "_PRICE_OBSERVED", "_PRICE_PAGE_SHA256", "_PRICE_SOURCE_URL"})
         return values
 
     def test_deterministic_data_only_proposal_retains_observation_and_mirror(self):
@@ -118,3 +118,42 @@ class BundleCandidateTests(unittest.TestCase):
             self.assertEqual(main(), 1)
         self.assertEqual(out.getvalue(), "")
         self.assertIn("retain existing", err.getvalue())
+
+
+    def test_chinese_official_price_fallback_survives_reviewed_bundle_roundtrip(self):
+        calls = []
+        def fetch(url):
+            calls.append(url)
+            if url == _PRICE_EN:
+                raise OSError("fixture English source unavailable")
+            if url == _PRICE_CN:
+                page = OfficialPage(url,
+                    "北京时间周一至周五（不含中国法定节假日）"
+                    "9:00-12:00、14:00-18:00为高峰时段；"
+                    "其余时段，包括周末及中国法定节假日全天均为空闲时段。",
+                    self.AT, "c"*64)
+                return _attach(page, "official-page", page._evidence_key())
+            return fixture_page(url, self.AT)
+        with patch("kinotch_time_policy.official._search_government_rows", return_value=[]):
+            report = collect_refresh_candidate(now=lambda: self.AT, fetch=fetch,
+                                                 include_corrections=True)
+        self.assertEqual(calls[-2:], [_PRICE_EN, _PRICE_CN])
+        data = self.literals(_render(report, now=self.AT))
+        self.assertEqual(data["_PRICE_SOURCE_URL"], _PRICE_CN)
+        self.assertEqual(data["_PRICE_PAGE_SHA256"], "c"*64)
+        with patch.multiple(bundled, **data):
+            price = bundled.bundled_pricing(at=self.AT, lifetime=timedelta(days=1))
+            self.assertTrue(price.source_verified)
+            self.assertEqual(price.source_url, _PRICE_CN)
+            self.assertEqual(price.observed_at, self.AT)
+            self.assertIsNone(bundled.bundled_pricing(at=price.expires_at,
+                                                    lifetime=timedelta(days=1)))
+        with patch.object(bundled, "_PRICE_SOURCE_URL", "https://example.invalid/"):
+            self.assertIsNone(bundled.bundled_pricing(at=self.AT,
+                                                    lifetime=timedelta(days=1)))
+        # A conflicting source for the same observation time is not an update.
+        with patch("kinotch_time_policy.bundle_candidate._PRICE_OBSERVED",
+                   self.AT.isoformat()), patch(
+                   "kinotch_time_policy.bundle_candidate._PRICE_PAGE_SHA256", "c"*64):
+            with self.assertRaisesRegex(ValueError, "regressed or conflicts"):
+                _render(report, now=self.AT)
