@@ -217,7 +217,19 @@ def _search_government_rows(query: str, *, now: Callable[[], datetime]) -> list 
         if not observed <= at < observed + MAX_HOLIDAY_EVIDENCE_AGE:
             return None
         obj = json.loads(raw, object_pairs_hook=_unique_object)
-        if type(obj) is not dict or obj.get("code") != 200:
+        if type(obj) is not dict or type(obj.get("code")) is not int:
+            return None
+        # The live government index returns this exact explicit no-match
+        # envelope (HTTP 200), rather than a zero-row gongwen category.
+        # It completes a bounded query, not proof of no correction or authority.
+        if obj["code"] == 1001:
+            if (set(obj) == {"code", "msg", "data", "paramsVO", "searchVO"}
+                    and obj["msg"] == "抱歉，没有找到相关结果"
+                    and type(obj["data"]) is list and not obj["data"]
+                    and obj["paramsVO"] is None and obj["searchVO"] is None):
+                return []
+            return None
+        if obj["code"] != 200:
             return None
         search = obj.get("searchVO")
         category = search.get("catMap") if type(search) is dict else None
