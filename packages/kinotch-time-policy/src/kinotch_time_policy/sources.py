@@ -1,0 +1,178 @@
+"""CN annual source adapters; external responses never establish authority.
+
+A verified official notice reference contains only metadata + the digest of
+its complete normalized exception set. It allows a lost/missing local
+payload to be reconstructed from any matching source without fetching every
+source or extending evidence freshness. A new/revised notice needs independent
+official verification first.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+import re
+from typing import Callable
+
+from .calendar import VerifiedLoader
+from .holidays import HolidaySnapshot, _date
+
+
+@dataclass(frozen=True)
+class VerifiedAnnualReference:
+    year: int
+    source_url: str
+    notice_id: str
+    published_on: date
+    observed_at: datetime
+    expires_at: datetime
+    revision: str
+
+    @classmethod
+    def from_snapshot(cls, snap: HolidaySnapshot) -> VerifiedAnnualReference:
+        return cls(snap.year, snap.source_url, snap.notice_id, snap.published_on,
+                   snap.observed_at, snap.expires_at, snap.revision)
+
+    def accept(self, holidays: set[date], makeup: set[date]) -> HolidaySnapshot:
+        snap = HolidaySnapshot.from_verified_notice({
+            "region": "CN", "year": self.year, "complete": True,
+            "source_url": self.source_url, "notice_id": self.notice_id,
+            "published_on": self.published_on.isoformat(),
+            "holidays": sorted(d.isoformat() for d in holidays),
+            "makeup_workdays": sorted(d.isoformat() for d in makeup),
+        }, observed_at=self.observed_at, expires_at=self.expires_at)
+        if snap.revision != self.revision:
+            raise ValueError("annual source differs from verified official notice")
+        return snap
+
+
+FetchJSON = Callable[[str], object]
+ReferenceForYear = Callable[[int], VerifiedAnnualReference | None]
+
+
+def _exceptions(rows, year: int, flag: str) -> tuple[set[date], set[date]]:
+    holidays: set[date] = set()
+    makeup: set[date] = set()
+    seen: set[date] = set()
+    for row in rows:
+        if not isinstance(row, dict) or type(row.get(flag)) is not bool:
+            raise ValueError("invalid annual exception row")
+        day = _date(row.get("date"))
+        if day.year != year or day in seen:
+            raise ValueError("wrong year or duplicate date")
+        seen.add(day)
+        (holidays if row[flag] else makeup).add(day)
+    if not holidays:
+        raise ValueError("empty/incomplete annual source")
+    return holidays, makeup
+
+
+def parse_timor(payload: object, year: int) -> tuple[set[date], set[date]]:
+    if not isinstance(payload, dict) or type(payload.get("code")) is not int or payload["code"] != 0:
+        raise ValueError("Timor annual response not successful")
+    rows = payload.get("holiday")
+    if not isinstance(rows, dict):
+        raise ValueError("Timor annual mapping missing")
+    for key, row in rows.items():
+        if not isinstance(row, dict) or key != _date(row.get("date")).strftime("%m-%d"):
+            raise ValueError("Timor date/key mismatch")
+    return _exceptions(rows.values(), year, "holiday")
+
+
+def parse_holiday_cn(payload: object, year: int) -> tuple[set[date], set[date]]:
+    if (not isinstance(payload, dict) or type(payload.get("year")) is not int
+            or payload["year"] != year or not isinstance(payload.get("papers"), list)
+            or not payload["papers"] or not isinstance(payload.get("days"), list)):
+        raise ValueError("holiday-cn annual notice missing or wrong year")
+    return _exceptions(payload["days"], year, "isOffDay")
+
+
+def timor_loader(fetch: FetchJSON, reference_for: ReferenceForYear) -> VerifiedLoader:
+    def load(year: int) -> HolidaySnapshot | None:
+        ref = reference_for(year)
+        if ref is None or ref.year != year:
+            return None
+        return ref.accept(*parse_timor(fetch(
+            f"https://timor.tech/api/holiday/year/{year}/"), year))
+    return load
+
+
+def holiday_cn_loader(fetch: FetchJSON, reference_for: ReferenceForYear) -> VerifiedLoader:
+    def load(year: int) -> HolidaySnapshot | None:
+        ref = reference_for(year)
+        if ref is None or ref.year != year:
+            return None
+        return ref.accept(*parse_holiday_cn(fetch(
+            f"https://raw.githubusercontent.com/NateScarlet/holiday-cn/master/{year}.json"), year))
+    return load
+
+
+_HEADINGS = ("一、元旦", "二、春节", "三、清明节", "四、劳动节",
+             "五、端午节", "六、中秋节", "七、国庆节")
+_DATE = r"(\d{1,2})月(\d{1,2})日"
+_PERIOD = re.compile(
+    _DATE + r"(?:至(?:(\d{1,2})月)?(\d{1,2})日)?放假(?:调休)?，共(\d{1,2})天。"
+)
+_MAKEUP = re.compile(r"(?:" + _DATE + r")(?:、" + _DATE + r")*上班。")
+
+
+def parse_verified_government_notice(
+    text: str, *, year: int, source_url: str, notice_id: str,
+    published_on: date, observed_at: datetime, expires_at: datetime,
+) -> HolidaySnapshot:
+    """Deterministic fallback for complete verified simplified-Chinese notices.
+
+    The caller must establish authenticity, completeness (including any
+    superseding notice), notice identity and observation lifetime independently.
+    Unsupported formats or cross-year notices fail closed, not guessed.
+    """
+    if not isinstance(text, str) or len(text) > 100_000:
+        raise ValueError("invalid official notice text")
+    if str(year) + "年部分节假日安排" not in text or notice_id not in text:
+        raise ValueError("official notice identity missing")
+    text = re.sub(r"（[^（）]*）", "", text)
+    text = re.sub(r"\s+", "", text)
+    positions = [text.find(heading + "：") for heading in _HEADINGS]
+    if any(p < 0 for p in positions) or positions != sorted(set(positions)):
+        raise ValueError("official annual sections missing or unordered")
+    holidays: set[date] = set()
+    makeup: set[date] = set()
+    for i, pos in enumerate(positions):
+        section = text[pos + len(_HEADINGS[i]) + 1:
+                       positions[i+1] if i+1 < len(positions) else len(text)]
+        match = _PERIOD.match(section)
+        if match is None:
+            raise ValueError("unsupported official holiday period")
+        month, day, end_month, end_day, count = match.groups()
+        first = date(year, int(month), int(day))
+        last = date(year, int(end_month or month), int(end_day or day))
+        if (last - first).days + 1 != int(count) or not 1 <= int(count) <= 31:
+            raise ValueError("official holiday period count mismatch")
+        days = {first + timedelta(days=j) for j in range(int(count))}
+        if holidays & days:
+            raise ValueError("overlapping official holiday periods")
+        holidays.update(days)
+        tail = section[match.end():]
+        work = _MAKEUP.match(tail)
+        if work:
+            for m, d in re.findall(_DATE, work.group()):
+                item = date(year, int(m), int(d))
+                if item in makeup:
+                    raise ValueError("duplicate official makeup date")
+                makeup.add(item)
+            tail = tail[work.end():]
+        # Fail on unparsed schedule text. Only the final paragraph's known
+        # advisory/signature prose is permitted; it is not a schedule.
+        if i < len(positions)-1 and tail:
+            raise ValueError("unparsed official schedule section")
+        if i == len(positions)-1 and tail and not tail.startswith(
+                ("鼓励单位和个人", "节假日期间", "国务院办公厅")):
+            raise ValueError("unparsed final official schedule section")
+        if "上班" in tail or "放假调休" in tail:
+            raise ValueError("additional schedule statement not parsed")
+    return HolidaySnapshot.from_verified_notice({
+        "region": "CN", "year": year, "complete": True,
+        "source_url": source_url, "notice_id": notice_id,
+        "published_on": published_on.isoformat(),
+        "holidays": sorted(d.isoformat() for d in holidays),
+        "makeup_workdays": sorted(d.isoformat() for d in makeup),
+    }, observed_at=observed_at, expires_at=expires_at)
