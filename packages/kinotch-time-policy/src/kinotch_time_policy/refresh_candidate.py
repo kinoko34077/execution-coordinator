@@ -35,6 +35,7 @@ def collect_refresh_candidate(
     started = _utc(now())
     year = started.astimezone(_BEIJING).year
     pages: list[OfficialPage] = []
+    accepted: OfficialPage | None = None
     last_clock = started
     rolled_back = False
 
@@ -54,12 +55,17 @@ def collect_refresh_candidate(
         pages.append(page)
         return page
 
+    def accept(page: OfficialPage) -> None:
+        nonlocal accepted
+        if not any(page is observed for observed in pages):
+            raise ValueError("accepted page was not observed")
+        accepted = page
+
     def record(evidence) -> dict:
-        # The shared loader returns only after accepting its last fetched page.
         # Annual mirror URLs may differ from the canonical notice identity.
-        if not pages:
-            raise ValueError("no official observation")
-        page = pages[-1]
+        if accepted is None:
+            raise ValueError("no accepted official observation")
+        page = accepted
         if not evidence.source_verified or evidence.observed_at != page.observed_at:
             raise ValueError("observation mismatch")
         return {
@@ -80,14 +86,15 @@ def collect_refresh_candidate(
     annual = []
     for target in (year, year + 1):
         pages.clear()
+        accepted = None
         locator = CN_NOTICE_LOCATORS.get(target)
         try:
             if locator is None:
                 snap = load_discovered_notice(target, lifetime=MAX_HOLIDAY_EVIDENCE_AGE,
-                                              fetch=observe, now=clock)
+                                              fetch=observe, now=clock, on_accepted=accept)
             else:
                 snap = load_official_notice(locator, lifetime=MAX_HOLIDAY_EVIDENCE_AGE,
-                                            fetch=observe, now=clock)
+                                            fetch=observe, now=clock, on_accepted=accept)
             if snap is None:
                 annual.append({"year": target, "status": failure(
                     MAX_HOLIDAY_EVIDENCE_AGE, "UNPINNED_YEAR" if locator is None else "UNAVAILABLE")})
@@ -104,9 +111,10 @@ def collect_refresh_candidate(
             annual.append({"year": target, "status": failure(MAX_HOLIDAY_EVIDENCE_AGE)})
 
     pages.clear()
+    accepted = None
     pricing = {"status": "UNAVAILABLE"}
     try:
-        price = load_official_pricing(lifetime=MAX_PRICING_EVIDENCE_AGE, fetch=observe, now=clock)
+        price = load_official_pricing(lifetime=MAX_PRICING_EVIDENCE_AGE, fetch=observe, now=clock, on_accepted=accept)
         if price is not None:
             pricing = record(price)
             pricing.update(
