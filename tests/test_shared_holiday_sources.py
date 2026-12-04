@@ -1,0 +1,126 @@
+"""Source format/authority tests using fixed government-derived evidence."""
+from datetime import date, timedelta
+from pathlib import Path
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "packages/kinotch-time-policy/src"))
+from kinotch_time_policy.calendar import HolidayCalendar
+from kinotch_time_policy.holidays import DayKind
+from kinotch_time_policy.sources import (
+    VerifiedAnnualReference, timor_loader, holiday_cn_loader,
+    parse_verified_government_notice,
+)
+from test_shared_holiday_calendar import DATA, OBSERVED, EXPIRES, snapshot
+
+
+def response(item, timor):
+    rows = [{"date": day, ("holiday" if timor else "isOffDay"): holiday}
+            for holiday, dates in ((True, item["holidays"]), (False, item["makeup_workdays"]))
+            for day in dates]
+    if timor:
+        return {"code": 0, "holiday": {row["date"][5:]: row for row in rows}}
+    return {"year": item["year"], "papers": [item["source_url"]], "days": rows}
+
+
+# Fixed schedule facts transcribed from the two State Council notices.
+# No response obtained during a test can grant current evidence.
+TEXT = {
+    2026: """国务院办公厅关于2026年部分节假日安排的通知
+国办发明电〔2025〕7号
+一、元旦：1月1日（周四）至3日（周六）放假调休，共3天。1月4日（周日）上班。
+二、春节：2月15日（周日）至23日（周一）放假调休，共9天。2月14日（周六）、2月28日（周六）上班。
+三、清明节：4月4日（周六）至6日（周一）放假，共3天。
+四、劳动节：5月1日（周五）至5日（周二）放假调休，共5天。5月9日（周六）上班。
+五、端午节：6月19日（周五）至21日（周日）放假，共3天。
+六、中秋节：9月25日（周五）至27日（周日）放假，共3天。9月20日（周日）上班。
+七、国庆节：10月1日（周四）至7日（周三）放假调休，共7天。10月10日（周六）上班。
+国务院办公厅""",
+    2027: """国务院办公厅关于2027年部分节假日安排的通知
+国办发明电〔2026〕10号
+一、元旦：1月1日（周五）至3日（周日）放假，共3天。
+二、春节：2月5日（农历除夕、周五）至13日（农历正月初八、周六）放假调休，共9天。1月31日（周日）、2月14日（周日）上班。
+三、清明节：4月3日（周六）至5日（周一）放假，共3天。
+四、劳动节：5月1日（周六）至5日（周三）放假调休，共5天。5月8日（周六）上班。
+五、端午节：6月9日（周三）放假，共1天。
+六、中秋节：9月15日（周三）放假，共1天。
+七、国庆节：10月1日（周五）至7日（周四）放假调休，共7天。9月26日（周日）、10月9日（周六）上班。
+鼓励单位和个人结合落实带薪年休假等制度，实际形成较长假期，推动错峰出行。
+国务院办公厅""",
+}
+
+
+def government(item, text=None):
+    return parse_verified_government_notice(
+        TEXT[item["year"]] if text is None else text,
+        year=item["year"], source_url=item["source_url"],
+        notice_id=item["notice_id"], published_on=date.fromisoformat(item["published_on"]),
+        observed_at=OBSERVED, expires_at=EXPIRES)
+
+
+class AnnualSourceTests(unittest.TestCase):
+    def test_three_routes_produce_same_verified_snapshot(self):
+        for item in DATA:
+            snap = snapshot(item)
+            ref = VerifiedAnnualReference.from_snapshot(snap)
+            self.assertEqual(timor_loader(lambda url: response(item, True), lambda year: ref)(item["year"]), snap)
+            self.assertEqual(holiday_cn_loader(lambda url: response(item, False), lambda year: ref)(item["year"]), snap)
+            self.assertEqual(government(item), snap)
+
+    def test_mismatched_partial_and_empty_payloads_cannot_extend_authority(self):
+        item = DATA[0]
+        ref = VerifiedAnnualReference.from_snapshot(snapshot(item))
+        payload = response(item, True)
+        payload["holiday"].pop("01-01")
+        with self.assertRaises(ValueError):
+            timor_loader(lambda url: payload, lambda year: ref)(2026)
+        payload = response(item, False)
+        payload["days"].append({"date": "2026-12-04", "isOffDay": True})
+        with self.assertRaises(ValueError):
+            holiday_cn_loader(lambda url: payload, lambda year: ref)(2026)
+        payload = response(item, False)
+        payload["days"] = []
+        with self.assertRaises(ValueError):
+            holiday_cn_loader(lambda url: payload, lambda year: ref)(2026)
+        payload = response(item, False)
+        payload["papers"] = []
+        with self.assertRaises(ValueError):
+            holiday_cn_loader(lambda url: payload, lambda year: ref)(2026)
+        # No verified reference means no network and no authority.
+        def prohibited(url):
+            self.fail("source queried without a verified reference")
+        self.assertIsNone(timor_loader(prohibited, lambda year: None)(2026))
+
+    def test_fallback_to_government_and_stop_after_success(self):
+        item = DATA[0]
+        ref = VerifiedAnnualReference.from_snapshot(snapshot(item))
+        calls = []
+        def fetch(url):
+            calls.append(url)
+            if "timor.tech" in url:
+                raise TimeoutError()
+            return {"year": 2026, "papers": [], "days": []}
+        def official(year):
+            calls.append("government")
+            return government(item)
+        cal = HolidayCalendar([timor_loader(fetch, lambda year: ref),
+                               holiday_cn_loader(fetch, lambda year: ref),
+                               official], now=lambda: OBSERVED)
+        self.assertTrue(cal.refresh(2026))
+        self.assertEqual(calls, [
+            "https://timor.tech/api/holiday/year/2026/",
+            "https://raw.githubusercontent.com/NateScarlet/holiday-cn/master/2026.json",
+            "government"])
+        self.assertIs(cal.classify(date(2026, 10, 1), at=OBSERVED), DayKind.HOLIDAY)
+        self.assertTrue(cal.refresh(2026))
+        self.assertEqual(len(calls), 3)
+
+    def test_unsupported_government_text_does_not_guess(self):
+        text = TEXT[2027]
+        for bad in (text.replace("共9天", "共8天"),
+                    text.replace("三、清明节", "三、其他"),
+                    text.replace("9月26日", "9月31日"),
+                    text.replace("10月9日（周六）上班。", "10月9日（周六）上班。10月16日上班。"),
+                    text.replace("国办发明电〔2026〕10号", "不同通知")):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                government(DATA[1], bad)
