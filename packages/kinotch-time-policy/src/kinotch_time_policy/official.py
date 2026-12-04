@@ -241,7 +241,10 @@ class PricingEvidenceCache:
                 return False
             self._refreshing = True
         try:
-            candidate = load_official_pricing(lifetime=self._lifetime, fetch=self._fetch)
+            from .bundled import bundled_pricing
+            candidate = bundled_pricing(at=at, lifetime=self._lifetime)
+            if candidate is None:
+                candidate = load_official_pricing(lifetime=self._lifetime, fetch=self._fetch)
             at = _utc(self._now())
             if (type(candidate) is not DeepSeekPricingCalendar
                     or not candidate.source_verified or not candidate.is_current(at)):
