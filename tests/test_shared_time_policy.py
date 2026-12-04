@@ -137,7 +137,8 @@ class SharedPricingTests(unittest.TestCase):
     def decision(self, now, duration=1, holidays=None, expires=None):
         evidence = DeepSeekPricingCalendar(
             "https://api-docs.deepseek.com/quick_start/pricing/",
-            now - timedelta(days=1), expires or now + timedelta(days=2))
+            now - timedelta(days=1), expires or now + timedelta(days=2),
+            holiday_exemptions_verified=True)
         return DeepSeekPricingGuard(evidence, now=lambda: now, holidays=holidays).evaluate(
             duration_seconds=duration)
 
@@ -205,3 +206,22 @@ class SharedPricingTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertFalse(guard.evaluate(duration_seconds=10**1000).allowed)
         self.assertFalse(DeepSeekPricingGuard(evidence, now=lambda: now.replace(tzinfo=None)).evaluate(duration_seconds=1).allowed)
+
+    def test_legacy_price_evidence_does_not_grant_holiday_exemption(self):
+        now = at(2026, 10, 1, 2)
+        cal = HolidayCalendar()
+        self.assertTrue(cal.install_verified(fixture(2026, now), at=now))
+        url = "https://api-docs.deepseek.com/quick_start/pricing/"
+        old = DeepSeekPricingCalendar(url, now-timedelta(days=1), now+timedelta(days=1))
+        self.assertFalse(DeepSeekPricingGuard(old, now=lambda: now, holidays=cal).evaluate(duration_seconds=1).allowed)
+        terms = ("Peak hours are 01:00 - 04:00 and 06:00 - 10:00 UTC, "
+                 "Monday through Friday, excluding Chinese public holidays. "
+                 "All other hours are off-peak, including weekends and Chinese public holidays in full.")
+        verified = DeepSeekPricingCalendar.from_verified_terms(terms, source_url=url,
+            observed_at=now-timedelta(days=1), expires_at=now+timedelta(days=1))
+        self.assertTrue(DeepSeekPricingGuard(verified, now=lambda: now, holidays=cal).evaluate(duration_seconds=1).allowed)
+        for bad in (terms.replace("excluding", "including"), terms.replace("01:00", "02:00"),
+                    terms.split("All other")[0]):
+            with self.assertRaises(ValueError):
+                DeepSeekPricingCalendar.from_verified_terms(bad, source_url=url,
+                    observed_at=now-timedelta(days=1), expires_at=now+timedelta(days=1))
