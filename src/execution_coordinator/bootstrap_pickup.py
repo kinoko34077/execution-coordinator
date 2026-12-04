@@ -875,6 +875,8 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     pick = sub.add_parser("pickup", help="one discovery cycle for one repository or the managed portfolio")
     pick.add_argument("--target", default=None, help="owner/name of the managed repository; omit for portfolio scope")
+    pick.add_argument("--target-task-ref", default=None, help="exact owner/repo#issue (read-only preflight)")
+    pick.add_argument("--expected-head", default=None, help="full expected main SHA for exact preflight")
     pick.add_argument("--worker-system", required=True, choices=("codex", "claude", "chatgpt"))
     pick.add_argument("--devflow", required=True, help="path to a devflow checkout (contract tools)")
     pick.add_argument("--session-file", default=".chat-worker-session.json")
@@ -889,6 +891,17 @@ def main(argv: list[str] | None = None) -> int:
     rel.add_argument("--generation", required=True, type=int)
     rel.add_argument("--idempotency-key", required=True)
     args = parser.parse_args(argv)
+    exact = args.command == "pickup" and (
+        args.target_task_ref is not None or args.expected_head is not None
+    )
+    if exact:
+        if args.execute:
+            parser.error("exact pickup is read-only; --execute is forbidden")
+        if (args.target is None or args.target_task_ref is None or args.expected_head is None
+                or re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[1-9][0-9]*", args.target_task_ref) is None
+                or args.target_task_ref.rsplit("#", 1)[0] != args.target
+                or re.fullmatch(r"[0-9a-f]{40}", args.expected_head) is None):
+            parser.error("exact pickup requires matching --target, --target-task-ref and full --expected-head")
 
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
     ec = "kinoko34077/execution-coordinator"
@@ -923,6 +936,17 @@ def main(argv: list[str] | None = None) -> int:
             "model": args.reviewer_model,
         }
     reader = GitHubIssueReader(token=token)
+    exact_options = {}
+    if exact:
+        # Use the canonical GET-only branch observation, not a local ref or
+        # a second HEAD implementation. Resolve imports only for this mode.
+        core = importlib.import_module("tools.devflow_mcp_core")
+        head_reader = core.GitHubReader(token=token)
+        exact_options = {
+            "target_task_ref": args.target_task_ref,
+            "expected_head": args.expected_head,
+            "read_head": lambda repository: head_reader.get_branch_head(repository, "main"),
+        }
     try:
         outcome = run_pickup(
             target_repository=args.target,
@@ -938,6 +962,7 @@ def main(argv: list[str] | None = None) -> int:
             gateway_factory=(lambda: ActionsMutationGateway(token=token, repository=ec, state_reader=state.load_body))
             if args.execute
             else None,
+            **exact_options,
         )
     except tools.chat_worker_bootstrap.ContractError as exc:
         detail = getattr(exc, "detail", str(exc))
@@ -950,6 +975,7 @@ def main(argv: list[str] | None = None) -> int:
                 "probes": probes,
                 "claim_id": outcome["claim_id"],
                 "generation": live.generation if live is not None else None,
+                **({"exact_target_observation": outcome["exact_target_observation"]} if exact else {}),
             },
             ensure_ascii=False,
             indent=2,
