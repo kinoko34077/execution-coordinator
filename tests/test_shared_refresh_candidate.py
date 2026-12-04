@@ -225,3 +225,55 @@ class CorrectionScanTests(unittest.TestCase):
                    return_value=report) as collector, redirect_stdout(io.StringIO()):
             self.assertEqual(main(), 1)
             self.assertTrue(collector.call_args.kwargs["include_corrections"])
+
+
+class GovernmentNoMatchEnvelopeTests(unittest.TestCase):
+    AT = datetime(2026, 12, 4, 12, tzinfo=timezone.utc)
+    EMPTY = {"code": 1001, "msg": "抱歉，没有找到相关结果", "data": [],
+             "paramsVO": None, "searchVO": None}
+
+    def read(self, obj, *, age="0", redirected=False):
+        from email.utils import format_datetime
+        from unittest.mock import MagicMock
+        from kinotch_time_policy.official import _search_government_rows
+        def open_request(request, **kwargs):
+            response = MagicMock()
+            response.__enter__.return_value = response
+            response.geturl.return_value = ("https://example.invalid/" if redirected
+                                              else request.full_url)
+            response.headers = {"Date": format_datetime(self.AT, usegmt=True), "Age": age}
+            response.read.return_value = json.dumps(obj, ensure_ascii=False).encode()
+            return response
+        opener = MagicMock()
+        opener.open.side_effect = open_request
+        with patch("kinotch_time_policy.official.urllib.request.build_opener", return_value=opener):
+            return _search_government_rows("2026年假期", now=lambda: self.AT)
+
+    def test_explicit_no_match_is_empty_query_result_not_authority(self):
+        self.assertEqual(self.read(self.EMPTY), [])
+        with patch("kinotch_time_policy.official._search_government_rows",
+                   side_effect=[[], self.read(self.EMPTY)]):
+            result = scan_holiday_corrections(2026, now=lambda: self.AT,
+                fetch=lambda url: self.fail("no match reached document"))
+        self.assertEqual(result["status"], "SCANNED")
+        self.assertEqual(result["candidates"], [])
+        self.assertFalse(result["proves_no_correction"])
+
+    def test_no_match_requires_exact_envelope_and_current_direct_response(self):
+        for value in (
+            dict(self.EMPTY, code=1001.0),
+            dict(self.EMPTY, code=500),
+            dict(self.EMPTY, code=200),
+            dict(self.EMPTY, msg="error"),
+            dict(self.EMPTY, data=None),
+            dict(self.EMPTY, data={}),
+            dict(self.EMPTY, data=[{}]),
+            dict(self.EMPTY, paramsVO={}),
+            dict(self.EMPTY, searchVO={}),
+            dict(self.EMPTY, extra=True),
+            {key: value for key, value in self.EMPTY.items() if key != "data"},
+        ):
+            with self.subTest(value=value):
+                self.assertIsNone(self.read(value))
+        self.assertIsNone(self.read(self.EMPTY, age=str(7*86400)))
+        self.assertIsNone(self.read(self.EMPTY, redirected=True))
