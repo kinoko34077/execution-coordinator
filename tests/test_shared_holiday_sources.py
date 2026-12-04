@@ -1,5 +1,7 @@
 """Source format/authority tests using fixed government-derived evidence."""
 from datetime import date, timedelta
+from dataclasses import replace
+from email.utils import format_datetime
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -11,9 +13,10 @@ from kinotch_time_policy.calendar import HolidayCalendar
 from kinotch_time_policy.acquisition import build_china_calendar, fetch_public_json
 from kinotch_time_policy.storage import AnnualNoticeFiles
 from kinotch_time_policy.official import (
-    CN_NOTICE_LOCATORS, OfficialPage, load_official_notice, load_official_pricing,
+    CN_NOTICE_LOCATORS, OfficialPage, fetch_official_page, load_official_notice, load_official_pricing,
 )
-from kinotch_time_policy.holidays import DayKind
+from kinotch_time_policy.holidays import DayKind, HolidaySnapshot
+from kinotch_time_policy.evidence import _attach
 from kinotch_time_policy.sources import (
     VerifiedAnnualReference, timor_loader, holiday_cn_loader,
     parse_verified_government_notice,
@@ -58,11 +61,17 @@ TEXT = {
 
 
 def government(item, text=None):
-    return parse_verified_government_notice(
+    result = parse_verified_government_notice(
         TEXT[item["year"]] if text is None else text,
         year=item["year"], source_url=item["source_url"],
         notice_id=item["notice_id"], published_on=date.fromisoformat(item["published_on"]),
         observed_at=OBSERVED, expires_at=EXPIRES)
+    return _attach(result, "annual-notice", result._evidence_key())
+
+
+def test_page(url, text):
+    page = OfficialPage(url, text, OBSERVED, "a"*64)
+    return _attach(page, "official-page", page._evidence_key())
 
 
 class AnnualSourceTests(unittest.TestCase):
@@ -198,13 +207,13 @@ class AnnualSourceTests(unittest.TestCase):
             pub = loc.published_on
             full = TEXT[item["year"]] + f"{pub.year}年{pub.month}月{pub.day}日 unrelated footer"
             result = load_official_notice(loc, lifetime=timedelta(days=1),
-                fetch=lambda url: OfficialPage(url, full, OBSERVED, "a"*64))
+                fetch=lambda url: test_page(url, full))
             self.assertEqual(result.holidays, snapshot(item).holidays)
             self.assertEqual(result.makeup_workdays, snapshot(item).makeup_workdays)
             self.assertEqual(result.expires_at, EXPIRES)
             with self.assertRaises(ValueError):
                 load_official_notice(loc, lifetime=timedelta(days=1),
-                    fetch=lambda url: OfficialPage(url, TEXT[item["year"]], OBSERVED, "a"*64))
+                    fetch=lambda url: test_page(url, TEXT[item["year"]]))
 
     def test_pricing_official_language_fallback(self):
         calls = []
@@ -214,10 +223,53 @@ class AnnualSourceTests(unittest.TestCase):
                 raise TimeoutError()
             text = ("北京时间周一至周五（不含中国法定节假日）9:00 - 12:00、14:00 - 18:00 为高峰时段；"
                     "其余时段，包括周末及中国法定节假日全天均为空闲时段。")
-            return OfficialPage(url, text, OBSERVED, "a"*64)
+            return test_page(url, text)
         result = load_official_pricing(lifetime=timedelta(days=1), fetch=fetch)
         self.assertTrue(result.holiday_exemptions_verified)
         self.assertEqual(result.expires_at, EXPIRES)
         self.assertEqual(len(calls), 2)
         self.assertIsNone(load_official_pricing(lifetime=timedelta(days=1),
-            fetch=lambda url: OfficialPage(url, "unsupported terms", OBSERVED, "a"*64)))
+            fetch=lambda url: test_page(url, "unsupported terms")))
+
+    def test_raw_snapshot_reference_and_page_cannot_mint_provenance(self):
+        item = DATA[0]
+        raw = HolidaySnapshot.from_verified_notice(item, observed_at=OBSERVED, expires_at=EXPIRES)
+        self.assertFalse(raw.source_verified)
+        self.assertFalse(HolidayCalendar().install_verified(raw, at=OBSERVED))
+        with self.assertRaises(ValueError):
+            VerifiedAnnualReference.from_snapshot(raw)
+        verified = VerifiedAnnualReference.from_snapshot(snapshot(item))
+        fake = replace(verified, revision=raw.revision)
+        self.assertFalse(fake.source_verified)
+        with self.assertRaises(ValueError):
+            fake.accept(set(raw.holidays), set(raw.makeup_workdays))
+        loc = CN_NOTICE_LOCATORS[2026]
+        full = TEXT[2026] + "2025年11月4日"
+        with self.assertRaises(ValueError):
+            load_official_notice(loc, lifetime=timedelta(days=1),
+                fetch=lambda url: OfficialPage(url, full, OBSERVED, "a"*64))
+        terms = ("Peak hours are 01:00 - 04:00 and 06:00 - 10:00 UTC, "
+                 "Monday through Friday, excluding Chinese public holidays. "
+                 "All other hours are off-peak, including weekends and Chinese public holidays in full.")
+        self.assertIsNone(load_official_pricing(lifetime=timedelta(days=1),
+            fetch=lambda url: OfficialPage(url, terms, OBSERVED, "a"*64)))
+
+    def test_official_fetch_path_attaches_provenance_and_accounts_for_age(self):
+        loc = CN_NOTICE_LOCATORS[2026]
+        full = "<html><body>" + TEXT[2026] + "2025年11月4日</body></html>"
+        with patch("kinotch_time_policy.official.urllib.request.build_opener") as build:
+            opener = build.return_value
+            reply = MagicMock()
+            opener.open.return_value.__enter__.return_value = reply
+            reply.read.return_value = full.encode("utf-8")
+            reply.headers = {"Date": format_datetime(OBSERVED, usegmt=True), "Age": "60"}
+            page = fetch_official_page(loc.url)
+            self.assertTrue(page.source_verified)
+            self.assertEqual(page.observed_at, OBSERVED-timedelta(seconds=60))
+            actual = load_official_notice(loc, lifetime=timedelta(days=1),
+                                          fetch=lambda url: page)
+            self.assertTrue(actual.source_verified)
+            self.assertEqual(actual.holidays, snapshot(DATA[0]).holidays)
+            self.assertFalse(replace(page, text=page.text+" changed").source_verified)
+            with self.assertRaises(ValueError):
+                fetch_official_page("https://example.org/notice")
