@@ -131,7 +131,7 @@ def build_china_calendar(
             loc = CN_NOTICE_LOCATORS.get(year)
             if loc is None:
                 return None
-            snap = load_official_notice(loc, lifetime=notice_lifetime)
+            snap = load_official_notice(loc, lifetime=notice_lifetime, now=clock)
         if (type(snap) is not HolidaySnapshot or snap.year != year
                 or not snap.source_verified
                 or not snap.observed_at <= _utc(clock()) < snap.expires_at):
