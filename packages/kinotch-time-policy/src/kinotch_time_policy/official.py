@@ -149,6 +149,7 @@ def _article(page: OfficialPage, locator: NoticeLocator) -> str:
 def load_official_notice(
     locator: NoticeLocator, *, lifetime: timedelta,
     fetch: Callable[[str], OfficialPage] = fetch_official_page,
+    now: Callable[[], datetime] | None = None,
 ) -> HolidaySnapshot:
     """Parse a first-party notice; freshness policy is explicit, not guessed."""
     if not isinstance(lifetime, timedelta) or not timedelta(0) < lifetime <= MAX_HOLIDAY_EVIDENCE_AGE:
@@ -166,6 +167,9 @@ def load_official_notice(
             if page.url != url or not page.source_verified:
                 raise ValueError("official notice page has no acquisition provenance")
             observed = _utc(page.observed_at)
+            at = _utc(now()) if now is not None else datetime.now(timezone.utc)
+            if not observed <= at < observed + lifetime:
+                raise ValueError("official notice observation expired or future-dated")
             snapshot = parse_verified_government_notice(
                 _article(page, locator), year=locator.year, source_url=locator.url,
                 notice_id=locator.notice_id, published_on=locator.published_on,
@@ -179,6 +183,7 @@ def load_official_notice(
 def load_official_pricing(
     *, lifetime: timedelta,
     fetch: Callable[[str], OfficialPage] = fetch_official_page,
+    now: Callable[[], datetime] | None = None,
 ) -> DeepSeekPricingCalendar | None:
     """First supported verified official pricing clause; no paid API call."""
     if not isinstance(lifetime, timedelta) or not timedelta(0) < lifetime <= MAX_PRICING_EVIDENCE_AGE:
@@ -189,6 +194,9 @@ def load_official_pricing(
             if page.url != url or not page.source_verified:
                 continue
             observed = _utc(page.observed_at)
+            at = _utc(now()) if now is not None else datetime.now(timezone.utc)
+            if not observed <= at < observed + lifetime:
+                continue
             calendar = DeepSeekPricingCalendar.from_verified_terms(
                 page.text, source_url=url, observed_at=observed,
                 expires_at=observed + lifetime)
@@ -256,7 +264,7 @@ class PricingEvidenceCache:
             from .bundled import bundled_pricing
             candidate = bundled_pricing(at=at, lifetime=self._lifetime)
             if candidate is None:
-                candidate = load_official_pricing(lifetime=self._lifetime, fetch=self._fetch)
+                candidate = load_official_pricing(lifetime=self._lifetime, fetch=self._fetch, now=self._now)
             at = _utc(self._now())
             if (type(candidate) is not DeepSeekPricingCalendar
                     or not candidate.source_verified or not candidate.is_current(at)):
