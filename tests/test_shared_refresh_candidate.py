@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from test_shared_holiday_sources import TEXT, test_page
 from test_shared_holiday_calendar import DATA, OBSERVED
-from kinotch_time_policy.official import CN_NOTICE_LOCATORS, OfficialPage
+from kinotch_time_policy.official import CN_NOTICE_LOCATORS, OfficialPage, scan_holiday_corrections
 from kinotch_time_policy.evidence import _attach
 from kinotch_time_policy.refresh_candidate import collect_refresh_candidate, main
 
@@ -154,3 +154,74 @@ class RefreshCandidateTests(unittest.TestCase):
                 with redirect_stdout(out):
                     self.assertEqual(main(),status)
                 self.assertEqual(json.loads(out.getvalue()),report)
+
+
+class CorrectionScanTests(unittest.TestCase):
+    AT = datetime(2026, 12, 4, 12, tzinfo=timezone.utc)
+    URL = "https://www.gov.cn/zhengce/zhengceku/202611/content_7999999.htm"
+    TITLE = "国务院办公厅关于调整2026年节假日安排的通知"
+
+    def row(self):
+        return {"title": self.TITLE, "url": self.URL, "puborg": "国务院办公厅",
+                "pubtimeStr": "2026.11.05"}
+
+    def page(self, url, *, text=None, at=None):
+        page = OfficialPage(url, text or self.TITLE, at or self.AT, "a"*64)
+        return _attach(page, "official-page", page._evidence_key())
+
+    def test_deduplicates_and_verifies_candidate_without_authority(self):
+        calls = []
+        def fetch(url):
+            calls.append(url)
+            return self.page(url)
+        with patch("kinotch_time_policy.official._search_government_rows",
+                   return_value=[self.row()]) as search:
+            report = scan_holiday_corrections(2026, now=lambda: self.AT, fetch=fetch)
+        self.assertEqual(report["status"], "SCANNED")
+        self.assertFalse(report["proves_no_correction"])
+        self.assertEqual(search.call_count, 2)
+        self.assertEqual(calls, [self.URL])
+        self.assertEqual(report["candidates"][0]["status"], "DOCUMENT_CANDIDATE")
+        self.assertNotIn("holidays", report["candidates"][0])
+
+    def test_no_match_does_not_prove_absence_and_partial_search_remains_incomplete(self):
+        for results, expected in (([[], []], "SCANNED"), ([None, []], "INCOMPLETE")):
+            with patch("kinotch_time_policy.official._search_government_rows",
+                       side_effect=results):
+                r = scan_holiday_corrections(2026, now=lambda: self.AT,
+                                             fetch=lambda url: self.fail("unneeded fetch"))
+            self.assertEqual(r["status"], expected)
+            self.assertFalse(r["proves_no_correction"])
+            self.assertEqual(r["candidates"], [])
+
+    def test_untrusted_index_and_document_never_become_verified_candidates(self):
+        for row in (dict(self.row(), url="https://example.invalid/notice"),
+                    dict(self.row(), puborg="其他"), dict(self.row(), pubtimeStr="2027.11.05")):
+            with patch("kinotch_time_policy.official._search_government_rows", return_value=[row]):
+                r = scan_holiday_corrections(2026, now=lambda: self.AT,
+                                             fetch=lambda url: self.fail("untrusted URL"))
+            self.assertEqual(r["status"], "INCOMPLETE")
+            self.assertEqual(r["candidates"], [])
+        for page in (OfficialPage(self.URL, self.TITLE, self.AT, "a"*64),
+                     self.page(self.URL, text="unrelated"),
+                     self.page(self.URL, at=self.AT-timedelta(days=8))):
+            with patch("kinotch_time_policy.official._search_government_rows",
+                       return_value=[self.row()]):
+                r = scan_holiday_corrections(2026, now=lambda: self.AT, fetch=lambda url: page)
+            self.assertEqual(r["status"], "INCOMPLETE")
+            self.assertEqual(r["candidates"][0]["status"], "INDEX_CANDIDATE")
+
+    def test_report_and_cli_reuse_scan_without_replacing_annual_evidence(self):
+        scan = {"year": 2026, "status": "SCANNED", "candidates": [self.row()],
+                "proves_no_correction": False}
+        with patch("kinotch_time_policy.refresh_candidate.scan_holiday_corrections",
+                   return_value=scan) as scanner:
+            report = collect_refresh_candidate(now=lambda: OBSERVED, fetch=fixture_page,
+                                               include_corrections=True)
+        self.assertEqual(scanner.call_count, 2)
+        self.assertFalse(report["can_authorize_execution"])
+        self.assertEqual(report["annual"][0]["status"], "OBSERVED_CANDIDATE")
+        with patch("kinotch_time_policy.refresh_candidate.collect_refresh_candidate",
+                   return_value=report) as collector, redirect_stdout(io.StringIO()):
+            self.assertEqual(main(), 1)
+            self.assertTrue(collector.call_args.kwargs["include_corrections"])
