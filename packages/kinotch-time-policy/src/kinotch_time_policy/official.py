@@ -11,17 +11,20 @@ from email.utils import parsedate_to_datetime
 from hashlib import sha256
 from html.parser import HTMLParser
 import http.client
+import json
 import re
 from typing import Callable
 from types import MappingProxyType
 from threading import Lock
 import urllib.request
+from urllib.parse import urlencode
 
 from .acquisition import _NoRedirect
 from .deepseek_pricing import DeepSeekPricingCalendar
 from .holidays import HolidaySnapshot, _utc
 from .evidence import _attach, _verified
 from .sources import parse_verified_government_notice
+from .storage import _unique_object
 
 _PRICE_EN = "https://api-docs.deepseek.com/quick_start/pricing/"
 _PRICE_CN = "https://api-docs.deepseek.com/zh-cn/quick_start/pricing/"
@@ -123,8 +126,14 @@ CN_NOTICE_LOCATORS = MappingProxyType({
 })
 
 
+_CN_NOTICE_MIRRORS = MappingProxyType({
+    2027: ("https://www.gov.cn/zhengce/zhengceku/202611/content_7085102.htm",),
+})
+
+
 def _article(page: OfficialPage, locator: NoticeLocator) -> str:
-    if page.url != locator.url or _GOV_URL.fullmatch(page.url) is None:
+    if (page.url not in (locator.url, *_CN_NOTICE_MIRRORS.get(locator.year, ()))
+            or _GOV_URL.fullmatch(page.url) is None):
         raise ValueError("official notice URL mismatch")
     text = re.sub(r"\s+", "", page.text)
     title = f"国务院办公厅关于{locator.year}年部分节假日安排的通知"
@@ -143,6 +152,7 @@ def _article(page: OfficialPage, locator: NoticeLocator) -> str:
 def load_official_notice(
     locator: NoticeLocator, *, lifetime: timedelta,
     fetch: Callable[[str], OfficialPage] = fetch_official_page,
+    now: Callable[[], datetime] | None = None,
 ) -> HolidaySnapshot:
     """Parse a first-party notice; freshness policy is explicit, not guessed."""
     if not isinstance(lifetime, timedelta) or not timedelta(0) < lifetime <= MAX_HOLIDAY_EVIDENCE_AGE:
@@ -152,21 +162,128 @@ def load_official_notice(
     pinned = CN_NOTICE_LOCATORS.get(locator.year)
     if pinned is None or locator != pinned:
         raise ValueError("official notice locator is not independently pinned")
-    locator = pinned
-    page = fetch(locator.url)
-    if not page.source_verified:
-        raise ValueError("official notice page has no acquisition provenance")
-    observed = _utc(page.observed_at)
-    snapshot = parse_verified_government_notice(
-        _article(page, locator), year=locator.year, source_url=locator.url,
-        notice_id=locator.notice_id, published_on=locator.published_on,
-        observed_at=observed, expires_at=observed + lifetime)
-    return _attach(snapshot, "annual-notice", snapshot._evidence_key())
+    return _load_notice(pinned, lifetime=lifetime, fetch=fetch, now=now,
+                        urls=(pinned.url, *_CN_NOTICE_MIRRORS.get(pinned.year, ())))
+
+
+def _load_notice(locator, *, lifetime, fetch, now, urls):
+    last_error = None
+    for url in urls:
+        try:
+            page = fetch(url)
+            if page.url != url or not page.source_verified:
+                raise ValueError("official notice page has no acquisition provenance")
+            observed = _utc(page.observed_at)
+            at = _utc(now()) if now is not None else datetime.now(timezone.utc)
+            if not observed <= at < observed + lifetime:
+                raise ValueError("official notice observation expired or future-dated")
+            snapshot = parse_verified_government_notice(
+                _article(page, locator), year=locator.year, source_url=locator.url,
+                notice_id=locator.notice_id, published_on=locator.published_on,
+                observed_at=observed, expires_at=observed + lifetime)
+            return _attach(snapshot, "annual-notice", snapshot._evidence_key())
+        except (OSError, ValueError, TypeError, AttributeError, OverflowError) as error:
+            last_error = error
+    raise ValueError("no verified official annual notice available") from last_error
+
+
+def _discover_locator(year: int, *, now: Callable[[], datetime]) -> NoticeLocator | None:
+    """Use the government's public search index as a locator, not holiday data."""
+    at = _utc(now())
+    china_year = at.astimezone(timezone(timedelta(hours=8))).year
+    if type(year) is not int or year not in (china_year, china_year + 1):
+        return None
+    title = f"国务院办公厅关于{year}年部分节假日安排的通知"
+    url = "https://sousuo.www.gov.cn/search-gov/data?" + urlencode({
+        "q": title, "t": "zhengcelibrary", "p": 1, "n": 20,
+        "searchfield": "title", "type": "gwyzcwjk",
+    })
+    request = urllib.request.Request(url, headers={
+        "Accept": "application/json", "User-Agent": "kinotch-time-policy/0.1",
+        "Referer": "https://sousuo.www.gov.cn/zcwjk/policyDocumentLibrary",
+        "Cache-Control": "no-cache",
+    }, method="GET")
+    try:
+        with urllib.request.build_opener(_NoRedirect).open(request, timeout=5) as response:
+            if response.geturl() != url:
+                return None
+            raw = response.read(256 * 1024 + 1)
+            stamp = response.headers.get("Date")
+            age = response.headers.get("Age", "0")
+        if len(raw) > 256 * 1024 or not stamp or not age.isascii() or not age.isdecimal():
+            return None
+        at = _utc(now())
+        observed = min(at, _utc(parsedate_to_datetime(stamp))) - timedelta(seconds=int(age))
+        if not observed <= at < observed + MAX_HOLIDAY_EVIDENCE_AGE:
+            return None
+        obj = json.loads(raw, object_pairs_hook=_unique_object)
+        if type(obj) is not dict or obj.get("code") != 200:
+            return None
+        search = obj.get("searchVO")
+        category = search.get("catMap") if type(search) is dict else None
+        govt = category.get("gongwen") if type(category) is dict else None
+        if type(govt) is not dict:
+            return None
+        rows, total = govt.get("listVO"), govt.get("totalCount")
+        # Do not infer uniqueness from a truncated result or unsupported schema.
+        if type(rows) is not list or type(total) is not int or total != len(rows) or not 0 <= total <= 20:
+            return None
+        matches = set()
+        for row in rows:
+            if type(row) is not dict or not isinstance(row.get("title"), str):
+                return None
+            candidate_title = re.sub(r"\s+", "", re.sub(r"</?em>", "", row["title"]))
+            if candidate_title != title:
+                continue
+            doc_url, notice_id, publication = row.get("url"), row.get("pcode"), row.get("pubtimeStr")
+            if (row.get("puborg") != "国务院办公厅" or not isinstance(doc_url, str)
+                    or _GOV_URL.fullmatch(doc_url) is None or not isinstance(notice_id, str)
+                    or not isinstance(publication, str)
+                    or re.fullmatch(r"国办发明电〔\d{4}〕[1-9]\d*号", notice_id) is None
+                    or re.fullmatch(r"\d{4}\.\d{2}\.\d{2}", publication) is None):
+                return None
+            published = date.fromisoformat(publication.replace(".", "-"))
+            if (published.year not in (year - 1, year)
+                    or str(published.year) not in notice_id
+                    or published > at.astimezone(timezone(timedelta(hours=8))).date()):
+                return None
+            matches.add(NoticeLocator(year, doc_url, notice_id, published))
+        return next(iter(matches)) if len(matches) == 1 else None
+    except (OSError, http.client.HTTPException, ValueError, TypeError, AttributeError, OverflowError):
+        return None
+
+
+def load_discovered_notice(
+    year: int, *, lifetime: timedelta,
+    fetch: Callable[[str], OfficialPage] = fetch_official_page,
+    now: Callable[[], datetime] | None = None,
+) -> HolidaySnapshot | None:
+    """Discover an unpinned current/next year's annual notice and verify its body.
+
+    No arbitrary locator is accepted. A government index hit is never an
+    annual snapshot; the linked first-party document must independently
+    establish title, notice number, date, complete periods and makeup dates.
+    Corrections in separately titled notices require a separate policy.
+    """
+    if not isinstance(lifetime, timedelta) or not timedelta(0) < lifetime <= MAX_HOLIDAY_EVIDENCE_AGE:
+        raise ValueError("official notice lifetime outside bounded policy")
+    if type(year) is not int or year in CN_NOTICE_LOCATORS:
+        return None
+    clock = now or (lambda: datetime.now(timezone.utc))
+    locator = _discover_locator(year, now=clock)
+    if locator is None:
+        return None
+    try:
+        return _load_notice(locator, lifetime=lifetime, fetch=fetch, now=clock,
+                            urls=(locator.url,))
+    except (OSError, ValueError, TypeError, AttributeError, OverflowError):
+        return None
 
 
 def load_official_pricing(
     *, lifetime: timedelta,
     fetch: Callable[[str], OfficialPage] = fetch_official_page,
+    now: Callable[[], datetime] | None = None,
 ) -> DeepSeekPricingCalendar | None:
     """First supported verified official pricing clause; no paid API call."""
     if not isinstance(lifetime, timedelta) or not timedelta(0) < lifetime <= MAX_PRICING_EVIDENCE_AGE:
@@ -177,6 +294,9 @@ def load_official_pricing(
             if page.url != url or not page.source_verified:
                 continue
             observed = _utc(page.observed_at)
+            at = _utc(now()) if now is not None else datetime.now(timezone.utc)
+            if not observed <= at < observed + lifetime:
+                continue
             calendar = DeepSeekPricingCalendar.from_verified_terms(
                 page.text, source_url=url, observed_at=observed,
                 expires_at=observed + lifetime)
@@ -244,7 +364,7 @@ class PricingEvidenceCache:
             from .bundled import bundled_pricing
             candidate = bundled_pricing(at=at, lifetime=self._lifetime)
             if candidate is None:
-                candidate = load_official_pricing(lifetime=self._lifetime, fetch=self._fetch)
+                candidate = load_official_pricing(lifetime=self._lifetime, fetch=self._fetch, now=self._now)
             at = _utc(self._now())
             if (type(candidate) is not DeepSeekPricingCalendar
                     or not candidate.source_verified or not candidate.is_current(at)):
