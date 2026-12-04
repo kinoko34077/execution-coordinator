@@ -5,12 +5,14 @@ Structural validation is not proof of source authenticity or freshness.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from enum import Enum
 from hashlib import sha256
 import json
 from urllib.parse import urlsplit
+
+from .evidence import _verified
 
 
 class DayKind(str, Enum):
@@ -58,12 +60,22 @@ class HolidaySnapshot:
     holidays: frozenset[date]
     makeup_workdays: frozenset[date]
     revision: str
+    _proof: object = field(default=None, init=False, compare=False, repr=False)
+
+    def _evidence_key(self) -> tuple:
+        return (self.year, self.source_url, self.notice_id, self.published_on,
+                self.observed_at, self.expires_at, self.holidays,
+                self.makeup_workdays, self.revision)
+
+    @property
+    def source_verified(self) -> bool:
+        return _verified(self, "annual-notice", self._evidence_key())
 
     @classmethod
     def from_verified_notice(
         cls, data: dict, *, observed_at: datetime, expires_at: datetime
     ) -> HolidaySnapshot:
-        """Validate already verified data; never fetch or confer trust.
+        """Normalize notice data; this public parser never confers provenance.
 
         Observation/expiry must be established independently by the caller.
         Fixtures and cached JSON do not establish a current observation.
