@@ -9,6 +9,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "packages/kinotch-time-policy/src"))
 from kinotch_time_policy.holidays import DayKind, HolidaySnapshot
+from kinotch_time_policy.evidence import _attach
 
 DATA = json.loads((ROOT / "tests/fixtures/shared_holiday_notices.json").read_text(encoding="utf-8"))
 OBSERVED = datetime(2026, 12, 4, tzinfo=timezone.utc)
@@ -27,10 +28,12 @@ MAKEUP = {
 
 
 def snapshot(data=DATA[0], **kwargs):
-    return HolidaySnapshot.from_verified_notice(
+    snap = HolidaySnapshot.from_verified_notice(
         data, observed_at=kwargs.get("observed_at", OBSERVED),
         expires_at=kwargs.get("expires_at", EXPIRES),
     )
+    # Unit-test seam only; real acquisition provenance is separately tested.
+    return _attach(snap, "annual-notice", snap._evidence_key())
 
 
 class HolidaySnapshotTests(unittest.TestCase):
