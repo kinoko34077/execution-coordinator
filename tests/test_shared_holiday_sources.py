@@ -2,10 +2,14 @@
 from datetime import date, timedelta
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "packages/kinotch-time-policy/src"))
 from kinotch_time_policy.calendar import HolidayCalendar
+from kinotch_time_policy.acquisition import build_china_calendar, fetch_public_json
+from kinotch_time_policy.storage import AnnualNoticeFiles
 from kinotch_time_policy.holidays import DayKind
 from kinotch_time_policy.sources import (
     VerifiedAnnualReference, timor_loader, holiday_cn_loader,
@@ -124,3 +128,63 @@ class AnnualSourceTests(unittest.TestCase):
                     text.replace("国办发明电〔2026〕10号", "不同通知")):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 government(DATA[1], bad)
+
+    def test_atomic_local_first_store_reuse_and_corrupt_recovery(self):
+        item = DATA[0]
+        reference = VerifiedAnnualReference.from_snapshot(snapshot(item))
+        calls = []
+        def fetch(url):
+            calls.append(url)
+            return response(item, True)
+        def official(year):
+            self.fail("government fallback not needed")
+        with TemporaryDirectory() as root:
+            root = Path(root)
+            def new_calendar():
+                return build_china_calendar(directory=root, reference_for=lambda year: reference,
+                                            government_loader=official, fetch=fetch,
+                                            now=lambda: OBSERVED)
+            first = new_calendar()
+            self.assertTrue(first.refresh(2026))
+            self.assertEqual(len(calls), 1)
+            saved = root / "CN-2026.json"
+            self.assertTrue(saved.is_file())
+            original = saved.read_bytes()
+            stamp = saved.stat().st_mtime_ns
+            second = new_calendar()
+            self.assertTrue(second.refresh(2026))
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(saved.stat().st_mtime_ns, stamp)
+            self.assertIs(second.classify(date(2026, 10, 1), at=OBSERVED), DayKind.HOLIDAY)
+            saved.write_text('{"holidays":["2026-12-04"],"makeup_workdays":[]}', encoding="utf-8")
+            third = new_calendar()
+            self.assertTrue(third.refresh(2026))
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(saved.read_bytes(), original)
+            self.assertEqual([p.name for p in root.iterdir()], ["CN-2026.json"])
+            with self.assertRaises(ValueError):
+                AnnualNoticeFiles(root, lambda year: None).save(snapshot(item))
+
+    def test_fixed_public_transport_and_response_bound(self):
+        url = "https://timor.tech/api/holiday/year/2026/"
+        with self.assertRaises(ValueError):
+            fetch_public_json("https://example.org/2026.json")
+        with self.assertRaises(ValueError):
+            fetch_public_json(url + "?token=not-allowed")
+        with patch("kinotch_time_policy.acquisition.urllib.request.build_opener") as build:
+            opener = build.return_value
+            reply = MagicMock()
+            opener.open.return_value.__enter__.return_value = reply
+            reply.read.return_value = b'{"code":0,"holiday":{}}'
+            self.assertEqual(fetch_public_json(url)["code"], 0)
+            request = opener.open.call_args.args[0]
+            self.assertEqual(request.full_url, url)
+            self.assertEqual(request.get_method(), "GET")
+            self.assertFalse(request.has_header("Authorization"))
+            self.assertEqual(opener.open.call_args.kwargs["timeout"], 5)
+            reply.read.return_value = b"x" * (128 * 1024 + 1)
+            with self.assertRaises(ValueError):
+                fetch_public_json(url)
+            reply.read.return_value = b'{"code":0,"code":1}'
+            with self.assertRaises(ValueError):
+                fetch_public_json(url)
