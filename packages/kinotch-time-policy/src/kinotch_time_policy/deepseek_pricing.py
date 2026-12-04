@@ -11,7 +11,7 @@ request is free or off-peak.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
 from functools import lru_cache
 import math
@@ -21,6 +21,7 @@ from urllib.parse import urlparse
 
 from .calendar import HolidayCalendar
 from .holidays import DayKind
+from .evidence import _verified
 
 # Beijing civil date; mainland China uses UTC+08:00 year-round.
 _BEIJING = timezone(timedelta(hours=8))
@@ -69,7 +70,20 @@ class DeepSeekPricingCalendar:
     observed_at: datetime
     expires_at: datetime
     peak_windows_utc: tuple[tuple[time, time], ...] = _PEAK_WINDOWS_UTC
-    holiday_exemptions_verified: bool = False
+    holiday_terms_matched: bool = False
+    _proof: object = field(default=None, init=False, compare=False, repr=False)
+
+    def _evidence_key(self) -> tuple:
+        return (self.source_url, self.observed_at, self.expires_at,
+                self.peak_windows_utc, self.holiday_terms_matched)
+
+    @property
+    def source_verified(self) -> bool:
+        return _verified(self, "pricing-terms", self._evidence_key())
+
+    @property
+    def holiday_exemptions_verified(self) -> bool:
+        return self.source_verified and self.holiday_terms_matched
 
     def __post_init__(self) -> None:
         if not isinstance(self.source_url, str) or not self.source_url.strip():
@@ -83,7 +97,7 @@ class DeepSeekPricingCalendar:
         expires = _utc(self.expires_at, "expires_at")
         if expires <= observed:
             raise ValueError("expires_at must be after observed_at")
-        if type(self.holiday_exemptions_verified) is not bool:
+        if type(self.holiday_terms_matched) is not bool:
             raise ValueError("holiday exemption evidence must be explicit")
         if not isinstance(self.peak_windows_utc, tuple) or not self.peak_windows_utc:
             raise ValueError("peak_windows_utc must be a non-empty tuple")
@@ -111,6 +125,7 @@ class DeepSeekPricingCalendar:
 
         The evidence owner must retrieve current official terms independently,
         verify the relevant model/scope, and set the observation lifetime.
+        Matching text alone never sets source_verified or grants admission.
         Unknown or changed wording is rejected rather than silently reusing
         a prior exemption. This parser does not fetch or grant billing access.
         """
@@ -209,6 +224,8 @@ class DeepSeekPricingGuard:
         calendar = self.calendar
         if calendar is None:
             return self._blocked("deepseek_pricing_calendar_unavailable")
+        if not calendar.source_verified:
+            return self._blocked("deepseek_pricing_evidence_unverified", calendar=calendar)
         if not calendar.is_current(current):
             return self._blocked(
                 "deepseek_pricing_calendar_stale",
