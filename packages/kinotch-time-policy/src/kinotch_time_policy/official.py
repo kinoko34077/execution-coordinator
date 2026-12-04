@@ -27,6 +27,9 @@ _GOV_URL = re.compile(
     r"https://www\.gov\.cn/zhengce/(?:zhengceku|content)/\d{6}/content_\d+\.htm"
 )
 _MAX_HTML = 512 * 1024
+# Candidate safety ceilings; rollout may choose shorter explicit lifetimes.
+MAX_PRICING_EVIDENCE_AGE = timedelta(days=1)
+MAX_HOLIDAY_EVIDENCE_AGE = timedelta(days=7)
 
 
 @dataclass(frozen=True)
@@ -140,8 +143,8 @@ def load_official_notice(
     fetch: Callable[[str], OfficialPage] = fetch_official_page,
 ) -> HolidaySnapshot:
     """Parse a first-party notice; freshness policy is explicit, not guessed."""
-    if not isinstance(lifetime, timedelta) or lifetime <= timedelta(0):
-        raise ValueError("positive official notice lifetime required")
+    if not isinstance(lifetime, timedelta) or not timedelta(0) < lifetime <= MAX_HOLIDAY_EVIDENCE_AGE:
+        raise ValueError("official notice lifetime outside bounded policy")
     page = fetch(locator.url)
     if not page.source_verified:
         raise ValueError("official notice page has no acquisition provenance")
@@ -158,8 +161,8 @@ def load_official_pricing(
     fetch: Callable[[str], OfficialPage] = fetch_official_page,
 ) -> DeepSeekPricingCalendar | None:
     """First supported verified official pricing clause; no paid API call."""
-    if not isinstance(lifetime, timedelta) or lifetime <= timedelta(0):
-        raise ValueError("positive official pricing lifetime required")
+    if not isinstance(lifetime, timedelta) or not timedelta(0) < lifetime <= MAX_PRICING_EVIDENCE_AGE:
+        raise ValueError("official pricing lifetime outside bounded policy")
     for url in (_PRICE_EN, _PRICE_CN):
         try:
             page = fetch(url)
