@@ -118,11 +118,36 @@ class DeepSeekAdmissionTests(unittest.TestCase):
         self.assertIsNone(gw.admission(event(actor="kinoko34077"), "attacker"))
 
     def test_no_key_status_reports_no_api_call(self):
-        with patch.dict(os.environ, {"DEEPSEEK_ENABLED":"false"}),patch.object(gw,"request_json") as remote,patch.object(gw,"offpeak_allowed",return_value=False):
+        from kinotch_time_policy.deepseek_pricing import DeepSeekPricingDecision
+        decision = DeepSeekPricingDecision(False, "deepseek_peak_pricing_blocked",
+            datetime(2026,11,2,4,tzinfo=timezone.utc), None, None,
+            datetime(2026,11,3,tzinfo=timezone.utc))
+        with patch.dict(os.environ, {"DEEPSEEK_ENABLED":"false"}), \
+             patch.object(gw,"request_json") as remote, \
+             patch.object(gw._TIME_POLICY,"evaluate_start",return_value=decision) as evaluate:
             answer=gw.run(event(), "kinoko34077", "fake-github", "")
             self.assertIn("OFF", answer)
             self.assertIn("PEAK",answer)
             self.assertIn("未登録",answer)
+            self.assertIn("deepseek_peak_pricing_blocked",answer)
+            self.assertIn("2026-11-02T04:00:00+00:00",answer)
+            evaluate.assert_called_once_with()
+            remote.assert_not_called()
+
+    def test_present_key_status_is_nonbillable_and_does_not_expose_key(self):
+        from kinotch_time_policy.deepseek_pricing import DeepSeekPricingDecision
+        decision = DeepSeekPricingDecision(False, "deepseek_pricing_calendar_unavailable",
+                                          None, None, None, None)
+        with patch.dict(os.environ, {"DEEPSEEK_ENABLED":"true"}), \
+             patch.object(gw,"request_json") as remote, \
+             patch.object(gw._TIME_POLICY,"evaluate_start",return_value=decision):
+            answer = gw.run(event(), "kinoko34077", "fake-github", "fixture-secret")
+            self.assertIn("登録検出",answer)
+            self.assertIn("有効性未検証",answer)
+            self.assertIn("deepseek_pricing_calendar_unavailable",answer)
+            self.assertIn("不明",answer)
+            self.assertNotIn("fixture-secret",answer)
+            self.assertIn("未呼出し",answer)
             remote.assert_not_called()
 
     def test_no_model_call_without_enabled_gate(self):

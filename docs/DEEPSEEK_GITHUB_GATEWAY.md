@@ -14,7 +14,7 @@ This gateway invokes the DeepSeek API from **GitHub-hosted Actions**, never from
 
 Post a new single-line Issue comment:
 
-- `/deepseek status`: reports whether the secret is present, whether the switch is ON, and whether this instant is off-peak. **Does not call DeepSeek**.
+- `/deepseek status`: reports secret presence (not validity), ON/OFF, current timing decision, reason code, next candidate UTC instant and pricing-evidence expiry. **Does not call the DeepSeek model API**. Public pricing/calendar retrieval is credential-free. A timing candidate requires reevaluation; status is not spending authority.
 - `/deepseek ask 日本語で短い質問`: sends one bounded prompt, posts the response as a comment.
 - `/deepseek cancel 1234567890`: cancels an unstarted queued request using its original GitHub comment ID. The queue receipt includes the exact command. An API request already started cannot be withdrawn.
 - `/deepseek review kinoko34077/execution-coordinator#163`: retrieves a **public** same-owner PR and a bounded patch, pins its head SHA, obtains an advisory review, checks that the PR head is still current, then posts the result in Issue #162. This is **not** a native GitHub Formal Review, required review approval, code change, CI result, or merge permission.
@@ -27,18 +27,18 @@ DeepSeek's [official API pricing](https://api-docs.deepseek.com/quick_start/pric
 
 - Monday–Friday **01:00–04:00 UTC** and **06:00–10:00 UTC**.
 - In Japan (UTC+9): Monday–Friday **10:00–13:00 JST** and **15:00–19:00 JST**.
-- Officially, Chinese public holidays are excluded; this initial gateway **conservatively blocks the same weekday hours even on Chinese public holidays**, rather than risk a false off-peak classification.
-- The gateway also blocks the **2 minutes before** each peak window starts (09:58–10:00 and 14:58–15:00 JST). Weekends are permitted throughout.
+- The shared `kinotch-time-policy` package excludes verified Chinese public holidays and weekends (including weekend makeup workdays). An unknown weekday holiday keeps ordinary weekday restrictions; unavailable or expired pricing evidence blocks new starts.
+- The user-approved provisional **15-minute start cutoff** makes the actual new-start restriction **09:45–13:00 / 14:45–19:00 JST**, half-open, on ordinary weekdays. It is not a guarantee that an already-started request completes or is billed before peak. See [the queue specification](DEEPSEEK_QUEUE_SPEC.md).
 - The UTC gate is checked before processing and immediately before model HTTP. During peak/pre-peak, an authenticated request is **queued by default** and a GitHub Actions schedule tries again every 15 minutes. Scheduler delivery can be delayed/skipped; it does not guarantee exact start time. `DEEPSEEK_ENABLED=false` retains existing queued requests while rejecting new ones; turning it ON resumes future scheduled runs. Requests are also rejected if the API key is not yet configured.
 
 ## Technical and privacy boundaries
 
 - Workflow: `.github/workflows/deepseek-transport-preflight.yml` (GitHub UI name: `DeepSeek GitHub Issue gateway`), must exist on `main` to receive issue_comment events.
-- Implementation: `scripts/deepseek_issue_gateway.py`; Python standard library, `https://api.deepseek.com/chat/completions`, `deepseek-flash` and non-thinking mode (`reasoning_effort=none`). No third-party packages or local checkout.
+- Implementation: `scripts/deepseek_queue.py` and `scripts/deepseek_issue_gateway.py`; Python standard library, shared policy from the same GitHub checkout, `https://api.deepseek.com/chat/completions`, `deepseek-flash` and non-thinking mode (`reasoning_effort=none`). No third-party package installation or local PC checkout. Current [official Chat Completions contract](https://api-docs.deepseek.com/api/create-chat-completion/) supports this model and parameter.
 - User questions and returned model text appear in the repository's **public Issue**. Do not submit secrets, private repository data, or unpublished sensitive documents. Review mode refuses private repositories and oversized/non-text diffs.
 - Keys are supplied only through Actions secrets; error bodies, keys and raw prompts are not written to Actions logs. Credential-bearing redirects are refused.
 - Server-side DeepSeek usage is metered against the user's configured provider account; this gateway cannot prove account-level prepayment/overage settings. Daily cap and ON/OFF prevent accidental scheduled or replay usage.
-- The first live model call requires the user to register the secret; before that, `/deepseek status` is an uncharged end-to-end transport test.
+- Before registering the key, check `/deepseek status` and ensure there are no unwanted pending requests. Registration alone does not submit a new command, but an existing unexpired queued command can be drained by the existing schedule when ON and allowed. No separate install, deployment or local PC configuration is required for this GitHub gateway. After registration, `/deepseek status` remains nonbillable; the first actual model request must be separately authorized by the owner. The dev_agent's own Provider qualification and budget gates are not changed by registering this repository secret.
 - The queue stores request ID and a SHA-256 digest of its contents; edited queued requests are refused. Pending requests expire after **72 hours**; expired requests are marked terminal without a model call. Cancel via `/deepseek cancel <original-comment-id>` before execution starts. No automatic retries after uncertain provider execution; subsequent submissions need a new owner comment. The queue fails closed if the Issue history exceeds the bounded paging limit.
 
 ## Evidence and verification
