@@ -1,17 +1,18 @@
 """Review-only bundle generation; no real network or source mutation."""
 import ast
 from copy import deepcopy
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import io
 from contextlib import redirect_stdout, redirect_stderr
 import unittest
 from unittest.mock import patch
 
 from test_shared_refresh_candidate import fixture_page
+from test_shared_holiday_sources import TEXT
 from kinotch_time_policy import bundled
 from kinotch_time_policy.bundle_candidate import _render, prepare_bundle_candidate, main
 from kinotch_time_policy.refresh_candidate import collect_refresh_candidate
-from kinotch_time_policy.official import CN_NOTICE_LOCATORS, OfficialPage, _PRICE_EN, _PRICE_CN
+from kinotch_time_policy.official import CN_NOTICE_LOCATORS, NoticeLocator, OfficialPage, _PRICE_EN, _PRICE_CN
 from kinotch_time_policy.evidence import _attach
 
 
@@ -41,7 +42,7 @@ class BundleCandidateTests(unittest.TestCase):
             self.assertEqual(len(node.targets), 1)
             self.assertIsInstance(node.targets[0], ast.Name)
             values[node.targets[0].id] = ast.literal_eval(node.value)
-        self.assertEqual(set(values), {"_ANNUAL", "_PRICE_OBSERVED", "_PRICE_PAGE_SHA256", "_PRICE_SOURCE_URL"})
+        self.assertEqual(set(values), {"_NOTICE_LOCATORS", "_ANNUAL", "_PRICE_OBSERVED", "_PRICE_PAGE_SHA256", "_PRICE_SOURCE_URL"})
         return values
 
     def test_deterministic_data_only_proposal_retains_observation_and_mirror(self):
@@ -56,7 +57,7 @@ class BundleCandidateTests(unittest.TestCase):
         # Explicit test-only injection represents a reviewed immutable update;
         # rendering alone must not change the installed bundle.
         self.assertNotEqual(bundled._ANNUAL, data["_ANNUAL"])
-        with patch.multiple(bundled, **data):
+        with patch.multiple(bundled, **{k: v for k, v in data.items() if k != "_NOTICE_LOCATORS"}):
             for item in report["annual"]:
                 snap = bundled.bundled_notice(item["year"], at=self.AT,
                                               lifetime=timedelta(days=7))
@@ -141,7 +142,7 @@ class BundleCandidateTests(unittest.TestCase):
         data = self.literals(_render(report, now=self.AT))
         self.assertEqual(data["_PRICE_SOURCE_URL"], _PRICE_CN)
         self.assertEqual(data["_PRICE_PAGE_SHA256"], "c"*64)
-        with patch.multiple(bundled, **data):
+        with patch.multiple(bundled, **{k: v for k, v in data.items() if k != "_NOTICE_LOCATORS"}):
             price = bundled.bundled_pricing(at=self.AT, lifetime=timedelta(days=1))
             self.assertTrue(price.source_verified)
             self.assertEqual(price.source_url, _PRICE_CN)
@@ -157,3 +158,47 @@ class BundleCandidateTests(unittest.TestCase):
                    "kinotch_time_policy.bundle_candidate._PRICE_PAGE_SHA256", "c"*64):
             with self.assertRaisesRegex(ValueError, "regressed or conflicts"):
                 _render(report, now=self.AT)
+
+
+    def test_discovered_future_year_roundtrip_without_hand_editing_locator(self):
+        # Synthetic publication for an as-yet unpublished year, not live evidence.
+        at = datetime(2027, 12, 4, 12, tzinfo=timezone.utc)
+        url = "https://www.gov.cn/zhengce/zhengceku/202711/content_7999999.htm"
+        row = {"title": "国务院办公厅关于2028年部分节假日安排的通知",
+               "url": url, "puborg": "国务院办公厅",
+               "pcode": "国办发明电〔2027〕11号", "pubtimeStr": "2027.11.05"}
+        body = (TEXT[2027].replace("2027年部分", "2028年部分")
+                .replace("〔2026〕10号", "〔2027〕11号") + "2027年11月5日")
+        def fetch(target):
+            if target == url:
+                page = OfficialPage(url, body, at, "b"*64)
+                return _attach(page, "official-page", page._evidence_key())
+            return fixture_page(target, at)
+        def search(query, *, now):
+            return [row] if query == row["title"] else []
+        with patch("kinotch_time_policy.official._search_government_rows", side_effect=search):
+            report = collect_refresh_candidate(now=lambda: at, fetch=fetch,
+                                                include_corrections=True)
+            data = self.literals(prepare_bundle_candidate(now=lambda: at, fetch=fetch))
+        self.assertEqual([r[0] for r in data["_ANNUAL"]], [2027, 2028])
+        self.assertEqual([r[0] for r in data["_NOTICE_LOCATORS"]], [2026, 2027, 2028])
+        self.assertNotIn(2028, CN_NOTICE_LOCATORS)
+        # Simulate installing the reviewed data, without changing the source tree.
+        installed = {y: NoticeLocator(y, u, n, date.fromisoformat(p))
+                     for y, u, n, p in data["_NOTICE_LOCATORS"]}
+        with patch("kinotch_time_policy.official.CN_NOTICE_LOCATORS", installed), patch.multiple(
+                bundled, **{k: v for k, v in data.items() if k != "_NOTICE_LOCATORS"}):
+            snap = bundled.bundled_notice(2028, at=at, lifetime=timedelta(days=7))
+            self.assertTrue(snap.source_verified)
+            self.assertEqual(snap.revision, report["annual"][1]["revision"])
+            self.assertEqual(snap.source_url, url)
+            self.assertIsNone(bundled.bundled_notice(2028, at=snap.expires_at,
+                                                    lifetime=timedelta(days=7)))
+        for key, value in (("source_url", "https://example.invalid/"),
+                           ("retrieved_url", CN_NOTICE_LOCATORS[2027].url),
+                           ("notice_id", "国办发明电〔2026〕11号"),
+                           ("published_on", "2028-11-05")):
+            changed = deepcopy(report)
+            changed["annual"][1][key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                _render(changed, now=at)
