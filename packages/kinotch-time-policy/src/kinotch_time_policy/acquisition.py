@@ -94,7 +94,8 @@ def build_china_calendar(
     """
     # Delayed import avoids a cycle with official's shared HTTP handler.
     from .official import (CN_NOTICE_LOCATORS, MAX_HOLIDAY_EVIDENCE_AGE,
-                           OfficialNoticeUnavailable, load_official_notice, load_discovered_notice)
+                           OfficialNoticeUnavailable, load_official_notice, load_discovered_notice,
+                           _CN_NOTICE_MIRRORS)
     from .bundled import bundled_notice, _bundled_baseline
 
     if (not isinstance(notice_lifetime, timedelta)
@@ -174,6 +175,12 @@ def build_china_calendar(
             # outage. Do not pick a second source merely because it agrees.
             if holidays != baseline.holidays or makeup != baseline.makeup_workdays:
                 return None
+            if parse is parse_holiday_cn:
+                # A new document referenced by this source may be an
+                # amendment. Do not silently treat it as the old notice.
+                known = (baseline.source_url, *_CN_NOTICE_MIRRORS.get(year, ()))
+                if any(paper not in known for paper in payload["papers"]):
+                    return None
             snap = HolidaySnapshot.from_verified_notice({
                 "region": "CN", "year": year, "complete": True,
                 "source_url": baseline.source_url, "notice_id": baseline.notice_id,
