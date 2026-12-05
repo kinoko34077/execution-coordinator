@@ -1,5 +1,11 @@
 # Current State
 
+## 2026-12-06 DeepSeek GitHub gateway — 実接続・条件付き利用受入
+
+- [#162](https://github.com/kinoko34077/execution-coordinator/issues/162) は利用者によるSecret登録、[status検出](https://github.com/kinoko34077/execution-coordinator/issues/162#issuecomment-7441743667)、[実API疎通](https://github.com/kinoko34077/execution-coordinator/issues/162#issuecomment-7441751928)（OK、60 input / 1 output tokens）を受入。実請求額・残高・将来の稼働可用性は未確認。再試験は不要。
+- 現行許可は同Issueのオフピーク開始限定・低価格モデル `deepseek-flash` 固定、非思考、上位fallback禁止。15分開始停止は課金完了保証でない。モデル単価順位は時間判定の自動検証対象外、価格順位不明時は公式再確認まで利用保留。操作と復旧は [`docs/DEEPSEEK_GITHUB_GATEWAY.md`](../../docs/DEEPSEEK_GITHUB_GATEWAY.md)。
+- [#266](https://github.com/kinoko34077/execution-coordinator/pull/266) merged `5a2b2da144441e9cec109c85c42cf2f2bdbe964e`、Verify47544448945 / post-main47544624300 SUCCESS、独立Review指摘なし。DA #208 post-main47532761367/47532761358 SUCCESS。DA自身の有料接続・資格・GateとController `PAID_PROVIDER_ADMISSION: denied` は不変。
+
 ## 2026-12-05 共通休日・DeepSeek料金パッケージ — 両経路のソース統合
 
 - EC [PR #255](https://github.com/kinoko34077/execution-coordinator/pull/255) と dev_agent [PR #202](https://github.com/kinoko34077/dev_agent/pull/202) はmain統合・両post-main CI成功。共通 `DeepSeekTimePolicy.evaluate_start()` に旧判定を集約。通常平日JST 09:45–13:00 / 14:45–19:00 新規開始禁止。土日・確認済み中国祝日は終日オフピーク。既存厳密入口は別用途に保持。15分は完了保証ではない。
@@ -13,9 +19,9 @@
 - 公式年別休日・料金情報、ローカル日分類、取得失敗時の切替と再取得抑制、有限全区間の料金判定を共有。利用方法は package README。既存Gateway/queue/Operationの実行経路はまだ未接続。新規課金、権限、credential、deploy、schedule変更なし。
 - devflow #1276 M4の全体運用受入と #1281 展開は未完。プロセス間の保護証拠供給、公式訂正・未知年の発見、上流の実行区間保証は別途確定する。ソース統合を実稼働・実課金の受入と混同しない。
 
-## 2026-11-15 current paid-Provider policy vs. implemented gate
+## 2026-11-15 paid-Provider policy vs. implemented gate (standing general rule; #162 exception above)
 
-- **Current policy:** the blanket prohibition on fee-bearing AI/API Provider launches was lifted on 2026-11-13 ([devflow #541](https://github.com/kinoko34077/devflow/issues/541), [Control #107](https://github.com/kinoko34077/devflow/issues/107)). Each fee-bearing launch now requires a direct, individual, explicit human approval that specifies the target Provider/model, the executed Task and its scope, the billed authentication path, the cost ceiling/end condition, and the security gate. Free investigation, CI, existing-API use and offline implementation may continue.
+- **Current policy:** the blanket prohibition on fee-bearing AI/API Provider launches was lifted on 2026-11-13 ([devflow #541](https://github.com/kinoko34077/devflow/issues/541), [Control #107](https://github.com/kinoko34077/devflow/issues/107)). Except for the bounded owner-authorized DeepSeek Issue gateway described above, each fee-bearing launch requires a direct, individual, explicit human approval that specifies the target Provider/model, the executed Task and its scope, the billed authentication path, the cost ceiling/end condition, and the security gate. Free investigation, CI, existing-API use and offline implementation may continue.
 - **Current implemented gate:** `.github/workflows/controller-auto-launch.yml` still sets `PAID_PROVIDER_ADMISSION: denied`; this setting gates Controller-driven offer preparation, Claim and Provider launch (scheduled/manual Controller); it does not govern ordinary manually initiated chat `/pickup`. The policy change does not enable Controller launch, Claim, or supply. Changing it needs separate explicit authority, a code revision and review.
 - **Evidence limits ([#87](https://github.com/kinoko34077/execution-coordinator/issues/87)):** the local Claude Code Sonnet 5.5/medium one-turn CLI proof is not Controller, Claim or scheduled E2E. The GitHub WIF Messages API route remained `400 / CREDIT_BALANCE` and Provider E2E is not accepted.
 - The 2026-10-22 section below is historical as of that date.
