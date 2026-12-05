@@ -181,6 +181,7 @@ def _load_notice(locator, *, lifetime, fetch, now, urls, on_accepted=None, lates
     last_error = None
     ambiguous = False
     for url in urls:
+        identified = False
         try:
             page = fetch(url)
             if page.url != url or not page.source_verified:
@@ -191,8 +192,10 @@ def _load_notice(locator, *, lifetime, fetch, now, urls, on_accepted=None, lates
                 raise ValueError("official notice observation future-dated")
             if at >= observed + lifetime:
                 raise OSError("official notice observation expired")
+            article = _article(page, locator)
+            identified = True
             snapshot = parse_verified_government_notice(
-                _article(page, locator), year=locator.year, source_url=locator.url,
+                article, year=locator.year, source_url=locator.url,
                 notice_id=locator.notice_id, published_on=locator.published_on,
                 observed_at=observed, expires_at=observed + lifetime)
             if url != locator.url and latest_revision is not None and snapshot.revision != latest_revision:
@@ -214,7 +217,10 @@ def _load_notice(locator, *, lifetime, fetch, now, urls, on_accepted=None, lates
             last_error = error
         except (ValueError, TypeError, AttributeError, OverflowError) as error:
             last_error = error
-            ambiguous = True
+            # Failed transport, malformed HTML or missing identity is a
+            # failed source. Only a recognized notice with an unsupported
+            # schedule or conflicting revision blocks API corroboration.
+            ambiguous = ambiguous or identified
     failure = ValueError if ambiguous else OfficialNoticeUnavailable
     raise failure("no verified official annual notice available") from last_error
 
