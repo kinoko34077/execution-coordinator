@@ -212,8 +212,8 @@ def build_china_calendar(
             if candidate >= published:
                 correction_floor[year] = max(candidate, correction_floor.get(year, candidate))
 
-    def replacement(year: int) -> HolidaySnapshot | None:
-        return load_replacement_notice(year, published_after=correction_floor[year],
+    def replacement(year: int, published: date) -> HolidaySnapshot | None:
+        return load_replacement_notice(year, published_after=max(published, correction_floor.get(year, published)),
                                        lifetime=notice_lifetime, now=clock)
 
     def official(year: int) -> HolidaySnapshot | None:
@@ -235,18 +235,28 @@ def build_china_calendar(
                     snap = load_official_notice(loc, lifetime=notice_lifetime, now=clock, **options)
                 except OfficialNoticeUnavailable:
                     note_corrections(year, latest.published_on if latest is not None else loc.published_on)
-                    snap = replacement(year) if year in correction_floor else (
+                    needs_replacement = (year in correction_floor or year in unresolved_official
+                                         or (latest is not None and latest.published_on > loc.published_on))
+                    snap = replacement(year, loc.published_on) if needs_replacement else (
                         corroborate(year) if fetch is fetch_public_json else None)
                     return accept(year, snap)
                 except ValueError:
-                    # A later outage cannot reopen the old API/mirror path.
+                    # Conflicting recognized content blocks mirrors/API, not
+                    # independently verified later complete central notices.
                     unresolved_official.add(year)
-                    return None
+                    note_corrections(year, latest.published_on if latest is not None else loc.published_on)
+                    return accept(year, replacement(year, loc.published_on))
             if type(snap) is HolidaySnapshot and snap.source_verified:
                 note_corrections(year, snap.published_on)
             if year in correction_floor and (type(snap) is not HolidaySnapshot
                                               or not after_correction(year, snap.published_on)):
-                snap = replacement(year)
+                snap = replacement(year, loc.published_on if loc is not None else correction_floor[year])
+            elif (loc is not None and latest is not None
+                  and latest.published_on > loc.published_on
+                  and (type(snap) is not HolidaySnapshot or snap.published_on < latest.published_on)):
+                # Re-observe a previously accepted later document on expiry,
+                # even if it was discovered without a separately titled correction.
+                snap = replacement(year, loc.published_on)
         return accept(year, snap)
 
     def accept(year: int, snap: HolidaySnapshot | None) -> HolidaySnapshot | None:

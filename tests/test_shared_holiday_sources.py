@@ -716,6 +716,9 @@ class IndependentAPIFallbackTests(unittest.TestCase):
                         return_value={"status": "INCOMPLETE", "candidates": []})
         scanner.start()
         self.addCleanup(scanner.stop)
+        replacement = patch("kinotch_time_policy.official.load_replacement_notice", return_value=None)
+        replacement.start()
+        self.addCleanup(replacement.stop)
 
     # Use the reviewed date sets, but synthetic observation/transport only.
     AT = datetime(2026, 12, 20, 12, tzinfo=timezone.utc)
@@ -883,6 +886,45 @@ class IndependentAPIFallbackTests(unittest.TestCase):
             self.assertIs(cal.lookup(day, at=clock[0]).kind, DayKind.HOLIDAY)
             api.assert_not_called()
 
+    def test_conflicting_primary_can_recover_through_later_complete_notice(self):
+        from kinotch_time_policy.official import OfficialNoticeUnavailable
+        clock = [self.AT]
+        day = date(2026, 10, 1)
+        updated = dict(DATA[0], source_url="https://www.gov.cn/zhengce/zhengceku/202612/content_7999999.htm",
+                       notice_id="国办发明电〔2026〕11号", published_on="2026-12-19",
+                       holidays=[d for d in DATA[0]["holidays"] if d != day.isoformat()])
+        def revised(*args, **kwargs):
+            self.assertEqual(kwargs["published_after"], CN_NOTICE_LOCATORS[2026].published_on)
+            return snapshot(updated, observed_at=clock[0],
+                            expires_at=clock[0]+timedelta(days=1))
+        for recover_immediately in (True, False):
+            with self.subTest(recover_immediately=recover_immediately):
+                clock[0] = self.AT
+                with patch("kinotch_time_policy.official.load_official_notice",
+                           side_effect=ValueError("recognized unresolved official content")) as source, patch(
+                        "kinotch_time_policy.official.load_replacement_notice",
+                        side_effect=revised if recover_immediately else None,
+                        return_value=None) as replacement, patch(
+                        "kinotch_time_policy.acquisition._read_public_json") as api:
+                    cal = build_china_calendar(now=lambda: clock[0])
+                    if not recover_immediately:
+                        self.assertFalse(cal.refresh(2026))
+                        self.assertIs(cal.lookup(day, at=clock[0]).kind, DayKind.UNKNOWN)
+                        replacement.side_effect = revised
+                        clock[0] += timedelta(minutes=5)
+                        source.side_effect = OfficialNoticeUnavailable("outage")
+                    self.assertTrue(cal.refresh(2026))
+                    self.assertIs(cal.lookup(day, at=clock[0]).kind, DayKind.WORKDAY)
+                    api.assert_not_called()
+                    # Later expiry cannot revive the original notice.
+                    clock[0] += timedelta(days=1)
+                    source.side_effect = None
+                    source.return_value = snapshot(DATA[0], observed_at=clock[0],
+                                                   expires_at=clock[0]+timedelta(days=1))
+                    self.assertTrue(cal.refresh(2026))
+                    self.assertIs(cal.lookup(day, at=clock[0]).kind, DayKind.WORKDAY)
+                    api.assert_not_called()
+
     def test_recognized_invalid_primary_not_masked_by_valid_old_mirror(self):
         from kinotch_time_policy.official import OfficialNoticeUnavailable
         loc = CN_NOTICE_LOCATORS[2026]
@@ -1000,6 +1042,16 @@ class AnnualCorrectionRefreshTests(unittest.TestCase):
             for _ in range(10):
                 self.assertTrue(cal.refresh(2026))
             self.assertEqual(scan.call_count, 3)
+
+    def test_same_day_correction_does_not_infer_publication_order(self):
+        with patch("kinotch_time_policy.official.load_official_notice", return_value=snapshot()), patch(
+                "kinotch_time_policy.official.scan_holiday_corrections",
+                return_value={"candidates": [{"published_on": snapshot().published_on.isoformat()}]}), patch(
+                "kinotch_time_policy.official.load_replacement_notice", return_value=snapshot()) as replacement:
+            cal = build_china_calendar(now=lambda: self.AT)
+            self.assertFalse(cal.refresh(2026))
+            replacement.assert_called_once()
+            self.assertIs(cal.lookup(date(2026, 10, 1), at=self.AT).kind, DayKind.UNKNOWN)
 
     def test_incomplete_search_without_known_correction_keeps_verified_notice(self):
         with patch("kinotch_time_policy.official.load_official_notice", return_value=snapshot()), patch(
