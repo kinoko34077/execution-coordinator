@@ -1,6 +1,12 @@
 # Current State
 
-## 2026-12-04 共通休日・DeepSeek料金パッケージ — ソース単体受入
+## 2026-12-05 共通休日・DeepSeek料金パッケージ — 両経路のソース統合
+
+- EC [PR #255](https://github.com/kinoko34077/execution-coordinator/pull/255) と dev_agent [PR #202](https://github.com/kinoko34077/dev_agent/pull/202) はmain統合・両post-main CI成功。共通 `DeepSeekTimePolicy.evaluate_start()` に旧判定を集約。通常平日JST 09:45–13:00 / 14:45–19:00 新規開始禁止。土日・確認済み中国祝日は終日オフピーク。既存厳密入口は別用途に保持。15分は完了保証ではない。
+- [PR #256](https://github.com/kinoko34077/execution-coordinator/pull/256) で固定公式別host fallbackを統合。Verify 47501963857 SUCCESS。dev_agent [PR #203](https://github.com/kinoko34077/dev_agent/pull/203) は同共通版へpin更新・PR CI成功・main統合済み。
+- 直接公式取得と有効データ再利用は成立。期限切れ後に全公式取得が不能なら休日免除は保守的に拒否。別題訂正の自動採用、真正なプロセス間配布は未完。実稼働配置、実課金、認証・権限・Gate・scheduleは別。進捗は #235 / devflow #1276 / #1281。
+
+## 2026-12-04 共通休日・DeepSeek料金パッケージ — ソース単体受入（当時の履歴）
 
 - [#235](https://github.com/kinoko34077/execution-coordinator/issues/235) / [PR #236](https://github.com/kinoko34077/execution-coordinator/pull/236) を main `376222dc965cc5869209a5fb39c80551f5942896` へ統合。`packages/kinotch-time-policy` は Python 3.10+ の独立パッケージ。PR Verify 47306354970（599全体／34共有試験・wheel）、post-main Verify 47306881938 成功。正式Review 6186553704、独立差分Review阻害なし。
 - 公式年別休日・料金情報、ローカル日分類、取得失敗時の切替と再取得抑制、有限全区間の料金判定を共有。利用方法は package README。既存Gateway/queue/Operationの実行経路はまだ未接続。新規課金、権限、credential、deploy、schedule変更なし。
