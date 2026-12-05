@@ -21,6 +21,9 @@ MAX_INPUT = 5000
 MAX_OUTPUT = 10500
 MAX_RESPONSE = 128000
 DAILY_LIMIT_DEFAULT = 20
+COMMENT_HISTORY_LIMIT = 1000
+COMMENT_READ_LIMIT = 100
+COMMENT_PAGE_SIZES = (20, 10, 5, 1)
 # Use the same immutable checkout as this script, without a network install.
 # The independently installable package also serves the dev_agent consumer.
 _POLICY_SOURCE = str(Path(__file__).resolve().parents[1] / "packages/kinotch-time-policy/src")
@@ -33,6 +36,10 @@ _TIME_POLICY = DeepSeekTimePolicy()
 
 class Refused(Exception):
     """A request failed a checked admission or bounded response invariant."""
+
+
+class ResponseTooLarge(Refused):
+    """A read exceeded the per-response byte limit; only safe GETs may split."""
 
 
 class _NoCrossOriginRedirect(urllib.request.HTTPRedirectHandler):
@@ -79,7 +86,7 @@ def request_json(url: str, *, token: str = "", data: dict | None = None) -> dict
         ) as resp:
             raw = resp.read(MAX_RESPONSE + 1)
         if len(raw) > MAX_RESPONSE:
-            raise Refused("remote response too large")
+            raise ResponseTooLarge("remote response too large")
         return json.loads(raw)
     except urllib.error.HTTPError as exc:
         # Never expose body, headers or a credential-bearing endpoint.
@@ -126,11 +133,50 @@ def admission(event: dict, actor: str) -> tuple[str, str] | None:
     return mode, arg
 
 
+def read_comment_history(gh_token: str, *, since: str | None = None) -> list[dict]:
+    """Read the fixed Issue with complete, bounded GET pagination.
+
+    On a byte-limit refusal, shrink the page at the same offset. Each
+    smaller size divides the preceding size, so no row is skipped.
+    A partial, duplicate, oversized singleton or exhausted read is refused.
+    The HTTP byte limit, total row limit and write retry policy are unchanged.
+    """
+    url = f"{HUB}/repos/{OWNER}/execution-coordinator/issues/{ISSUE_NUMBER}/comments"
+    rows: list[dict] = []
+    seen: set[int] = set()
+    size_index = 0
+    for _ in range(COMMENT_READ_LIMIT):
+        size = COMMENT_PAGE_SIZES[size_index]
+        page = len(rows) // size + 1
+        suffix = f"&since={since}" if since else ""
+        try:
+            batch = request_json(f"{url}?per_page={size}&page={page}{suffix}", token=gh_token)
+        except ResponseTooLarge:
+            if size_index == len(COMMENT_PAGE_SIZES) - 1:
+                raise
+            size_index += 1
+            continue
+        if not isinstance(batch, list) or len(batch) > size:
+            raise Refused("invalid comment history page")
+        for row in batch:
+            if not isinstance(row, dict) or type(row.get("id")) is not int or row["id"] <= 0:
+                raise Refused("invalid comment history row")
+            if row["id"] in seen:
+                raise Refused("duplicate comment history row; incomplete paging")
+            seen.add(row["id"])
+        rows.extend(batch)
+        if len(rows) >= COMMENT_HISTORY_LIMIT:
+            raise Refused("comment history requires paging beyond configured limit")
+        if len(batch) < size:
+            return rows
+    raise Refused("comment history read budget exceeded")
+
+
 def admission_budget(gh_token: str, source_id: object) -> None:
     """Reject duplicate event delivery or an unexpected burst of one-off calls.
 
     This is an optional guard over ordinary issue comments, not a credit ledger.
-    If the response is paginated or untrusted, fail closed.
+    If complete, bounded history cannot be established, fail closed.
     """
     try:
         limit = int(os.environ.get("DEEPSEEK_DAILY_LIMIT", str(DAILY_LIMIT_DEFAULT)))
@@ -140,12 +186,7 @@ def admission_budget(gh_token: str, source_id: object) -> None:
         raise Refused("daily limit out of range")
     today = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
     since = today.strftime("%Y-%m-%dT%H:%M:%SZ")
-    history = request_json(
-        f"{HUB}/repos/{OWNER}/execution-coordinator/issues/{ISSUE_NUMBER}/comments"
-        f"?per_page=100&since={since}", token=gh_token
-    )
-    if not isinstance(history, list) or len(history) == 100:
-        raise Refused("comment history incomplete; not sending model request")
+    history = read_comment_history(gh_token, since=since)
     target = f"GitHub comment #{source_id}"
     used = 0
     for item in history:
