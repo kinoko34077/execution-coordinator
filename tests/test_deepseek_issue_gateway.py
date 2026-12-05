@@ -5,6 +5,10 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 from scripts import deepseek_issue_gateway as gw
+from kinotch_time_policy.calendar import HolidayCalendar
+from kinotch_time_policy.deepseek_pricing import DeepSeekPricingCalendar
+from kinotch_time_policy.evidence import _attach
+from kinotch_time_policy.runtime import DeepSeekTimePolicy
 
 
 def event(command="/deepseek status", actor="kinoko34077"):
@@ -17,27 +21,43 @@ def event(command="/deepseek status", actor="kinoko34077"):
 
 
 class DeepSeekPolicyTests(unittest.TestCase):
+    def check(self, instant):
+        # Test-only authoritative observation, no public or paid transport.
+        evidence = DeepSeekPricingCalendar(
+            "https://api-docs.deepseek.com/quick_start/pricing/",
+            instant-timedelta(days=1), instant+timedelta(days=1), holiday_terms_matched=True)
+        _attach(evidence, "pricing-terms", evidence._evidence_key())
+        class CurrentPrice:
+            def refresh(self):
+                return True
+            def current(self):
+                return evidence
+        policy = DeepSeekTimePolicy(now=lambda: instant, pricing=CurrentPrice(),
+                                    holidays=HolidayCalendar(now=lambda: instant))
+        with patch.object(gw, "_TIME_POLICY", policy):
+            return gw.offpeak_allowed()
+
     def clock(self, day, hour, minute=0):
         # 2026-11-02 is Monday in UTC.
         return datetime(2026, 11, 2 + day, hour, minute, tzinfo=timezone.utc)
 
     def test_peak_monday_utc(self):
-        for hour, minute in [(0,58),(1,0),(3,59),(5,58),(6,0),(9,59)]:
+        for hour, minute in [(0,45),(0,58),(1,0),(3,59),(5,45),(5,58),(6,0),(9,59)]:
             with self.subTest(hour=hour, minute=minute):
-                self.assertFalse(gw.offpeak_allowed(self.clock(0,hour,minute)))
+                self.assertFalse(self.check(self.clock(0,hour,minute)))
 
     def test_allowed_weekday_utc(self):
-        for hour, minute in [(0,57),(4,0),(5,57),(10,0),(23,59)]:
+        for hour, minute in [(0,44),(4,0),(5,44),(10,0),(23,59)]:
             with self.subTest(hour=hour,minute=minute):
-                self.assertTrue(gw.offpeak_allowed(self.clock(0,hour,minute)))
+                self.assertTrue(self.check(self.clock(0,hour,minute)))
 
     def test_offpeak_weekends(self):
-        self.assertTrue(gw.offpeak_allowed(self.clock(5,2)))
-        self.assertTrue(gw.offpeak_allowed(self.clock(6,7)))
+        self.assertTrue(self.check(self.clock(5,2)))
+        self.assertTrue(self.check(self.clock(6,7)))
 
     def test_utc_conversion(self):
-        self.assertFalse(gw.offpeak_allowed(self.clock(0,1).astimezone(timezone(timedelta(hours=9)))))
-        self.assertTrue(gw.offpeak_allowed(self.clock(0,10).astimezone(timezone(timedelta(hours=9)))))
+        self.assertFalse(self.check(self.clock(0,1).astimezone(timezone(timedelta(hours=9)))))
+        self.assertTrue(self.check(self.clock(0,10).astimezone(timezone(timedelta(hours=9)))))
 
     def test_enabled_flag_default_controls(self):
         self.assertTrue(gw.gate_enabled("true"))

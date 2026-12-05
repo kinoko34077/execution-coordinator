@@ -5,7 +5,8 @@ import json
 import os
 import re
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
+from pathlib import Path
 import urllib.error
 import urllib.request
 
@@ -20,10 +21,14 @@ MAX_INPUT = 5000
 MAX_OUTPUT = 10500
 MAX_RESPONSE = 128000
 DAILY_LIMIT_DEFAULT = 20
-# DeepSeek official peak windows (UTC), Mon-Fri. Holidays are blocked conservatively.
-# A 2-minute lead-in avoids entering an official peak window during a live request.
-PEAK_WINDOWS_UTC = ((60, 240), (360, 600))
-PEAK_LEAD_MINUTES = 2
+# Use the same immutable checkout as this script, without a network install.
+# The independently installable package also serves the dev_agent consumer.
+_POLICY_SOURCE = str(Path(__file__).resolve().parents[1] / "packages/kinotch-time-policy/src")
+if _POLICY_SOURCE not in sys.path:
+    sys.path.insert(0, _POLICY_SOURCE)
+from kinotch_time_policy.runtime import DeepSeekTimePolicy
+
+_TIME_POLICY = DeepSeekTimePolicy()
 
 
 class Refused(Exception):
@@ -40,21 +45,13 @@ class _NoCrossOriginRedirect(urllib.request.HTTPRedirectHandler):
 _HTTP = urllib.request.build_opener(_NoCrossOriginRedirect)
 
 
-def offpeak_allowed(now: datetime | None = None) -> bool:
-    """Only permit API starts outside DeepSeek's UTC weekday peak windows.
+def offpeak_allowed() -> bool:
+    """User-approved provisional start policy; no completion guarantee.
 
-    Conservatively block Chinese public holidays too (no holiday service dependency).
+    The shared policy owns holidays, pricing freshness and the 15-minute
+    cutoff. This is only a timing prerequisite, not paid-run authority.
     """
-    now = now or datetime.now(timezone.utc)
-    if now.tzinfo is None:
-        raise Refused("clock must be timezone-aware")
-    utc = now.astimezone(timezone.utc)
-    if utc.weekday() >= 5:
-        return True
-    minute = utc.hour * 60 + utc.minute
-    return all(not (start - PEAK_LEAD_MINUTES <= minute < stop)
-               for start, stop in PEAK_WINDOWS_UTC)
-
+    return _TIME_POLICY.evaluate_start().allowed
 
 def gate_enabled(value: str) -> bool:
     """Default ON after Secret registration; 'false' gives explicit owner kill switch."""
@@ -65,7 +62,7 @@ def policy_check(enabled: str) -> None:
     if not gate_enabled(enabled):
         raise Refused("DEEPSEEK_ENABLED is OFF; no model request")
     if not offpeak_allowed():
-        raise Refused("DeepSeek peak hours or pre-peak buffer; no model request")
+        raise Refused("DeepSeek timing blocked or evidence unavailable; no model request")
 
 
 def request_json(url: str, *, token: str = "", data: dict | None = None) -> dict | list:
@@ -277,7 +274,7 @@ def run(event: dict, actor: str, gh_token: str, ds_key: str) -> str | None:
         status = "登録検出" if ds_key else "未登録"
         enabled = gate_enabled(os.environ.get("DEEPSEEK_ENABLED", "true"))
         active = "ON" if enabled else "OFF"
-        period = "OFF-PEAK" if offpeak_allowed() else "PEAK / BLOCKED"
+        period = "OFF-PEAK (provisional start)" if offpeak_allowed() else "PEAK / BLOCKED (including unavailable evidence)"
         return f"### DeepSeek接続状況\n\n- Actions呼出し: 成功\n- `DEEPSEEK_API_KEY`: {status}\n- `DEEPSEEK_ENABLED`: {active}\n- 実行時間判定: {period} (UTC)\n- モデルAPI: 未呼出し（料金発生なし）\n- 対象: {marker}"
     if not gh_token:
         raise Refused("GITHUB_TOKEN missing")
