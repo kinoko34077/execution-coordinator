@@ -100,6 +100,25 @@ class QueueAdmissionTests(unittest.TestCase):
         self.assertEqual(model.call_count, 1)
         publisher.assert_called_once()
 
+    def test_length_partial_is_terminal_reference_and_never_replayed(self):
+        row = origin()
+        rows = [row, queued(row)]
+        err = q.gw.IncompleteModelOutput("length", {"completion_tokens":600}, "partial")
+        with patch.dict(os.environ, {"DEEPSEEK_ENABLED":"true"}), \
+             patch.object(q.gw, "offpeak_allowed", return_value=True), \
+             patch.object(q.gw, "admission_budget"), \
+             patch.object(q.gw, "deepseek_complete", side_effect=err) as model, \
+             patch.object(q.gw, "publish") as publisher:
+            reply = q.scheduled_once("t","k",rows)
+            self.assertIn("dsd:v1 id=101",reply)
+            self.assertIn("部分応答（未完了",reply)
+            self.assertIn("finish_reason=length",reply)
+            self.assertIn("completion_tokens",reply)
+            self.assertNotIn("### DeepSeek応答（参考情報）",reply)
+            self.assertIsNone(q.scheduled_once("t","k",rows + [bot(reply, source=801)]))
+            model.assert_called_once()
+            publisher.assert_called_once()
+
     def test_started_request_never_replayed(self):
         row = origin()
         rows = [row, queued(row), bot("### DeepSeek実行受付\n\nGitHub comment #101")]
