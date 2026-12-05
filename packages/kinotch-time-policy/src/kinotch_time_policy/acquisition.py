@@ -120,7 +120,9 @@ def build_china_calendar(
         # Ordinary off-peak and weekend pricing remain independent.
         correction_floor = {}
         reviewed_fences_valid = False
-    unresolved_official: set[int] = set()
+    # A known conflict is not a transport failure. Require verified central
+    # content before any later retry may revive the prior schedule.
+    unresolved_content: set[int] = set()
 
     def local_bundle(year: int) -> HolidaySnapshot | None:
         at = _utc(clock())
@@ -143,7 +145,7 @@ def build_china_calendar(
         return reviewed_fences_valid and (year not in correction_floor or published > correction_floor[year])
 
     def current_reference(year: int) -> VerifiedAnnualReference | None:
-        if year in unresolved_official:
+        if year in unresolved_content:
             return None
         at = _utc(clock())
         candidates = [ref for ref in prior_references(year)
@@ -175,7 +177,7 @@ def build_china_calendar(
         # A stale government observation is not renewed: require a new API
         # observation, and keep its actual provenance and shorter lifetime.
         baseline = _bundled_baseline(year, lifetime=notice_lifetime)
-        if (baseline is None or year in unresolved_official
+        if (baseline is None or year in unresolved_content
                 or not after_correction(year, baseline.published_on)):
             return None
         prior = prior_references(year)
@@ -194,12 +196,14 @@ def build_china_calendar(
             # A valid but different schedule may be a correction, not an
             # outage. Do not pick a second source merely because it agrees.
             if holidays != baseline.holidays or makeup != baseline.makeup_workdays:
+                unresolved_content.add(year)
                 return None
             if parse is parse_holiday_cn:
                 # A new document referenced by this source may be an
                 # amendment. Do not silently treat it as the old notice.
                 known = (baseline.source_url, *_CN_NOTICE_MIRRORS.get(year, ()))
                 if any(paper not in known for paper in payload["papers"]):
+                    unresolved_content.add(year)
                     return None
             snap = HolidaySnapshot.from_verified_notice({
                 "region": "CN", "year": year, "complete": True,
@@ -237,13 +241,13 @@ def build_china_calendar(
                 snap = load_discovered_notice(year, lifetime=notice_lifetime, now=clock)
             else:
                 options = {"latest_revision": latest.revision} if latest is not None else {}
-                if year in unresolved_official:
+                if year in unresolved_content:
                     options["require_primary"] = True
                 try:
                     snap = load_official_notice(loc, lifetime=notice_lifetime, now=clock, **options)
                 except OfficialNoticeUnavailable:
                     note_corrections(year, latest.published_on if latest is not None else loc.published_on)
-                    needs_replacement = (year in correction_floor or year in unresolved_official
+                    needs_replacement = (year in correction_floor or year in unresolved_content
                                          or (latest is not None and latest.published_on > loc.published_on))
                     snap = replacement(year, loc.published_on) if needs_replacement else (
                         corroborate(year) if fetch is fetch_public_json else None)
@@ -251,7 +255,7 @@ def build_china_calendar(
                 except ValueError:
                     # Conflicting recognized content blocks mirrors/API, not
                     # independently verified later complete central notices.
-                    unresolved_official.add(year)
+                    unresolved_content.add(year)
                     note_corrections(year, latest.published_on if latest is not None else loc.published_on)
                     return accept(year, replacement(year, loc.published_on))
             if type(snap) is HolidaySnapshot and snap.source_verified:
@@ -279,7 +283,7 @@ def build_china_calendar(
                     or (ref.observed_at == previous.observed_at and ref != previous)):
                 return None
         acquired[year] = ref
-        unresolved_official.discard(year)
+        unresolved_content.discard(year)
         return snap
 
     files = AnnualNoticeFiles(directory, current_reference) if directory is not None else None

@@ -778,6 +778,49 @@ class IndependentAPIFallbackTests(unittest.TestCase):
                 self.assertIs(result.kind, DayKind.UNKNOWN)
                 self.assertEqual(calls, expected)
 
+    def test_conflicting_external_content_remains_unresolved_until_central_recovery(self):
+        from kinotch_time_policy.official import OfficialNoticeUnavailable
+        day = date(2026, 10, 1)
+        for mode in ("conflict", "unknown_paper"):
+            with self.subTest(mode=mode):
+                clock = [self.AT]
+                calls = []
+                def read(url, *, now):
+                    calls.append(url)
+                    if mode == "unknown_paper" and url == self.TIMOR:
+                        raise OSError("first unavailable")
+                    payload = response(dict(DATA[0], source_url=CN_NOTICE_LOCATORS[2026].url),
+                                       url == self.TIMOR)
+                    if mode == "conflict":
+                        del payload["holiday"]["10-01"]
+                    else:
+                        payload["papers"].append("https://www.gov.cn/zhengce/content/202612/content_9999999.htm")
+                    return payload, clock[0]
+                with patch("kinotch_time_policy.official.load_official_notice",
+                           side_effect=OfficialNoticeUnavailable("outage")) as official, patch(
+                           "kinotch_time_policy.acquisition._read_public_json", side_effect=read) as api:
+                    cal = build_china_calendar(now=lambda: clock[0])
+                    self.assertFalse(cal.refresh(2026))
+                    self.assertIs(cal.lookup(day, at=clock[0]).kind, DayKind.UNKNOWN)
+                    initial_calls = len(calls)
+                    clock[0] += timedelta(minutes=5)
+                    api.side_effect = None
+                    api.return_value = (response(DATA[0], True), clock[0])
+                    # A matching old response on a later attempt cannot erase
+                    # a previously observed schedule or document contradiction.
+                    self.assertFalse(cal.refresh(2026))
+                    self.assertTrue(official.call_args.kwargs["require_primary"])
+                    self.assertEqual(api.call_count, initial_calls)
+                    self.assertIs(cal.lookup(day, at=clock[0]).kind, DayKind.UNKNOWN)
+                    clock[0] += timedelta(minutes=5)
+                    official.side_effect = None
+                    official.return_value = snapshot(DATA[0], observed_at=clock[0],
+                                                     expires_at=clock[0]+timedelta(days=1))
+                    self.assertTrue(cal.refresh(2026))
+                    self.assertTrue(official.call_args.kwargs["require_primary"])
+                    self.assertIs(cal.lookup(day, at=clock[0]).kind, DayKind.HOLIDAY)
+                    self.assertEqual(api.call_count, initial_calls)
+
     def test_official_ambiguity_and_known_changed_revision_do_not_fall_back_to_old_dates(self):
         from kinotch_time_policy.official import OfficialNoticeUnavailable
         day = date(2026, 10, 1)
