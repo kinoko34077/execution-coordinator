@@ -716,13 +716,15 @@ class IndependentAPIFallbackTests(unittest.TestCase):
         calls = []
         def read(url, *, now):
             calls.append(url)
-            if mode in ("all_down", "second") and url == self.TIMOR:
+            if mode in ("all_down", "second", "unknown_paper") and url == self.TIMOR:
                 raise OSError("first source unavailable")
             if mode == "all_down":
                 raise OSError("second source unavailable")
-            payload = response(DATA[0], url == self.TIMOR)
+            payload = response(dict(DATA[0], source_url=CN_NOTICE_LOCATORS[2026].url), url == self.TIMOR)
             if mode == "conflict" and url == self.TIMOR:
                 del payload["holiday"]["10-01"]
+            if mode == "unknown_paper" and url == self.OTHER:
+                payload["papers"].append("https://www.gov.cn/zhengce/content/202612/content_9999999.htm")
             stamp = clock[0]-timedelta(days=2) if mode == "stale" else clock[0]
             return payload, stamp
         with patch("kinotch_time_policy.official.load_official_notice",
@@ -754,7 +756,7 @@ class IndependentAPIFallbackTests(unittest.TestCase):
     def test_outage_stale_or_conflicting_valid_data_is_not_permission(self):
         for mode, expected in (("all_down", [self.TIMOR, self.OTHER]),
                                ("stale", [self.TIMOR, self.OTHER]),
-                               ("conflict", [self.TIMOR])):
+                               ("conflict", [self.TIMOR]), ("unknown_paper", [self.TIMOR, self.OTHER])):
             with self.subTest(mode=mode):
                 ok, result, calls, _ = self.exercise(mode=mode)
                 self.assertFalse(ok)
@@ -809,3 +811,28 @@ class IndependentAPIFallbackTests(unittest.TestCase):
         with self.assertRaises(ValueError) as failure:
             load_official_notice(loc, lifetime=timedelta(days=7), fetch=unclear, now=lambda: self.AT)
         self.assertNotIsInstance(failure.exception, OfficialNoticeUnavailable)
+
+
+    def test_actual_start_policy_on_holiday_with_independent_api_or_all_outage(self):
+        from kinotch_time_policy.official import OfficialNoticeUnavailable
+        from kinotch_time_policy.runtime import DeepSeekTimePolicy
+        from test_shared_refresh_candidate import TERMS
+        at = datetime(2027, 1, 1, 2, tzinfo=timezone.utc)
+        for available in (True, False):
+            calls = []
+            def read(url, *, now):
+                calls.append(url)
+                if not available:
+                    raise OSError("all public sources down")
+                return response(DATA[1], True), at
+            def price_page(url):
+                page = OfficialPage(url, TERMS, at, "b"*64)
+                return _attach(page, "official-page", page._evidence_key())
+            with patch("kinotch_time_policy.official.load_official_notice",
+                       side_effect=OfficialNoticeUnavailable("official outage")), patch(
+                       "kinotch_time_policy.acquisition._read_public_json", side_effect=read):
+                policy = DeepSeekTimePolicy(now=lambda: at,
+                    pricing=PricingEvidenceCache(now=lambda: at, fetch=price_page),
+                    holidays=build_china_calendar(now=lambda: at))
+                self.assertEqual(policy.evaluate_start().allowed, available)
+                self.assertEqual(len(calls), 1 if available else 2)
