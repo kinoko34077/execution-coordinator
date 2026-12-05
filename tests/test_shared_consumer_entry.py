@@ -97,14 +97,15 @@ class ConsumerEntryTests(unittest.TestCase):
             files.assert_not_called()
 
     def test_real_queue_entry_with_shared_predicate_and_mock_transport(self):
-        # Representative integration seam: production remains unchanged.
-        # A test-only finite bound is not an upstream billing guarantee.
+        # Actual Gateway entry and queue; only evidence/HTTP are test fixtures.
         for instant, permitted, holiday_ok in (
             (at(2026, 10, 1, 2), True, True),
             (at(2026, 10, 10, 2), True, False),
             (at(2026, 12, 4, 2), False, True),
             (at(2026, 12, 4, 4), True, False),
-            (at(2026, 12, 4, 0, 58), False, True),
+            (at(2026, 12, 4, 0, 44, 59), True, True),
+            (at(2026, 12, 4, 0, 45), False, True),
+            (at(2026, 12, 4, 5, 45), False, True),
             (at(2026, 10, 1, 2), False, False),
         ):
             with self.subTest(instant=instant, allowed=permitted, holiday_ok=holiday_ok):
@@ -118,10 +119,8 @@ class ConsumerEntryTests(unittest.TestCase):
                     if url.startswith(q.gw.HUB):
                         return []
                     self.fail("unexpected transport URL")
-                def predicate(*args, **kwargs):
-                    return policy.evaluate(duration_seconds=60).allowed
                 with patch.dict(os.environ, {"DEEPSEEK_ENABLED": "true", "DEEPSEEK_DAILY_LIMIT": "20"}), \
-                     patch.object(q.gw, "offpeak_allowed", side_effect=predicate), \
+                     patch.object(q.gw, "_TIME_POLICY", policy), \
                      patch.object(q.gw, "request_json", side_effect=request), \
                      patch.object(q.gw, "publish") as reservation:
                     reply = q.scheduled_once("fake-github", "fake-key", [row, queued(row)])
@@ -176,3 +175,22 @@ class ConsumerEntryTests(unittest.TestCase):
             pricing=PricingEvidenceCache(now=lambda: clock[0], fetch=fetch),
             holidays=HolidayCalendar(now=lambda: clock[0]))
         self.assertFalse(policy.evaluate_start().allowed)
+
+    def test_gateway_final_recheck_after_reservation_crosses_cutoff(self):
+        cutoff = at(2026, 12, 4, 0, 45)
+        policy, _, clock = self.policy(cutoff-timedelta(seconds=1))
+        row = origin()
+        def reserve(*args, **kwargs):
+            clock[0] = cutoff
+        def request(url, **kwargs):
+            if url.startswith(q.gw.HUB):
+                return []
+            self.fail("paid model called after cutoff")
+        with patch.dict(os.environ, {"DEEPSEEK_ENABLED":"true", "DEEPSEEK_DAILY_LIMIT":"20"}), \
+             patch.object(q.gw, "_TIME_POLICY", policy), \
+             patch.object(q.gw, "request_json", side_effect=request), \
+             patch.object(q.gw, "publish", side_effect=reserve) as reservation:
+            reply = q.scheduled_once("fake-github", "fake-key", [row, queued(row)])
+        reservation.assert_called_once()
+        self.assertIn("DeepSeek実行失敗", reply)
+        self.assertIn("timing blocked", reply)
