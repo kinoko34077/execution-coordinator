@@ -274,8 +274,17 @@ def run(event: dict, actor: str, gh_token: str, ds_key: str) -> str | None:
         status = "登録検出" if ds_key else "未登録"
         enabled = gate_enabled(os.environ.get("DEEPSEEK_ENABLED", "true"))
         active = "ON" if enabled else "OFF"
-        period = "OFF-PEAK (provisional start)" if offpeak_allowed() else "PEAK / BLOCKED (including unavailable evidence)"
-        return f"### DeepSeek接続状況\n\n- Actions呼出し: 成功\n- `DEEPSEEK_API_KEY`: {status}\n- `DEEPSEEK_ENABLED`: {active}\n- 実行時間判定: {period} (UTC)\n- モデルAPI: 未呼出し（料金発生なし）\n- 対象: {marker}"
+        decision = _TIME_POLICY.evaluate_start()
+        period = "OFF-PEAK (provisional start)" if decision.allowed else "PEAK / BLOCKED (including unavailable evidence)"
+        next_safe = decision.next_safe_at.isoformat() if decision.next_safe_at else "不明"
+        expiry = decision.expires_at.isoformat() if decision.expires_at else "不明"
+        return (f"### DeepSeek接続状況\n\n- Actions呼出し: 成功\n"
+                f"- `DEEPSEEK_API_KEY`: {status}（登録有無のみ・有効性未検証）\n"
+                f"- `DEEPSEEK_ENABLED`: {active}\n- 実行時間判定: {period} (UTC)\n"
+                f"- 判定理由: `{decision.reason_code}`\n"
+                f"- 次回時刻候補 (UTC): {next_safe}\n- 料金資料の失効時刻 (UTC): {expiry}\n"
+                f"- モデルAPI: 未呼出し（料金発生なし）\n- 対象: {marker}\n\n"
+                "時刻候補は再判定が必要です。接続状況は実課金・実行許可の証明ではありません。")
     if not gh_token:
         raise Refused("GITHUB_TOKEN missing")
     policy_check(os.environ.get("DEEPSEEK_ENABLED", "true"))
