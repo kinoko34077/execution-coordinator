@@ -1,7 +1,7 @@
 """Default credential-free public source composition; no execution authority."""
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import http.client
 import json
 from pathlib import Path
@@ -76,7 +76,9 @@ def build_china_calendar(
     establish independent authority.
     """
     # Delayed import avoids a cycle with official's shared HTTP handler.
-    from .official import CN_NOTICE_LOCATORS, MAX_HOLIDAY_EVIDENCE_AGE, load_official_notice, load_discovered_notice
+    from .official import (CN_NOTICE_LOCATORS, MAX_HOLIDAY_EVIDENCE_AGE,
+                           load_official_notice, load_discovered_notice,
+                           load_replacement_notice, scan_holiday_corrections)
     from .bundled import bundled_notice
 
     if (not isinstance(notice_lifetime, timedelta)
@@ -85,6 +87,9 @@ def build_china_calendar(
     clock = now or (lambda: datetime.now(timezone.utc))
     acquired: dict[int, VerifiedAnnualReference] = {}
     bundled: dict[int, HolidaySnapshot] = {}
+    # Only populated when a later possible correction has been observed.
+    # A search outage must not make the old annual notice valid again.
+    correction_floor: dict[int, date] = {}
 
     def local_bundle(year: int) -> HolidaySnapshot | None:
         at = _utc(clock())
@@ -110,6 +115,7 @@ def build_china_calendar(
             ref for ref in (own, supplied, bundle_reference(year))
             if type(ref) is VerifiedAnnualReference and ref.year == year
             and ref.source_verified and ref.observed_at <= at < ref.expires_at
+            and (year not in correction_floor or ref.published_on > correction_floor[year])
         ]
         if not candidates:
             return None
@@ -139,12 +145,26 @@ def build_china_calendar(
                 or not snap.source_verified
                 or not snap.observed_at <= _utc(clock()) < snap.expires_at):
             return None
+        if government_loader is None:
+            # Only the refresh path scans. Repeated daily lookups and valid
+            # annual snapshots require no extra search or parsing.
+            scan = scan_holiday_corrections(year, now=clock)
+            for item in scan["candidates"]:
+                published = date.fromisoformat(item["published_on"])
+                if published >= snap.published_on:
+                    correction_floor[year] = max(published, correction_floor.get(year, published))
+            if year in correction_floor and snap.published_on <= correction_floor[year]:
+                snap = load_replacement_notice(year, published_after=correction_floor[year],
+                                               lifetime=notice_lifetime, now=clock)
+                if snap is None:
+                    return None
         ref = VerifiedAnnualReference.from_snapshot(snap)
         supplied = reference_for(year) if reference_for is not None else None
         for previous in (acquired.get(year), supplied, bundle_reference(year)):
             if (type(previous) is VerifiedAnnualReference and previous.year == year
                     and previous.source_verified
-                    and (ref.observed_at < previous.observed_at
+                    and (ref.published_on < previous.published_on
+                         or ref.observed_at < previous.observed_at
                          or (ref.observed_at == previous.observed_at and ref != previous))):
                 return None
         acquired[year] = ref
