@@ -133,9 +133,16 @@ class QueueAdmissionTests(unittest.TestCase):
             reader.assert_called_once_with("t")
 
     def test_history_fails_closed_on_full_page_limit(self):
-        with patch.object(q.gw, "request_json", return_value=[{}] * 100):
-            with self.assertRaises(q.gw.Refused):
+        from urllib.parse import parse_qs, urlsplit
+        rows = [{"id": i} for i in range(1, q.gw.COMMENT_HISTORY_LIMIT + 1)]
+        def remote(url, *, token):
+            query = parse_qs(urlsplit(url).query)
+            size, page = int(query["per_page"][0]), int(query["page"][0])
+            return rows[(page-1)*size:page*size]
+        with patch.object(q.gw, "request_json", side_effect=remote) as reader:
+            with self.assertRaisesRegex(q.gw.Refused, "configured limit"):
                 q.records("t")
+            self.assertEqual(reader.call_count, q.gw.COMMENT_HISTORY_LIMIT // q.gw.COMMENT_PAGE_SIZES[0])
 
 
 
