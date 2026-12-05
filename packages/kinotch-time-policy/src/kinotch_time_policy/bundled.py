@@ -16,7 +16,8 @@ from .deepseek_pricing import DeepSeekPricingCalendar
 from .bundled_data import _ANNUAL, _PRICE_OBSERVED, _PRICE_PAGE_SHA256, _PRICE_SOURCE_URL
 
 
-def bundled_notice(year: int, *, at: datetime, lifetime: timedelta) -> HolidaySnapshot | None:
+def _bundled_baseline(year: int, *, lifetime: timedelta) -> HolidaySnapshot | None:
+    """Original reviewed dates and timestamps, not current execution evidence."""
     from .official import CN_NOTICE_LOCATORS, MAX_HOLIDAY_EVIDENCE_AGE
 
     if type(year) is not int or not isinstance(lifetime, timedelta):
@@ -24,7 +25,6 @@ def bundled_notice(year: int, *, at: datetime, lifetime: timedelta) -> HolidaySn
     if not timedelta(0) < lifetime <= MAX_HOLIDAY_EVIDENCE_AGE:
         return None
     try:
-        now = _utc(at)
         loc = CN_NOTICE_LOCATORS.get(year)
         if loc is None:
             return None
@@ -33,8 +33,6 @@ def bundled_notice(year: int, *, at: datetime, lifetime: timedelta) -> HolidaySn
                 continue
             observed = _utc(datetime.fromisoformat(stamp))
             expires = observed + lifetime
-            if not observed <= now < expires:
-                return None
             snap = HolidaySnapshot.from_verified_notice({
                 "region": "CN", "year": year, "complete": True,
                 "source_url": loc.url, "notice_id": loc.notice_id,
@@ -44,9 +42,20 @@ def bundled_notice(year: int, *, at: datetime, lifetime: timedelta) -> HolidaySn
             }, observed_at=observed, expires_at=expires)
             if snap.revision != revision:
                 return None
-            return _attach(snap, "annual-notice", snap._evidence_key())
+            return snap
     except (ValueError, TypeError, OverflowError):
         return None
+    return None
+
+
+def bundled_notice(year: int, *, at: datetime, lifetime: timedelta) -> HolidaySnapshot | None:
+    try:
+        now = _utc(at)
+        snap = _bundled_baseline(year, lifetime=lifetime)
+        if snap is not None and snap.observed_at <= now < snap.expires_at:
+            return _attach(snap, "annual-notice", snap._evidence_key())
+    except (ValueError, TypeError, OverflowError):
+        pass
     return None
 
 
