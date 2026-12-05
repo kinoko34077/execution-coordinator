@@ -38,6 +38,14 @@ class DeepSeekTimePolicy:
         DeepSeekPricingGuard(None, **self._guard_options)
 
     def evaluate(self, *, duration_seconds: float | int | None) -> DeepSeekPricingDecision:
+        return self._evaluate(duration_seconds=duration_seconds, provisional_start=False)
+
+    def evaluate_start(self) -> DeepSeekPricingDecision:
+        """Explicit provisional 15-minute start cutoff; not a completion guarantee."""
+        return self._evaluate(duration_seconds=None, provisional_start=True)
+
+    def _evaluate(self, *, duration_seconds: float | int | None,
+                  provisional_start: bool) -> DeepSeekPricingDecision:
         """Refresh only required evidence; sample guard clock after all I/O.
 
         A caller-supplied duration is a required upstream contract, not a
@@ -50,18 +58,22 @@ class DeepSeekTimePolicy:
             started = guard.current_time()
         except (ValueError, TypeError, OverflowError):
             return guard._blocked("deepseek_clock_unknown")
-        try:
-            _request_end(started, duration_seconds, guard.max_request_seconds)
-        except (ValueError, TypeError, OverflowError):
-            return guard._blocked("deepseek_request_window_unknown")
+        if not provisional_start:
+            try:
+                _request_end(started, duration_seconds, guard.max_request_seconds)
+            except (ValueError, TypeError, OverflowError):
+                return guard._blocked("deepseek_request_window_unknown")
         self._pricing.refresh()
         price = self._pricing.current()
         if price is not None and price.holiday_exemptions_verified:
             try:
                 started = guard.current_time()
-                end = _request_end(started, duration_seconds, guard.max_request_seconds)
                 day = started.astimezone(_BEIJING).date()
-                last = (end - timedelta(microseconds=1)).astimezone(_BEIJING).date()
+                if provisional_start:
+                    last = day
+                else:
+                    end = _request_end(started, duration_seconds, guard.max_request_seconds)
+                    last = (end - timedelta(microseconds=1)).astimezone(_BEIJING).date()
                 needed = set()
                 while True:
                     if not _is_weekend(day):
@@ -74,5 +86,7 @@ class DeepSeekTimePolicy:
             except (ValueError, TypeError, OverflowError):
                 return guard._blocked("deepseek_request_window_unknown", calendar=price)
         # Use latest evidence after refresh, with no cached allow decision.
-        return DeepSeekPricingGuard(self._pricing.current(), **self._guard_options).evaluate(
-            duration_seconds=duration_seconds)
+        final = DeepSeekPricingGuard(self._pricing.current(), **self._guard_options)
+        if provisional_start:
+            return final.evaluate_start()
+        return final.evaluate(duration_seconds=duration_seconds)

@@ -129,3 +129,50 @@ class ConsumerEntryTests(unittest.TestCase):
                 self.assertEqual(reservation.call_count, int(permitted))
                 self.assertEqual(reply is not None, permitted)
                 self.assertEqual(sum(k == "price" for k, _ in calls), 1)
+
+    def test_provisional_cutoff_boundary_and_strict_entry_remain_distinct(self):
+        for hour, end in ((1, 4), (6, 10)):
+            cutoff = at(2026, 12, 4, hour) - timedelta(minutes=15)
+            policy, calls, clock = self.policy(cutoff-timedelta(microseconds=1))
+            first = policy.evaluate_start()
+            self.assertTrue(first.allowed)
+            self.assertEqual(first.reason_code, "off_peak_provisional_start")
+            self.assertFalse(policy.evaluate(duration_seconds=None).allowed)
+            for moment in (cutoff, cutoff+timedelta(microseconds=1),
+                           at(2026, 12, 4, hour), at(2026, 12, 4, end)-timedelta(microseconds=1)):
+                clock[0] = moment
+                decision = policy.evaluate_start()
+                self.assertFalse(decision.allowed)
+                self.assertEqual(decision.next_safe_at, at(2026, 12, 4, end))
+            clock[0] = at(2026, 12, 4, end)
+            self.assertTrue(policy.evaluate_start().allowed)
+            self.assertEqual([k for k, _ in calls], ["price", "holiday"])
+
+    def test_provisional_holiday_weekend_unknown_and_price_freshness(self):
+        for instant, holiday_ok, permitted in (
+            (at(2026, 10, 1, 0, 45), True, True),
+            (at(2026, 10, 1, 2), False, False),
+            (at(2026, 10, 10, 2), False, True),
+            (at(2027, 1, 31, 7), False, True),
+            (at(2026, 12, 4, 4), False, True),
+        ):
+            with self.subTest(instant=instant, holiday_ok=holiday_ok):
+                policy, calls, _ = self.policy(instant, holidays_available=holiday_ok)
+                self.assertEqual(policy.evaluate_start().allowed, permitted)
+                if instant.date().weekday() >= 5:
+                    self.assertEqual([k for k, _ in calls], ["price"])
+        policy, calls, _ = self.policy(at(2026, 10, 10, 2), pricing_available=False)
+        self.assertFalse(policy.evaluate_start().allowed)
+        self.assertEqual([k for k, _ in calls], ["price", "price"])
+
+    def test_provisional_rechecks_clock_after_refresh(self):
+        cutoff = at(2026, 12, 4, 0, 45)
+        clock = [cutoff - timedelta(seconds=1)]
+        def fetch(url):
+            page = OfficialPage(url, TERMS, clock[0], "a"*64)
+            clock[0] = cutoff
+            return _attach(page, "official-page", page._evidence_key())
+        policy = DeepSeekTimePolicy(now=lambda: clock[0],
+            pricing=PricingEvidenceCache(now=lambda: clock[0], fetch=fetch),
+            holidays=HolidayCalendar(now=lambda: clock[0]))
+        self.assertFalse(policy.evaluate_start().allowed)

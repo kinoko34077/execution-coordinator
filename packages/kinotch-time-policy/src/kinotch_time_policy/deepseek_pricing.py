@@ -40,6 +40,8 @@ def _daily_windows(day: date, windows: tuple[tuple[time, time], ...]):
                  for start, end in windows)
 
 
+PROVISIONAL_START_BUFFER_SECONDS = 15 * 60
+
 _OFFICIAL_SOURCE_HOST = "api-docs.deepseek.com"
 _PEAK_WINDOWS_UTC: tuple[tuple[time, time], ...] = (
     (time(1, 0), time(4, 0)),
@@ -233,6 +235,17 @@ class DeepSeekPricingGuard:
         started_at: datetime | None = None,
         duration_seconds: float | int | None,
     ) -> DeepSeekPricingDecision:
+        return self._evaluate(started_at=started_at, duration_seconds=duration_seconds,
+                              provisional_start=False)
+
+    def evaluate_start(self, *, started_at: datetime | None = None) -> DeepSeekPricingDecision:
+        """User-approved provisional start cutoff, not a billed-completion guarantee."""
+        return self._evaluate(started_at=started_at, duration_seconds=None,
+                              provisional_start=True)
+
+    def _evaluate(self, *, started_at: datetime | None,
+                  duration_seconds: float | int | None,
+                  provisional_start: bool) -> DeepSeekPricingDecision:
         try:
             current = self.current_time()
             # Dispatch evaluates the guard's clock once. Explicit timestamps
@@ -253,10 +266,15 @@ class DeepSeekPricingGuard:
                 "deepseek_pricing_calendar_stale",
                 calendar=calendar,
             )
-        try:
-            end = _request_end(started, duration_seconds, self.max_request_seconds)
-        except (OverflowError, ValueError):
-            return self._blocked("deepseek_request_window_unknown", calendar=calendar)
+        if provisional_start:
+            end = started  # Only the start instant is assessed, not a fake duration.
+            buffer = max(self._start_buffer, timedelta(seconds=PROVISIONAL_START_BUFFER_SECONDS))
+        else:
+            buffer = self._start_buffer
+            try:
+                end = _request_end(started, duration_seconds, self.max_request_seconds)
+            except (OverflowError, ValueError):
+                return self._blocked("deepseek_request_window_unknown", calendar=calendar)
         # Half-open billing interval [started, end). Evidence must cover it
         # all; a successful preflight at start alone is not sufficient.
         if end > calendar.expires_at:
@@ -264,7 +282,7 @@ class DeepSeekPricingGuard:
         next_safe: datetime | None = None
         try:
             cursor = started.astimezone(_BEIJING).date()
-            last_day = (end - timedelta(microseconds=1)).astimezone(_BEIJING).date()
+            last_day = cursor if provisional_start else (end - timedelta(microseconds=1)).astimezone(_BEIJING).date()
             while cursor <= last_day:
                 # Resolve the whole-day exemption first. Weekend pricing is
                 # independent of workday classification and holiday evidence.
@@ -277,8 +295,9 @@ class DeepSeekPricingGuard:
                             else DayKind.UNKNOWN)
                     if kind is not DayKind.HOLIDAY:
                         for peak_start, peak_end in _daily_windows(cursor, calendar.peak_windows_utc):
-                            if ((started < peak_end and end > peak_start)
-                                    or peak_start - self._start_buffer <= started < peak_start):
+                            if ((peak_start <= started < peak_end if provisional_start
+                                     else started < peak_end and end > peak_start)
+                                    or peak_start - buffer <= started < peak_start):
                                 next_safe = peak_end
                                 break
                 if next_safe is not None or cursor == last_day:
@@ -294,7 +313,7 @@ class DeepSeekPricingGuard:
             )
         return DeepSeekPricingDecision(
             True,
-            "off_peak",
+            "off_peak_provisional_start" if provisional_start else "off_peak",
             None,
             calendar.source_url,
             calendar.observed_at,
@@ -319,6 +338,7 @@ class DeepSeekPricingGuard:
 
 
 __all__ = [
+    "PROVISIONAL_START_BUFFER_SECONDS",
     "DeepSeekPricingCalendar",
     "DeepSeekPricingDecision",
     "DeepSeekPricingGuard",
