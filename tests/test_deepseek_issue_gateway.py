@@ -215,6 +215,32 @@ class CommentHistoryTests(unittest.TestCase):
             self.assertEqual(gw.read_comment_history("t"), history)
         self.assertEqual(calls, [(20,1),(20,2),(10,3),(10,4)])
 
+    def test_transport_byte_boundary_raises_specific_get_refusal(self):
+        from io import BytesIO
+        for raw, expected in [(b"[]" + b" " * (gw.MAX_RESPONSE - 2), False),
+                              (b"[]" + b" " * (gw.MAX_RESPONSE - 1), True)]:
+            with self.subTest(oversized=expected), patch.object(gw._HTTP, "open", return_value=BytesIO(raw)):
+                if expected:
+                    with self.assertRaises(gw.ResponseTooLarge):
+                        gw.request_json(gw.COMMENTS_URL, token="fixture")
+                else:
+                    self.assertEqual(gw.request_json(gw.COMMENTS_URL, token="fixture"), [])
+
+    def test_consecutive_size_refusals_preserve_nonzero_offset(self):
+        history = [{"id": i} for i in range(1, 24)]
+        calls = []
+        def remote(url, *, token):
+            query = parse_qs(urlsplit(url).query)
+            size, page = int(query["per_page"][0]), int(query["page"][0])
+            offset = (page - 1) * size
+            calls.append((size, page))
+            if offset == 20 and size > 1:
+                raise gw.ResponseTooLarge("remote response too large")
+            return history[offset:offset+size]
+        with patch.object(gw, "request_json", side_effect=remote):
+            self.assertEqual(gw.read_comment_history("t"), history)
+        self.assertEqual(calls, [(20,1),(20,2),(10,3),(5,5),(1,21),(1,22),(1,23),(1,24)])
+
     def test_size_refusal_at_singleton_still_fails_closed(self):
         with patch.object(gw, "request_json", side_effect=gw.ResponseTooLarge("remote response too large")) as remote:
             with self.assertRaises(gw.ResponseTooLarge):
