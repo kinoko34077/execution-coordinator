@@ -528,6 +528,67 @@ class OfficialRefreshFallbackTests(unittest.TestCase):
             self.assertEqual(snap.revision, snapshot(dict(DATA[1], source_url=loc.url)).revision)
             self.assertEqual(calls, [loc.url, mirror])
 
+    def test_independent_government_republication_recovers_after_central_outage(self):
+        from kinotch_time_policy.official import _CN_NOTICE_MIRRORS
+        # Force acquisition after the immutable package's original observation
+        # has expired. The alternate source must supply its own fresh receipt.
+        now = datetime(2026, 12, 20, tzinfo=timezone.utc)
+        for year, item in zip((2026, 2027), DATA):
+            with self.subTest(year=year):
+                loc = CN_NOTICE_LOCATORS[year]
+                mirror = _CN_NOTICE_MIRRORS[year][-1]
+                self.assertNotIn("www.gov.cn/", mirror)
+                full = TEXT[year] + f"{year-1}年11月{4 if year == 2026 else 5}日"
+                calls, accepted = [], []
+                def fetch(url):
+                    calls.append(url)
+                    if url != mirror:
+                        raise TimeoutError("central source unavailable")
+                    page = OfficialPage(url, full, now, "b"*64)
+                    return _attach(page, "official-page", page._evidence_key())
+                result = load_official_notice(loc, lifetime=timedelta(days=7),
+                    fetch=fetch, now=lambda: now, on_accepted=accepted.append)
+                self.assertTrue(result.source_verified)
+                self.assertEqual(result.revision, snapshot(dict(item, source_url=loc.url)).revision)
+                self.assertEqual(result.observed_at, now)
+                self.assertEqual(result.expires_at, now+timedelta(days=7))
+                self.assertEqual(result.source_url, loc.url)
+                self.assertEqual(calls, [loc.url, *_CN_NOTICE_MIRRORS[year]])
+                self.assertEqual([page.url for page in accepted], [mirror])
+
+    def test_regional_republication_cannot_change_schedule_or_reset_stale_receipt(self):
+        from kinotch_time_policy.official import _CN_NOTICE_MIRRORS
+        now = datetime(2026, 12, 20, tzinfo=timezone.utc)
+        loc = CN_NOTICE_LOCATORS[2026]
+        mirror = _CN_NOTICE_MIRRORS[2026][-1]
+        full = TEXT[2026] + "2025年11月4日"
+        changed = full.replace("1月4日（周日）上班", "1月5日（周一）上班")
+        self.assertNotEqual(changed, full)
+        for text, observed in ((changed, now), (full, now-timedelta(days=8))):
+            def fetch(url):
+                if url != mirror:
+                    raise TimeoutError()
+                page = OfficialPage(url, text, observed, "c"*64)
+                return _attach(page, "official-page", page._evidence_key())
+            with self.assertRaises(ValueError):
+                load_official_notice(loc, lifetime=timedelta(days=7), fetch=fetch, now=lambda: now)
+
+    def test_independent_republication_transport_only_accepts_exact_pinned_url(self):
+        from kinotch_time_policy.official import _CN_NOTICE_MIRRORS
+        mirror = _CN_NOTICE_MIRRORS[2026][-1]
+        response = MagicMock()
+        response.__enter__.return_value = response
+        response.headers = {"Date": format_datetime(OBSERVED), "Age": "0"}
+        response.read.return_value = b"<html>test</html>"
+        with patch("kinotch_time_policy.official.urllib.request.build_opener") as opener:
+            opener.return_value.open.return_value = response
+            page = fetch_official_page(mirror)
+            self.assertTrue(page.source_verified)
+            self.assertEqual(page.url, mirror)
+            with self.assertRaises(ValueError):
+                fetch_official_page(mirror+"?other=1")
+            self.assertEqual(opener.return_value.open.call_count, 1)
+
     def test_pricing_stale_primary_uses_current_official_alternate(self):
         now = OBSERVED + timedelta(minutes=1)
         calls = []
