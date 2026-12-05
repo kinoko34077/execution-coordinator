@@ -51,7 +51,7 @@ def fetch_public_json(url: str) -> object:
 
 
 def build_china_calendar(
-    *, directory: Path,
+    *, directory: Path | None = None,
     reference_for: ReferenceForYear | None = None,
     government_loader: VerifiedLoader | None = None,
     fetch: FetchJSON = fetch_public_json,
@@ -71,7 +71,9 @@ def build_china_calendar(
     The reviewed immutable package supplies bounded bootstrap observations.
     No new scheduler, credentials or execution rights; a raw cache file
     still cannot confer cross-process authority.
-    The existing lifecycle invokes refresh for required years.
+    The existing lifecycle invokes refresh for required years. Omit directory
+    for ephemeral consumers: a raw payload file would not survive the run or
+    establish independent authority.
     """
     # Delayed import avoids a cycle with official's shared HTTP handler.
     from .official import CN_NOTICE_LOCATORS, MAX_HOLIDAY_EVIDENCE_AGE, load_official_notice, load_discovered_notice
@@ -148,15 +150,14 @@ def build_china_calendar(
         acquired[year] = ref
         return snap
 
-    files = AnnualNoticeFiles(directory, current_reference)
+    files = AnnualNoticeFiles(directory, current_reference) if directory is not None else None
     def remember(snap: HolidaySnapshot) -> None:
         # The immutable installed package already contains this annual data.
         # Do not write a redundant copy merely to survive a restart.
-        if local_bundle(snap.year) != snap:
+        if files is not None and local_bundle(snap.year) != snap:
             files.save(snap)
 
-    return HolidayCalendar(
-        (bundled_loader, files.load, timor_loader(fetch, current_reference),
-         holiday_cn_loader(fetch, current_reference), official),
-        now=clock, retry_after=retry_after, remember=remember,
-    )
+    loaders = (bundled_loader,) + ((files.load,) if files is not None else ()) + (
+        timor_loader(fetch, current_reference), holiday_cn_loader(fetch, current_reference), official)
+    return HolidayCalendar(loaders, now=clock, retry_after=retry_after,
+                           remember=remember if files is not None else None)
