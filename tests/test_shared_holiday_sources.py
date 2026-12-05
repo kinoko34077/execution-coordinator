@@ -15,7 +15,7 @@ from kinotch_time_policy.acquisition import build_china_calendar, fetch_public_j
 from kinotch_time_policy.storage import AnnualNoticeFiles
 from kinotch_time_policy.official import (
     CN_NOTICE_LOCATORS, OfficialPage, fetch_official_page, load_official_notice, load_official_pricing,
-    PricingEvidenceCache, load_discovered_notice, _discover_locator,
+    PricingEvidenceCache, load_discovered_notice, load_replacement_notice, _discover_locator,
 )
 from kinotch_time_policy.holidays import DayKind, HolidaySnapshot
 from kinotch_time_policy.evidence import _attach
@@ -311,7 +311,9 @@ class AnnualSourceTests(unittest.TestCase):
         def unexpected(url):
             self.fail("third-party I/O without current verified reference")
         with TemporaryDirectory() as root, patch(
-                "kinotch_time_policy.official.load_official_notice", side_effect=read_notice):
+                "kinotch_time_policy.official.load_official_notice", side_effect=read_notice), patch(
+                "kinotch_time_policy.official.scan_holiday_corrections",
+                return_value={"candidates": []}) as scan:
             root = Path(root)
             cal = build_china_calendar(directory=root, fetch=unexpected,
                                         now=lambda: OBSERVED, notice_lifetime=timedelta(days=1))
@@ -327,6 +329,7 @@ class AnnualSourceTests(unittest.TestCase):
                 self.assertEqual(result.observed_at, OBSERVED)
                 self.assertEqual(result.expires_at, EXPIRES)
             self.assertEqual(calls, [(2026, timedelta(days=1)), (2027, timedelta(days=1))])
+            self.assertEqual(scan.call_count, 2)
             self.assertTrue((root / "CN-2026.json").is_file())
             self.assertTrue((root / "CN-2027.json").is_file())
             self.assertFalse(cal.prepare(day, region="JP"))
@@ -695,10 +698,101 @@ class OfficialNoticeDiscoveryTests(unittest.TestCase):
             self.assertEqual(index.call_count, 1)
         with TemporaryDirectory() as root, patch(
                 "kinotch_time_policy.official.load_discovered_notice",
-                return_value=snap) as discover:
+                return_value=snap) as discover, patch(
+                "kinotch_time_policy.official.scan_holiday_corrections",
+                return_value={"candidates": []}) as scan:
             cal = build_china_calendar(directory=Path(root), now=lambda: self.AT,
                 fetch=lambda url: self.fail("third-party I/O without reference"))
             for _ in range(10):
                 self.assertTrue(cal.prepare(date(2028, 1, 1)))
                 self.assertIs(cal.lookup(date(2028, 1, 1), at=self.AT).kind, DayKind.HOLIDAY)
             self.assertEqual(discover.call_count, 1)
+            self.assertEqual(scan.call_count, 1)
+
+
+class AnnualCorrectionRefreshTests(unittest.TestCase):
+    # Synthetic later full notice; not a claim about actual 2026 holidays.
+    AT = OBSERVED + timedelta(hours=2)
+    REPLACEMENT_URL = "https://www.gov.cn/zhengce/zhengceku/202611/content_7999999.htm"
+    CORRECTION_DATE = date(2026, 11, 6)
+
+    def setUp(self):
+        p = patch("kinotch_time_policy.bundled.bundled_notice", return_value=None)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_later_complete_replacement_uses_existing_parser(self):
+        old = CN_NOTICE_LOCATORS[2026]
+        rows = [
+            {"title": "国务院办公厅关于2026年部分节假日安排的通知",
+             "url": old.url, "puborg": "国务院办公厅",
+             "pcode": old.notice_id, "pubtimeStr": "2025.11.04"},
+            {"title": "国务院办公厅关于2026年部分节假日安排的通知",
+             "url": self.REPLACEMENT_URL, "puborg": "国务院办公厅",
+             "pcode": "国办发明电〔2026〕11号", "pubtimeStr": "2026.11.07"},
+        ]
+        body = TEXT[2026].replace(old.notice_id, "国办发明电〔2026〕11号")
+        body = body.replace("至7日（周三）放假调休，共7天", "至8日（周四）放假调休，共8天")
+        body += "2026年11月7日"
+        def fetch(url):
+            self.assertEqual(url, self.REPLACEMENT_URL)
+            return test_page(url, body)
+        with patch("kinotch_time_policy.official._search_government_rows", return_value=rows):
+            revised = load_replacement_notice(2026, published_after=self.CORRECTION_DATE,
+                lifetime=timedelta(days=7), fetch=fetch, now=lambda: self.AT)
+        self.assertTrue(revised.source_verified)
+        self.assertEqual(revised.source_url, self.REPLACEMENT_URL)
+        self.assertEqual(revised.published_on, date(2026, 11, 7))
+        self.assertIn(date(2026, 10, 8), revised.holidays)
+        with patch("kinotch_time_policy.official._search_government_rows", return_value=rows+[dict(
+                rows[-1], url=self.REPLACEMENT_URL.replace("7999999","7999998"))]):
+            self.assertIsNone(load_replacement_notice(2026, published_after=self.CORRECTION_DATE,
+                lifetime=timedelta(days=7), fetch=lambda url: self.fail("ambiguous replacement fetched"),
+                now=lambda: self.AT))
+
+    def test_known_correction_blocks_old_annual_until_verified_replacement(self):
+        clock = [self.AT]
+        correction = {"candidates": [{"published_on": self.CORRECTION_DATE.isoformat(),
+                                       "status": "DOCUMENT_CANDIDATE"}]}
+        no_match = {"status": "INCOMPLETE", "candidates": []}
+        day = date(2026, 10, 1)
+        updated = dict(DATA[0], source_url=self.REPLACEMENT_URL,
+                       notice_id="国办发明电〔2026〕11号", published_on="2026-11-07",
+                       holidays=[d for d in DATA[0]["holidays"] if d != day.isoformat()])
+        def original(locator, **kwargs):
+            return snapshot(DATA[0], observed_at=clock[0],
+                            expires_at=clock[0]+timedelta(days=1))
+        def replacement(*args, **kwargs):
+            self.assertEqual(kwargs["published_after"], self.CORRECTION_DATE)
+            return snapshot(updated, observed_at=clock[0],
+                            expires_at=clock[0]+timedelta(days=1))
+        with patch("kinotch_time_policy.official.load_official_notice", side_effect=original), patch(
+                "kinotch_time_policy.official.scan_holiday_corrections",
+                side_effect=[correction, no_match, no_match]) as scan, patch(
+                "kinotch_time_policy.official.load_replacement_notice",
+                side_effect=[None, None]) as replace_notice:
+            cal = build_china_calendar(now=lambda: clock[0], fetch=lambda url: self.fail("unneeded third-party"))
+            self.assertFalse(cal.refresh(2026))
+            self.assertIs(cal.lookup(day, at=clock[0]).kind, DayKind.UNKNOWN)
+            self.assertFalse(cal.refresh(2026))
+            self.assertEqual(scan.call_count, 1)
+            clock[0] += timedelta(minutes=5)
+            self.assertFalse(cal.refresh(2026))
+            self.assertEqual(replace_notice.call_count, 2)
+            replace_notice.side_effect = replacement
+            clock[0] += timedelta(minutes=5)
+            self.assertTrue(cal.refresh(2026))
+            self.assertIs(cal.lookup(day, at=clock[0]).kind, DayKind.WORKDAY)
+            for _ in range(10):
+                self.assertTrue(cal.refresh(2026))
+            self.assertEqual(scan.call_count, 3)
+
+    def test_incomplete_search_without_known_correction_keeps_verified_notice(self):
+        with patch("kinotch_time_policy.official.load_official_notice", return_value=snapshot()), patch(
+                "kinotch_time_policy.official.scan_holiday_corrections",
+                return_value={"status":"INCOMPLETE", "candidates":[]}), patch(
+                "kinotch_time_policy.official.load_replacement_notice") as replacement:
+            cal = build_china_calendar(now=lambda: self.AT)
+            self.assertTrue(cal.refresh(2026))
+            self.assertIs(cal.lookup(date(2026, 10, 1), at=self.AT).kind, DayKind.HOLIDAY)
+            replacement.assert_not_called()
