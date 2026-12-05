@@ -260,7 +260,8 @@ def _search_government_rows(query: str, *, now: Callable[[], datetime]) -> list 
         return None
 
 
-def _discover_locator(year: int, *, now: Callable[[], datetime]) -> NoticeLocator | None:
+def _discover_locator(year: int, *, now: Callable[[], datetime],
+                      published_after: date | None = None) -> NoticeLocator | None:
     """Use the government's public search index as a locator, not holiday data."""
     at = _utc(now())
     china_year = at.astimezone(timezone(timedelta(hours=8))).year
@@ -290,7 +291,8 @@ def _discover_locator(year: int, *, now: Callable[[], datetime]) -> NoticeLocato
                     or str(published.year) not in notice_id
                     or published > at.astimezone(timezone(timedelta(hours=8))).date()):
                 return None
-            matches.add(NoticeLocator(year, doc_url, notice_id, published))
+            if published_after is None or published > published_after:
+                matches.add(NoticeLocator(year, doc_url, notice_id, published))
         return next(iter(matches)) if len(matches) == 1 else None
     except (OSError, http.client.HTTPException, ValueError, TypeError, AttributeError, OverflowError):
         return None
@@ -397,6 +399,31 @@ def load_discovered_notice(
     try:
         return _load_notice(locator, lifetime=lifetime, fetch=fetch, now=clock,
                             urls=(locator.url,), on_accepted=on_accepted)
+    except (OSError, ValueError, TypeError, AttributeError, OverflowError):
+        return None
+
+
+def load_replacement_notice(
+    year: int, *, published_after: date, lifetime: timedelta,
+    fetch: Callable[[str], OfficialPage] = fetch_official_page,
+    now: Callable[[], datetime] | None = None,
+) -> HolidaySnapshot | None:
+    """Accept only a complete, uniquely identified later central annual notice.
+
+    A separate partial correction is not an annual snapshot. Reuse the
+    existing exact-title discovery and complete-document parser rather
+    than infer the effect of arbitrary correction prose.
+    """
+    if (type(published_after) is not date or not isinstance(lifetime, timedelta)
+            or not timedelta(0) < lifetime <= MAX_HOLIDAY_EVIDENCE_AGE):
+        raise ValueError("invalid replacement notice policy")
+    clock = now or (lambda: datetime.now(timezone.utc))
+    locator = _discover_locator(year, now=clock, published_after=published_after)
+    if locator is None:
+        return None
+    try:
+        return _load_notice(locator, lifetime=lifetime, fetch=fetch, now=clock,
+                            urls=(locator.url,))
     except (OSError, ValueError, TypeError, AttributeError, OverflowError):
         return None
 
