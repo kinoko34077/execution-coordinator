@@ -179,7 +179,6 @@ def load_official_notice(
 
 def _load_notice(locator, *, lifetime, fetch, now, urls, on_accepted=None, latest_revision=None):
     last_error = None
-    ambiguous = False
     for url in urls:
         identified = False
         try:
@@ -220,9 +219,10 @@ def _load_notice(locator, *, lifetime, fetch, now, urls, on_accepted=None, lates
             # Failed transport, malformed HTML or missing identity is a
             # failed source. Only a recognized notice with an unsupported
             # schedule or conflicting revision blocks API corroboration.
-            ambiguous = ambiguous or identified
-    failure = ValueError if ambiguous else OfficialNoticeUnavailable
-    raise failure("no verified official annual notice available") from last_error
+            if identified:
+                # A recognized unresolved notice must not be masked by an older mirror.
+                raise ValueError("recognized official annual notice is unresolved") from error
+    raise OfficialNoticeUnavailable("no verified official annual notice available") from last_error
 
 
 def _search_government_rows(query: str, *, now: Callable[[], datetime]) -> list | None:
@@ -290,7 +290,8 @@ def _validate_notice_locator(year: int, doc_url: str, notice_id: str,
     return NoticeLocator(year, doc_url, notice_id, published)
 
 
-def _discover_locator(year: int, *, now: Callable[[], datetime]) -> NoticeLocator | None:
+def _discover_locator(year: int, *, now: Callable[[], datetime],
+                      published_after: date | None = None) -> NoticeLocator | None:
     """Use the government's public search index as a locator, not holiday data."""
     at = _utc(now())
     china_year = at.astimezone(timezone(timedelta(hours=8))).year
@@ -313,7 +314,9 @@ def _discover_locator(year: int, *, now: Callable[[], datetime]) -> NoticeLocato
                     or re.fullmatch(r"\d{4}\.\d{2}\.\d{2}", publication) is None):
                 return None
             published = date.fromisoformat(publication.replace(".", "-"))
-            matches.add(_validate_notice_locator(year, doc_url, notice_id, published, at=at))
+            locator = _validate_notice_locator(year, doc_url, notice_id, published, at=at)
+            if published_after is None or published > published_after:
+                matches.add(locator)
         return next(iter(matches)) if len(matches) == 1 else None
     except (OSError, http.client.HTTPException, ValueError, TypeError, AttributeError, OverflowError):
         return None
@@ -420,6 +423,31 @@ def load_discovered_notice(
     try:
         return _load_notice(locator, lifetime=lifetime, fetch=fetch, now=clock,
                             urls=(locator.url,), on_accepted=on_accepted)
+    except (OSError, ValueError, TypeError, AttributeError, OverflowError):
+        return None
+
+
+def load_replacement_notice(
+    year: int, *, published_after: date, lifetime: timedelta,
+    fetch: Callable[[str], OfficialPage] = fetch_official_page,
+    now: Callable[[], datetime] | None = None,
+) -> HolidaySnapshot | None:
+    """Accept only a complete, uniquely identified later central annual notice.
+
+    A separate partial correction is not an annual snapshot. Reuse the
+    existing exact-title discovery and complete-document parser rather
+    than infer the effect of arbitrary correction prose.
+    """
+    if (type(published_after) is not date or not isinstance(lifetime, timedelta)
+            or not timedelta(0) < lifetime <= MAX_HOLIDAY_EVIDENCE_AGE):
+        raise ValueError("invalid replacement notice policy")
+    clock = now or (lambda: datetime.now(timezone.utc))
+    locator = _discover_locator(year, now=clock, published_after=published_after)
+    if locator is None:
+        return None
+    try:
+        return _load_notice(locator, lifetime=lifetime, fetch=fetch, now=clock,
+                            urls=(locator.url,))
     except (OSError, ValueError, TypeError, AttributeError, OverflowError):
         return None
 

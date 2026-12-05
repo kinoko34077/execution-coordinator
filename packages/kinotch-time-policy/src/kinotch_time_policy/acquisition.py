@@ -1,7 +1,7 @@
 """Default credential-free public source composition; no execution authority."""
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 import http.client
 import json
@@ -95,7 +95,7 @@ def build_china_calendar(
     # Delayed import avoids a cycle with official's shared HTTP handler.
     from .official import (CN_NOTICE_LOCATORS, MAX_HOLIDAY_EVIDENCE_AGE,
                            OfficialNoticeUnavailable, load_official_notice, load_discovered_notice,
-                           _CN_NOTICE_MIRRORS)
+                           _CN_NOTICE_MIRRORS, load_replacement_notice, scan_holiday_corrections)
     from .bundled import bundled_notice, _bundled_baseline
 
     if (not isinstance(notice_lifetime, timedelta)
@@ -104,6 +104,7 @@ def build_china_calendar(
     clock = now or (lambda: datetime.now(timezone.utc))
     acquired: dict[int, VerifiedAnnualReference] = {}
     bundled: dict[int, HolidaySnapshot] = {}
+    correction_floor: dict[int, date] = {}
 
     def local_bundle(year: int) -> HolidaySnapshot | None:
         at = _utc(clock())
@@ -119,23 +120,23 @@ def build_china_calendar(
         snap = local_bundle(year)
         return VerifiedAnnualReference.from_snapshot(snap) if snap is not None else None
 
+    def rank(ref: VerifiedAnnualReference) -> tuple:
+        return (ref.published_on, ref.observed_at)
+
+    def after_correction(year: int, published: date) -> bool:
+        return year not in correction_floor or published > correction_floor[year]
+
     def current_reference(year: int) -> VerifiedAnnualReference | None:
         at = _utc(clock())
-        own = acquired.get(year)
-        # Use the latest verified observation if a trusted host already
-        # owns one. An expired reference cannot trigger unnecessary I/O.
-        supplied = reference_for(year) if reference_for is not None else None
-        candidates = [
-            ref for ref in (own, supplied, bundle_reference(year))
-            if type(ref) is VerifiedAnnualReference and ref.year == year
-            and ref.source_verified and ref.observed_at <= at < ref.expires_at
-        ]
+        candidates = [ref for ref in prior_references(year)
+                      if after_correction(year, ref.published_on)]
         if not candidates:
             return None
-        best = max(candidates, key=lambda ref: ref.observed_at)
-        if any(ref.observed_at == best.observed_at and ref != best for ref in candidates):
+        best = max(candidates, key=rank)
+        if any(rank(ref) == rank(best) and ref != best for ref in candidates):
             return None
-        return best
+        # An expired newer reference must not revive an older current one.
+        return best if best.observed_at <= at < best.expires_at else None
 
     def bundled_loader(year: int) -> HolidaySnapshot | None:
         snap = local_bundle(year)
@@ -156,7 +157,7 @@ def build_china_calendar(
         # A stale government observation is not renewed: require a new API
         # observation, and keep its actual provenance and shorter lifetime.
         baseline = _bundled_baseline(year, lifetime=notice_lifetime)
-        if baseline is None:
+        if baseline is None or not after_correction(year, baseline.published_on):
             return None
         prior = prior_references(year)
         if any(ref.revision != baseline.revision for ref in prior):
@@ -193,38 +194,53 @@ def build_china_calendar(
             return _attach(snap, "annual-notice", snap._evidence_key())
         return None
 
+    def note_corrections(year: int, published: date) -> None:
+        # Refresh only; a search outage cannot erase a known candidate.
+        for item in scan_holiday_corrections(year, now=clock)["candidates"]:
+            candidate = date.fromisoformat(item["published_on"])
+            if candidate >= published:
+                correction_floor[year] = max(candidate, correction_floor.get(year, candidate))
+
+    def replacement(year: int) -> HolidaySnapshot | None:
+        return load_replacement_notice(year, published_after=correction_floor[year],
+                                       lifetime=notice_lifetime, now=clock)
+
     def official(year: int) -> HolidaySnapshot | None:
         if government_loader is not None:
             snap = government_loader(year)
         else:
             loc = CN_NOTICE_LOCATORS.get(year)
+            prior = prior_references(year)
+            latest = max(prior, key=rank) if prior else None
+            if latest is not None and any(rank(ref) == rank(latest) and ref != latest for ref in prior):
+                return None
             if loc is None:
                 snap = load_discovered_notice(year, lifetime=notice_lifetime, now=clock)
             else:
-                prior = prior_references(year)
-                revisions = {ref.revision for ref in prior}
-                if len(revisions) > 1:
-                    # An older bundled revision is not a competing current
-                    # official reference; use the most recent trusted one.
-                    latest = max(prior, key=lambda ref: ref.observed_at)
-                    if any(ref.observed_at == latest.observed_at and ref.revision != latest.revision
-                           for ref in prior):
-                        return None
-                    revisions = {latest.revision}
-                options = {"latest_revision": next(iter(revisions))} if revisions else {}
+                options = {"latest_revision": latest.revision} if latest is not None else {}
                 try:
                     snap = load_official_notice(loc, lifetime=notice_lifetime, now=clock, **options)
                 except OfficialNoticeUnavailable:
-                    # A real public fetch is required. Injected payload-only
-                    # transports cannot supply a fresh observation.
-                    snap = corroborate(year) if fetch is fetch_public_json else None
+                    note_corrections(year, latest.published_on if latest is not None else loc.published_on)
+                    snap = replacement(year) if year in correction_floor else (
+                        corroborate(year) if fetch is fetch_public_json else None)
+                    return accept(year, snap)
+            if type(snap) is HolidaySnapshot and snap.source_verified:
+                note_corrections(year, snap.published_on)
+            if year in correction_floor and (type(snap) is not HolidaySnapshot
+                                              or not after_correction(year, snap.published_on)):
+                snap = replacement(year)
+        return accept(year, snap)
+
+    def accept(year: int, snap: HolidaySnapshot | None) -> HolidaySnapshot | None:
         if (type(snap) is not HolidaySnapshot or snap.year != year
-                or not snap.source_verified
+                or not snap.source_verified or not after_correction(year, snap.published_on)
                 or not snap.observed_at <= _utc(clock()) < snap.expires_at):
             return None
         ref = VerifiedAnnualReference.from_snapshot(snap)
         for previous in prior_references(year):
-            if (ref.observed_at < previous.observed_at
+            if (ref.published_on < previous.published_on
+                    or ref.observed_at < previous.observed_at
                     or (ref.observed_at == previous.observed_at and ref != previous)):
                 return None
         acquired[year] = ref
