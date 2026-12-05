@@ -153,11 +153,16 @@ def _article(page: OfficialPage, locator: NoticeLocator) -> str:
     return text[start:end + len(signature)]
 
 
+class OfficialNoticeUnavailable(ValueError):
+    """All official paths failed on availability/freshness, not content conflict."""
+
+
 def load_official_notice(
     locator: NoticeLocator, *, lifetime: timedelta,
     fetch: Callable[[str], OfficialPage] = fetch_official_page,
     now: Callable[[], datetime] | None = None,
     on_accepted: Callable[[OfficialPage], None] | None = None,
+    latest_revision: str | None = None,
 ) -> HolidaySnapshot:
     """Parse a first-party notice; freshness policy is explicit, not guessed."""
     if not isinstance(lifetime, timedelta) or not timedelta(0) < lifetime <= MAX_HOLIDAY_EVIDENCE_AGE:
@@ -169,11 +174,12 @@ def load_official_notice(
         raise ValueError("official notice locator is not independently pinned")
     return _load_notice(pinned, lifetime=lifetime, fetch=fetch, now=now,
                         urls=(pinned.url, *_CN_NOTICE_MIRRORS.get(pinned.year, ())),
-                        on_accepted=on_accepted)
+                        on_accepted=on_accepted, latest_revision=latest_revision)
 
 
-def _load_notice(locator, *, lifetime, fetch, now, urls, on_accepted=None):
+def _load_notice(locator, *, lifetime, fetch, now, urls, on_accepted=None, latest_revision=None):
     last_error = None
+    ambiguous = False
     for url in urls:
         try:
             page = fetch(url)
@@ -181,12 +187,16 @@ def _load_notice(locator, *, lifetime, fetch, now, urls, on_accepted=None):
                 raise ValueError("official notice page has no acquisition provenance")
             observed = _utc(page.observed_at)
             at = _utc(now()) if now is not None else datetime.now(timezone.utc)
-            if not observed <= at < observed + lifetime:
-                raise ValueError("official notice observation expired or future-dated")
+            if observed > at:
+                raise ValueError("official notice observation future-dated")
+            if at >= observed + lifetime:
+                raise OSError("official notice observation expired")
             snapshot = parse_verified_government_notice(
                 _article(page, locator), year=locator.year, source_url=locator.url,
                 notice_id=locator.notice_id, published_on=locator.published_on,
                 observed_at=observed, expires_at=observed + lifetime)
+            if url != locator.url and latest_revision is not None and snapshot.revision != latest_revision:
+                raise ValueError("alternate official notice differs from latest verified revision")
             if _GOV_URL.fullmatch(url) is None:
                 # A local government can republish the central document, but
                 # cannot amend it. Compare to the reviewed immutable revision
@@ -200,9 +210,13 @@ def _load_notice(locator, *, lifetime, fetch, now, urls, on_accepted=None):
             if on_accepted is not None:
                 on_accepted(page)
             return verified
-        except (OSError, ValueError, TypeError, AttributeError, OverflowError) as error:
+        except OSError as error:
             last_error = error
-    raise ValueError("no verified official annual notice available") from last_error
+        except (ValueError, TypeError, AttributeError, OverflowError) as error:
+            last_error = error
+            ambiguous = True
+    failure = ValueError if ambiguous else OfficialNoticeUnavailable
+    raise failure("no verified official annual notice available") from last_error
 
 
 def _search_government_rows(query: str, *, now: Callable[[], datetime]) -> list | None:
