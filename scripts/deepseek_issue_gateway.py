@@ -278,11 +278,20 @@ def safe_model_text(answer: object) -> str | None:
     return answer.replace("@", "@\u200b").replace("<!--", "&lt;!--")
 
 
-def failure_details(exc: Refused) -> str:
+def failure_details(exc: Refused, *, review_ref: str | None = None, head: str | None = None, gh_token: str = "") -> str:
     # Only a known length-truncated reply can be shown as unaccepted reference.
     # Never expose a filtered, unknown or aborted response body.
     if isinstance(exc, IncompleteModelOutput):
         details = f"{exc}。使用トークン: {exc.usage or '不明'}"
+        if review_ref is not None and head is not None:
+            details += f"\n\n対象: `{review_ref}` / Reviewed head: `{head}`"
+            if exc.partial is not None:
+                try:
+                    current = still_current(review_ref, head, gh_token)
+                except Refused:
+                    current = False
+                if not current:
+                    return details + "\n\nPRの現行headを確認できないため部分本文は非公開。"
         if exc.partial is not None:
             details += "\n\n**部分応答（未完了・参考情報のみ。レビュー合格ではありません）**\n\n" + exc.partial
         return details
@@ -374,7 +383,10 @@ def run(event: dict, actor: str, gh_token: str, ds_key: str) -> str | None:
         if not ds_key:
             raise Refused("DEEPSEEK_API_KEY secret is missing")
         publish(f"### DeepSeek実行受付\n\n{marker}\n\n対象: {target}\nHead: `{sha}`。再実行は拒否します。", gh_token)
-        result, usage = deepseek_complete(prompt, ds_key, review=True)
+        try:
+            result, usage = deepseek_complete(prompt, ds_key, review=True)
+        except IncompleteModelOutput as exc:
+            return f"### DeepSeek実行失敗\n\n{marker}: {failure_details(exc, review_ref=argument, head=sha, gh_token=gh_token)}。自動再試行はしません。"
         if not still_current(argument, sha, gh_token):
             raise Refused("PR head moved during review; result discarded")
         header = (
