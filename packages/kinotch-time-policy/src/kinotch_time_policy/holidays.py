@@ -1,6 +1,6 @@
 """Immutable local annual holiday evidence; no network or execution authority.
 
-Only a separately verified, complete official notice can be supplied here.
+Only complete dates verified against a government notice can be supplied here.
 Structural validation is not proof of source authenticity or freshness.
 """
 from __future__ import annotations
@@ -60,12 +60,15 @@ class HolidaySnapshot:
     holidays: frozenset[date]
     makeup_workdays: frozenset[date]
     revision: str
+    # Canonical source_url remains the official annual notice identity.
+    # An independently acquired matching API observation records its actual URL.
+    retrieved_url: str | None = None
     _proof: object = field(default=None, init=False, compare=False, repr=False)
 
     def _evidence_key(self) -> tuple:
         return (self.year, self.source_url, self.notice_id, self.published_on,
                 self.observed_at, self.expires_at, self.holidays,
-                self.makeup_workdays, self.revision)
+                self.makeup_workdays, self.revision, self.retrieved_url)
 
     @property
     def source_verified(self) -> bool:
@@ -73,7 +76,8 @@ class HolidaySnapshot:
 
     @classmethod
     def from_verified_notice(
-        cls, data: dict, *, observed_at: datetime, expires_at: datetime
+        cls, data: dict, *, observed_at: datetime, expires_at: datetime,
+        retrieved_url: str | None = None,
     ) -> HolidaySnapshot:
         """Normalize notice data; this public parser never confers provenance.
 
@@ -102,6 +106,15 @@ class HolidaySnapshot:
             or parsed.port is not None or not parsed.path or parsed.fragment
         ):
             raise ValueError("official source URL required")
+        if retrieved_url is not None:
+            if not isinstance(retrieved_url, str):
+                raise ValueError("invalid observation URL")
+            retrieved = urlsplit(retrieved_url)
+            if (retrieved.scheme != "https" or not retrieved.hostname
+                    or retrieved.username is not None or retrieved.password is not None
+                    or retrieved.port is not None or not retrieved.path
+                    or retrieved.query or retrieved.fragment):
+                raise ValueError("invalid observation URL")
         notice_id = data["notice_id"]
         if not isinstance(notice_id, str) or not notice_id.strip():
             raise ValueError("notice identifier required")
@@ -118,7 +131,7 @@ class HolidaySnapshot:
         revision = sha256(json.dumps(canonical, sort_keys=True, ensure_ascii=False,
                                      separators=(",", ":")).encode("utf-8")).hexdigest()
         return cls(year, url, notice_id, published, observed, expires,
-                   holidays, makeup, revision)
+                   holidays, makeup, revision, retrieved_url)
 
     def classify(self, day: date, *, at: datetime) -> DayKind:
         """Classify only when current complete evidence covers the date."""
