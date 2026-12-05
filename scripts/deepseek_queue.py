@@ -180,7 +180,7 @@ def run_one(original: dict, token: str, key: str, rows: list[dict]) -> str | Non
                 f"依頼 #{source}; 使用トークン: {usage}")
     except gw.Refused as exc:
         return (f"<!-- dsd:v1 id={source} -->\n### DeepSeek実行失敗\n\n"
-                f"依頼 #{source}: {gw.failure_details(exc)}。自動再試行はしません。")
+                f"依頼 #{source}: {gw.failure_details(exc, review_ref=arg if head is not None else None, head=head, gh_token=token)}。自動再試行はしません。")
 
 
 def scheduled_once(token: str, key: str, rows: list[dict]) -> str | None:
