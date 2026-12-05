@@ -101,6 +101,30 @@ class DeepSeekPolicyTests(unittest.TestCase):
             with self.assertRaises(gw.Refused):
                 gw.deepseek_complete("test", "fake-key", review=True)
 
+    def test_incomplete_reasons_and_usage_are_preserved_without_exposing_filtered_content(self):
+        for reason in ("length", "content_filter", "aborted", "insufficient_system_resource", "tool_calls", "malicious\n<!-- bad -->", None):
+            with self.subTest(reason=reason):
+                response={"choices":[{"finish_reason":reason,"message":{"content":"partial @example <!-- fake -->"}}],
+                          "usage":{"completion_tokens":600,"total_tokens":999,"prompt_tokens":True,"extra":"secret"}}
+                with patch.dict(os.environ, {"DEEPSEEK_ENABLED":"true"}), patch.object(gw,"offpeak_allowed",return_value=True), patch.object(gw,"request_json",return_value=response) as remote:
+                    with self.assertRaises(gw.IncompleteModelOutput) as caught:
+                        gw.deepseek_complete("test", "fake-key", review=False)
+                detail=gw.failure_details(caught.exception)
+                self.assertEqual(remote.call_count,1)
+                self.assertIn("completion_tokens",detail)
+                self.assertNotIn("secret",detail)
+                self.assertNotIn("prompt_tokens",detail)
+                self.assertNotIn("<!--",detail)
+                self.assertNotIn("partial",str(caught.exception))
+                if reason == "length":
+                    self.assertIn("部分応答（未完了",detail)
+                    self.assertIn("@\u200bexample",detail)
+                else:
+                    self.assertNotIn("partial",detail)
+                if reason not in ("length","content_filter","aborted","insufficient_system_resource","tool_calls"):
+                    self.assertIn("finish_reason=unknown",detail)
+
+
 
 class DeepSeekAdmissionTests(unittest.TestCase):
     def test_exact_comment_only(self):
