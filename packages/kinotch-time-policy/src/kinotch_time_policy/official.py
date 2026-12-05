@@ -498,7 +498,11 @@ class PricingEvidenceCache:
         retry_after: timedelta = timedelta(minutes=5),
         now: Callable[[], datetime] | None = None,
         fetch: Callable[[str], OfficialPage] = fetch_official_page,
+        require_lowest_flash: bool = False,
     ) -> None:
+        if type(require_lowest_flash) is not bool:
+            raise ValueError("explicit model comparison requirement expected")
+        self._require_lowest_flash = require_lowest_flash
         if not isinstance(lifetime, timedelta) or not timedelta(0) < lifetime <= MAX_PRICING_EVIDENCE_AGE:
             raise ValueError("official pricing lifetime outside bounded policy")
         if not isinstance(retry_after, timedelta) or retry_after <= timedelta(0):
@@ -542,7 +546,7 @@ class PricingEvidenceCache:
         try:
             from .bundled import bundled_pricing
             candidate = bundled_pricing(at=at, lifetime=self._lifetime)
-            if candidate is None:
+            if candidate is None or (self._require_lowest_flash and not candidate.flash_lower_priced):
                 candidate = load_official_pricing(lifetime=self._lifetime, fetch=self._fetch, now=self._now)
             at = _utc(self._now())
             if (type(candidate) is not DeepSeekPricingCalendar
