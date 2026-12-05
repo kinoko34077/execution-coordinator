@@ -181,6 +181,22 @@ class DeepSeekAdmissionTests(unittest.TestCase):
                 gw.run(event("/deepseek ask hello"),"kinoko34077","fake-github","fake-deepseek")
             remote.assert_not_called()
 
+    def test_legacy_partial_review_checks_same_head(self):
+        ref="kinoko34077/devflow#17"
+        head="a"*40
+        for current in (True,False):
+            with self.subTest(current=current), patch.dict(os.environ, {"DEEPSEEK_ENABLED":"true"}), \
+                 patch.object(gw,"offpeak_allowed",return_value=True), \
+                 patch.object(gw,"admission_budget"), \
+                 patch.object(gw,"publish"), \
+                 patch.object(gw,"review_prompt",return_value=("prompt",head,ref)), \
+                 patch.object(gw,"deepseek_complete",side_effect=gw.IncompleteModelOutput("length",{},"partial review text")), \
+                 patch.object(gw,"still_current",return_value=current) as check:
+                reply=gw.run(event("/deepseek review "+ref),"kinoko34077","fake-gh","fake-ds")
+                self.assertIn(head,reply)
+                self.assertEqual("partial review text" in reply,current)
+                check.assert_called_once_with(ref,head,"fake-gh")
+
     def test_review_public_only_and_head_pin(self):
         ref="kinoko34077/devflow#17"
         meta={"private":False}
