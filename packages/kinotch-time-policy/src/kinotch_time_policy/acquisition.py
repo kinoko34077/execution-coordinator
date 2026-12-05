@@ -119,8 +119,9 @@ def build_china_calendar(
         ]
         if not candidates:
             return None
-        best = max(candidates, key=lambda ref: ref.observed_at)
-        if any(ref.observed_at == best.observed_at and ref != best for ref in candidates):
+        best = max(candidates, key=lambda ref: (ref.published_on, ref.observed_at))
+        if any((ref.published_on, ref.observed_at) == (best.published_on, best.observed_at)
+               and ref != best for ref in candidates):
             return None
         return best
 
@@ -156,7 +157,10 @@ def build_china_calendar(
             if year in correction_floor and snap.published_on <= correction_floor[year]:
                 snap = load_replacement_notice(year, published_after=correction_floor[year],
                                                lifetime=notice_lifetime, now=clock)
-                if snap is None:
+                if (type(snap) is not HolidaySnapshot or snap.year != year
+                        or not snap.source_verified
+                        or snap.published_on <= correction_floor[year]
+                        or not snap.observed_at <= _utc(clock()) < snap.expires_at):
                     return None
         ref = VerifiedAnnualReference.from_snapshot(snap)
         supplied = reference_for(year) if reference_for is not None else None
