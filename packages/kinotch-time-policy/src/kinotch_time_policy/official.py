@@ -22,7 +22,7 @@ from .acquisition import _NoRedirect, _http_observed_at
 from .deepseek_pricing import DeepSeekPricingCalendar
 from .holidays import HolidaySnapshot, _utc
 from .evidence import _attach, _verified
-from .sources import parse_verified_government_notice
+from .sources import parse_verified_government_notice, describe_partial_notice_clause
 from .storage import _unique_object
 from .bundled_data import _NOTICE_LOCATORS
 
@@ -390,6 +390,10 @@ def scan_holiday_corrections(
                 raise ValueError("correction page not verified")
             item.update(status="DOCUMENT_CANDIDATE", page_sha256=page.sha256,
                         observed_at=observed.isoformat())
+            clause = describe_partial_notice_clause(page.text, title=title,
+                                                   year=year, published_on=published)
+            if clause is not None:
+                item["partial_schedule"] = clause
         except (OSError, ValueError, TypeError, AttributeError, OverflowError):
             incomplete = True
         receipts.append(item)

@@ -135,6 +135,81 @@ _PERIOD = re.compile(
 _MAKEUP = re.compile(r"(?:" + _DATE + r")(?:、" + _DATE + r")*上班。")
 
 
+def describe_partial_notice_clause(text: str, *, title: str, year: int,
+                                   published_on: date) -> dict | None:
+    """Extract only explicit dates in two documented partial-notice forms.
+
+    This is review metadata, not an annual schedule, completeness claim, or
+    evidence token. Extension starts and effects on previous makeup dates
+    deliberately remain unresolved. Unsupported clauses return None.
+    """
+    if type(year) is not int or type(published_on) is not date or not isinstance(text, str):
+        return None
+    if len(text) > 512 * 1024 or published_on.year not in (year - 1, year):
+        return None
+    adjustment = f"国务院办公厅关于调整{year}年劳动节假期安排的通知"
+    extension = f"国务院办公厅关于延长{year}年春节假期的通知"
+    if title not in (adjustment, extension):
+        return None
+    body = re.sub(r"\s+", "", text)
+    # A page's navigation/title alone is not a signed schedule clause.
+    # The signature may precede publication (e.g. 2020-01-26 vs 01-27).
+    signatures = list(re.finditer(r"国务院办公厅(\d{4})年(\d{1,2})月(\d{1,2})日", body))
+    for signature in signatures:
+        try:
+            signed = date(*(int(v) for v in signature.groups()))
+            if not date(year - 1, 1, 1) <= signed <= published_on:
+                continue
+            start = body.rfind(title, 0, signature.start())
+            if start < 0:
+                continue
+            article = body[start + len(title):signature.start()]
+            first = article.find("一、")
+            second = article.find("二、", first + 2)
+            if first < 0 or second < 0:
+                continue
+            clause = re.sub(r"（[^（）]*）|\([^()]*\)", "", article[first + 2:second])
+            if title == extension:
+                match = re.fullmatch(rf"延长{year}年春节假期至" + _DATE
+                    + "，" + _DATE + "起正常上班。", clause)
+                if match is None:
+                    continue
+                m, d, rm, rd = (int(v) for v in match.groups())
+                last, resume = date(year, m, d), date(year, rm, rd)
+                if resume != last + timedelta(days=1):
+                    continue
+                return {"kind": "EXPLICIT_EXTENSION_CLAUSE", "festival": "春节",
+                        "holiday_end": last.isoformat(), "resume_work_on": resume.isoformat(),
+                        "signed_on": signed.isoformat(), "scope": "FIRST_CLAUSE_ONLY",
+                        "can_authorize_execution": False}
+            if not clause.startswith(f"{year}年"):
+                continue
+            clause = clause[len(f"{year}年"):]
+            period = _PERIOD.match(clause)
+            if period is None:
+                continue
+            m, d, em, ed, count = period.groups()
+            if ed is None:
+                continue
+            begin, end = date(year, int(m), int(d)), date(year, int(em or m), int(ed))
+            if (end - begin).days + 1 != int(count) or not 1 <= int(count) <= 31:
+                continue
+            tail = clause[period.end():]
+            if _MAKEUP.fullmatch(tail) is None:
+                continue
+            makeup = [date(year, int(m), int(d)) for m, d in re.findall(_DATE, tail)]
+            if len(set(makeup)) != len(makeup) or any(begin <= day <= end for day in makeup):
+                continue
+            return {"kind": "EXPLICIT_ADJUSTMENT_CLAUSE", "festival": "劳动节",
+                    "holiday_start": begin.isoformat(), "holiday_end": end.isoformat(),
+                    "makeup_workdays": [day.isoformat() for day in sorted(makeup)],
+                    "signed_on": signed.isoformat(), "scope": "FIRST_CLAUSE_ONLY",
+                    "can_authorize_execution": False}
+        except (ValueError, TypeError, OverflowError):
+            continue
+    return None
+
+
 def parse_verified_government_notice(
     text: str, *, year: int, source_url: str, notice_id: str,
     published_on: date, observed_at: datetime, expires_at: datetime,

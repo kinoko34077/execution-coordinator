@@ -211,6 +211,55 @@ class CorrectionScanTests(unittest.TestCase):
             self.assertEqual(r["status"], "INCOMPLETE")
             self.assertEqual(r["candidates"][0]["status"], "INDEX_CANDIDATE")
 
+    def test_historical_partial_clauses_only_describe_explicit_dates(self):
+        # Historical central notices (links in EC #235). The URL and fresh
+        # observation in this test are synthetic, not historical live evidence.
+        fixtures = (
+            (2019, "2019.03.22", "国务院办公厅关于调整2019年劳动节假期安排的通知",
+             "一、2019年5月1日至4日放假调休，共4天。4月28日（星期日）、5月5日（星期日）上班。",
+             "国务院办公厅2019年3月22日",
+             {"kind": "EXPLICIT_ADJUSTMENT_CLAUSE", "festival": "劳动节",
+              "holiday_start": "2019-05-01", "holiday_end": "2019-05-04",
+              "makeup_workdays": ["2019-04-28", "2019-05-05"], "signed_on": "2019-03-22"}),
+            (2020, "2020.01.27", "国务院办公厅关于延长2020年春节假期的通知",
+             "一、延长2020年春节假期至2月2日（农历正月初九，星期日），2月3日（星期一）起正常上班。",
+             "国务院办公厅2020年1月26日",
+             {"kind": "EXPLICIT_EXTENSION_CLAUSE", "festival": "春节",
+              "holiday_end": "2020-02-02", "resume_work_on": "2020-02-03", "signed_on": "2020-01-26"}),
+        )
+        for year, publication, title, clause, signature, expected in fixtures:
+            with self.subTest(year=year):
+                at = datetime(year, 6, 1, tzinfo=timezone.utc)
+                row = dict(self.row(), title=title, pubtimeStr=publication)
+                text = title + clause + "二、其他事项另行通知。" + signature
+                with patch("kinotch_time_policy.official._search_government_rows", return_value=[row]):
+                    report = scan_holiday_corrections(year, now=lambda: at,
+                        fetch=lambda url: self.page(url, text=text, at=at))
+                entry = report["candidates"][0]
+                self.assertEqual(entry["status"], "DOCUMENT_CANDIDATE")
+                self.assertEqual(entry["partial_schedule"], dict(expected,
+                    scope="FIRST_CLAUSE_ONLY", can_authorize_execution=False))
+                self.assertNotIn("holidays", entry)
+                self.assertNotIn("revision", entry)
+
+    def test_partial_clause_rejects_unsupported_or_unsigned_text(self):
+        from kinotch_time_policy.sources import describe_partial_notice_clause
+        from datetime import date
+        title = "国务院办公厅关于调整2019年劳动节假期安排的通知"
+        clause = "一、2019年5月1日至4日放假调休，共4天。4月28日、5月5日上班。"
+        signature = "国务院办公厅2019年3月22日"
+        for text in (title, title+clause+signature, title+clause+"二、其他。"+
+                     "国务院办公厅2019年3月23日", title+clause.replace("4天","5天")+
+                     "二、其他。"+signature, title+clause.replace("4月28日","5月1日")+
+                     "二、其他。"+signature):
+            with self.subTest(text=text):
+                self.assertIsNone(describe_partial_notice_clause(text, title=title,
+                    year=2019, published_on=date(2019,3,22)))
+        extension = "国务院办公厅关于延长2020年春节假期的通知"
+        self.assertIsNone(describe_partial_notice_clause(
+            extension+"一、延长2020年春节假期至2月2日，2月4日起正常上班。二、其他。国务院办公厅2020年1月26日",
+            title=extension, year=2020, published_on=date(2020,1,27)))
+
     def test_report_and_cli_reuse_scan_without_replacing_annual_evidence(self):
         scan = {"year": 2026, "status": "SCANNED", "candidates": [self.row()],
                 "proves_no_correction": False}
