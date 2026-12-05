@@ -7,7 +7,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
-from email.utils import parsedate_to_datetime
 from hashlib import sha256
 from html.parser import HTMLParser
 import http.client
@@ -19,7 +18,7 @@ from threading import Lock
 import urllib.request
 from urllib.parse import urlencode
 
-from .acquisition import _NoRedirect
+from .acquisition import _NoRedirect, _http_observed_at
 from .deepseek_pricing import DeepSeekPricingCalendar
 from .holidays import HolidaySnapshot, _utc
 from .evidence import _attach, _verified
@@ -99,12 +98,9 @@ def fetch_official_page(url: str) -> OfficialPage:
             age = response.headers.get("Age", "0")
     except http.client.HTTPException as error:
         raise OSError("official response incomplete") from error
-    if len(raw) > _MAX_HTML or not response_date or not age.isascii() or not age.isdecimal():
-        raise ValueError("official response metadata or size invalid")
-    # Account for CDN cache age instead of treating a cached response as a
-    # brand-new observation. The host's trusted UTC clock is the upper bound.
-    observed = min(datetime.now(timezone.utc), _utc(parsedate_to_datetime(response_date)))
-    observed -= timedelta(seconds=int(age))
+    if len(raw) > _MAX_HTML:
+        raise ValueError("official response size invalid")
+    observed = _http_observed_at(response_date, age, datetime.now(timezone.utc))
     page = OfficialPage(url, _visible(raw.decode("utf-8")), observed,
                         sha256(raw).hexdigest())
     return _attach(page, "official-page", page._evidence_key())
@@ -163,6 +159,7 @@ def load_official_notice(
     now: Callable[[], datetime] | None = None,
     on_accepted: Callable[[OfficialPage], None] | None = None,
     latest_revision: str | None = None,
+    require_primary: bool = False,
 ) -> HolidaySnapshot:
     """Parse a first-party notice; freshness policy is explicit, not guessed."""
     if not isinstance(lifetime, timedelta) or not timedelta(0) < lifetime <= MAX_HOLIDAY_EVIDENCE_AGE:
@@ -172,8 +169,9 @@ def load_official_notice(
     pinned = CN_NOTICE_LOCATORS.get(locator.year)
     if pinned is None or locator != pinned:
         raise ValueError("official notice locator is not independently pinned")
+    urls = (pinned.url,) if require_primary else (pinned.url, *_CN_NOTICE_MIRRORS.get(pinned.year, ()))
     return _load_notice(pinned, lifetime=lifetime, fetch=fetch, now=now,
-                        urls=(pinned.url, *_CN_NOTICE_MIRRORS.get(pinned.year, ())),
+                        urls=urls,
                         on_accepted=on_accepted, latest_revision=latest_revision)
 
 
@@ -246,7 +244,7 @@ def _search_government_rows(query: str, *, now: Callable[[], datetime]) -> list 
         if len(raw) > 256 * 1024 or not stamp or not age.isascii() or not age.isdecimal():
             return None
         at = _utc(now())
-        observed = min(at, _utc(parsedate_to_datetime(stamp))) - timedelta(seconds=int(age))
+        observed = _http_observed_at(stamp, age, at)
         if not observed <= at < observed + MAX_HOLIDAY_EVIDENCE_AGE:
             return None
         obj = json.loads(raw, object_pairs_hook=_unique_object)

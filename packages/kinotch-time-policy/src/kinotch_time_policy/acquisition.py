@@ -31,6 +31,17 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def _http_observed_at(stamp: str, age: str, at: datetime) -> datetime:
+    """Use actual HTTP observation metadata; never renew a future date."""
+    if not stamp or not isinstance(age, str) or not age.isascii() or not age.isdecimal():
+        raise ValueError("HTTP observation metadata invalid")
+    at = _utc(at)
+    dated = _utc(parsedate_to_datetime(stamp))
+    if dated > at:
+        raise ValueError("HTTP observation date is in the future")
+    return dated - timedelta(seconds=int(age))
+
+
 def _read_public_json(url: str, *, now: Callable[[], datetime] | None = None):
     """Existing bounded transport; metadata is required for a new observation."""
     if not isinstance(url, str) or _ENDPOINTS.fullmatch(url) is None:
@@ -56,11 +67,7 @@ def _read_public_json(url: str, *, now: Callable[[], datetime] | None = None):
     payload = json.loads(raw, object_pairs_hook=_unique_object)
     if now is None:
         return payload
-    if not stamp or not isinstance(age, str) or not age.isascii() or not age.isdecimal():
-        raise ValueError("annual API observation metadata invalid")
-    at = _utc(now())
-    observed = min(at, _utc(parsedate_to_datetime(stamp))) - timedelta(seconds=int(age))
-    return payload, observed
+    return payload, _http_observed_at(stamp, age, now())
 
 
 def fetch_public_json(url: str) -> object:
@@ -105,6 +112,7 @@ def build_china_calendar(
     acquired: dict[int, VerifiedAnnualReference] = {}
     bundled: dict[int, HolidaySnapshot] = {}
     correction_floor: dict[int, date] = {}
+    unresolved_official: set[int] = set()
 
     def local_bundle(year: int) -> HolidaySnapshot | None:
         at = _utc(clock())
@@ -127,6 +135,8 @@ def build_china_calendar(
         return year not in correction_floor or published > correction_floor[year]
 
     def current_reference(year: int) -> VerifiedAnnualReference | None:
+        if year in unresolved_official:
+            return None
         at = _utc(clock())
         candidates = [ref for ref in prior_references(year)
                       if after_correction(year, ref.published_on)]
@@ -157,7 +167,8 @@ def build_china_calendar(
         # A stale government observation is not renewed: require a new API
         # observation, and keep its actual provenance and shorter lifetime.
         baseline = _bundled_baseline(year, lifetime=notice_lifetime)
-        if baseline is None or not after_correction(year, baseline.published_on):
+        if (baseline is None or year in unresolved_official
+                or not after_correction(year, baseline.published_on)):
             return None
         prior = prior_references(year)
         if any(ref.revision != baseline.revision for ref in prior):
@@ -218,6 +229,8 @@ def build_china_calendar(
                 snap = load_discovered_notice(year, lifetime=notice_lifetime, now=clock)
             else:
                 options = {"latest_revision": latest.revision} if latest is not None else {}
+                if year in unresolved_official:
+                    options["require_primary"] = True
                 try:
                     snap = load_official_notice(loc, lifetime=notice_lifetime, now=clock, **options)
                 except OfficialNoticeUnavailable:
@@ -225,6 +238,10 @@ def build_china_calendar(
                     snap = replacement(year) if year in correction_floor else (
                         corroborate(year) if fetch is fetch_public_json else None)
                     return accept(year, snap)
+                except ValueError:
+                    # A later outage cannot reopen the old API/mirror path.
+                    unresolved_official.add(year)
+                    return None
             if type(snap) is HolidaySnapshot and snap.source_verified:
                 note_corrections(year, snap.published_on)
             if year in correction_floor and (type(snap) is not HolidaySnapshot
@@ -244,6 +261,7 @@ def build_china_calendar(
                     or (ref.observed_at == previous.observed_at and ref != previous)):
                 return None
         acquired[year] = ref
+        unresolved_official.discard(year)
         return snap
 
     files = AnnualNoticeFiles(directory, current_reference) if directory is not None else None

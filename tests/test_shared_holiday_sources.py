@@ -800,6 +800,9 @@ class IndependentAPIFallbackTests(unittest.TestCase):
             reply.headers = {"Date": format_datetime(self.AT, usegmt=True), "Age":"60"}
             _, observed = _read_public_json(self.TIMOR, now=lambda: self.AT)
             self.assertEqual(observed, self.AT-timedelta(seconds=60))
+            reply.headers = {"Date": format_datetime(self.AT+timedelta(days=1), usegmt=True), "Age": "0"}
+            with self.assertRaises(ValueError):
+                _read_public_json(self.TIMOR, now=lambda: self.AT)
             reply.headers = {}
             with self.assertRaises(ValueError):
                 _read_public_json(self.TIMOR, now=lambda: self.AT)
@@ -854,6 +857,30 @@ class IndependentAPIFallbackTests(unittest.TestCase):
             source.side_effect = OfficialNoticeUnavailable("government outage")
             self.assertFalse(cal.refresh(2026))
             self.assertIs(cal.lookup(day, at=clock[0]).kind, DayKind.UNKNOWN)
+            api.assert_not_called()
+
+    def test_recognized_invalid_official_stays_blocked_across_later_outage(self):
+        from kinotch_time_policy.official import OfficialNoticeUnavailable
+        clock = [self.AT]
+        day = date(2026, 10, 1)
+        with patch("kinotch_time_policy.official.load_official_notice",
+                   side_effect=ValueError("recognized unresolved official content")) as source, patch(
+                "kinotch_time_policy.acquisition._read_public_json") as api:
+            cal = build_china_calendar(now=lambda: clock[0])
+            self.assertFalse(cal.refresh(2026))
+            clock[0] += timedelta(minutes=5)
+            source.side_effect = OfficialNoticeUnavailable("government outage")
+            self.assertFalse(cal.refresh(2026))
+            self.assertTrue(source.call_args.kwargs["require_primary"])
+            self.assertIs(cal.lookup(day, at=clock[0]).kind, DayKind.UNKNOWN)
+            api.assert_not_called()
+            clock[0] += timedelta(minutes=5)
+            source.side_effect = None
+            source.return_value = snapshot(DATA[0], observed_at=clock[0],
+                                           expires_at=clock[0]+timedelta(days=1))
+            self.assertTrue(cal.refresh(2026))
+            self.assertTrue(source.call_args.kwargs["require_primary"])
+            self.assertIs(cal.lookup(day, at=clock[0]).kind, DayKind.HOLIDAY)
             api.assert_not_called()
 
     def test_recognized_invalid_primary_not_masked_by_valid_old_mirror(self):
