@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 import http.client
 import json
 from pathlib import Path
@@ -10,7 +11,11 @@ from typing import Callable
 import urllib.request
 
 from .calendar import HolidayCalendar, VerifiedLoader
-from .sources import FetchJSON, ReferenceForYear, VerifiedAnnualReference, timor_loader, holiday_cn_loader
+from .sources import (
+    FetchJSON, ReferenceForYear, VerifiedAnnualReference, timor_loader, holiday_cn_loader,
+    parse_timor, parse_holiday_cn, _TIMOR_URL, _HOLIDAY_CN_URL,
+)
+from .evidence import _attach
 from .holidays import HolidaySnapshot, _utc
 from .storage import AnnualNoticeFiles, _unique_object
 
@@ -26,28 +31,41 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def fetch_public_json(url: str) -> object:
-    """Fixed public GET, no credentials/redirects, bounded body/socket timeout.
-
-    The timeout is a socket-operation bound, not a hard end-to-end DNS
-    deadline. Runtime owners with stricter deadlines may inject a verified
-    bounded fetch transport. This function is never called by classify().
-    """
+def _read_public_json(url: str, *, now: Callable[[], datetime] | None = None):
+    """Existing bounded transport; metadata is required for a new observation."""
     if not isinstance(url, str) or _ENDPOINTS.fullmatch(url) is None:
         raise ValueError("unsupported public annual source")
     request = urllib.request.Request(url, headers={
         "Accept": "application/json",
         "User-Agent": "kinotch-time-policy/0.1",
+        "Cache-Control": "no-cache",
     }, method="GET")
     opener = urllib.request.build_opener(_NoRedirect)
     try:
         with opener.open(request, timeout=5) as response:
             raw = response.read(_MAX_RESPONSE + 1)
+            if now is not None:
+                if response.geturl() != url:
+                    raise ValueError("unexpected annual source URL")
+                stamp = response.headers.get("Date")
+                age = response.headers.get("Age", "0")
     except http.client.HTTPException as error:
         raise OSError("public annual response incomplete") from error
     if len(raw) > _MAX_RESPONSE:
         raise ValueError("public annual response too large")
-    return json.loads(raw, object_pairs_hook=_unique_object)
+    payload = json.loads(raw, object_pairs_hook=_unique_object)
+    if now is None:
+        return payload
+    if not stamp or not isinstance(age, str) or not age.isascii() or not age.isdecimal():
+        raise ValueError("annual API observation metadata invalid")
+    at = _utc(now())
+    observed = min(at, _utc(parsedate_to_datetime(stamp))) - timedelta(seconds=int(age))
+    return payload, observed
+
+
+def fetch_public_json(url: str) -> object:
+    """Fixed public GET, bounded body/socket timeout; payload alone grants no freshness."""
+    return _read_public_json(url)
 
 
 def build_china_calendar(
@@ -61,12 +79,11 @@ def build_china_calendar(
 ) -> HolidayCalendar:
     """Self-contained CN annual acquisition, no consumer-specific source code.
 
-    A trusted owner may supply an already verified current reference, e.g.
-    when reconstructing a lost payload. Without one, go directly to the
-    official notice: fetching third-party data first cannot prove freshness.
-    The first independently verified result wins. Official acquisition seeds
-    the in-process reference automatically; the local file contains only
-    the annual exception payload, never authority or invented freshness.
+    A current verified reference permits payload reconstruction without
+    renewed freshness. Otherwise prefer official acquisition. Only when
+    official paths are unavailable (not conflicting) may a fresh public API
+    corroborate the complete reviewed government calendar. No guessed dates,
+    arbitrary payload authority or expiry extension without a new observation.
 
     The reviewed immutable package supplies bounded bootstrap observations.
     No new scheduler, credentials or execution rights; a raw cache file
@@ -76,8 +93,9 @@ def build_china_calendar(
     establish independent authority.
     """
     # Delayed import avoids a cycle with official's shared HTTP handler.
-    from .official import CN_NOTICE_LOCATORS, MAX_HOLIDAY_EVIDENCE_AGE, load_official_notice, load_discovered_notice
-    from .bundled import bundled_notice
+    from .official import (CN_NOTICE_LOCATORS, MAX_HOLIDAY_EVIDENCE_AGE,
+                           OfficialNoticeUnavailable, load_official_notice, load_discovered_notice)
+    from .bundled import bundled_notice, _bundled_baseline
 
     if (not isinstance(notice_lifetime, timedelta)
             or not timedelta(0) < notice_lifetime <= MAX_HOLIDAY_EVIDENCE_AGE):
@@ -126,6 +144,48 @@ def build_china_calendar(
         # The package's older data cannot mask a newer trusted observation.
         return snap if VerifiedAnnualReference.from_snapshot(snap) == ref else None
 
+    def prior_references(year: int) -> tuple:
+        supplied = reference_for(year) if reference_for is not None else None
+        return tuple(ref for ref in (acquired.get(year), supplied, bundle_reference(year))
+                     if type(ref) is VerifiedAnnualReference and ref.year == year
+                     and ref.source_verified)
+
+    def corroborate(year: int) -> HolidaySnapshot | None:
+        # Only existing government dates may be recovered from third parties.
+        # A stale government observation is not renewed: require a new API
+        # observation, and keep its actual provenance and shorter lifetime.
+        baseline = _bundled_baseline(year, lifetime=notice_lifetime)
+        if baseline is None:
+            return None
+        prior = prior_references(year)
+        if any(ref.revision != baseline.revision for ref in prior):
+            return None
+        for template, parse in ((_TIMOR_URL, parse_timor), (_HOLIDAY_CN_URL, parse_holiday_cn)):
+            url = template.format(year=year)
+            try:
+                payload, observed = _read_public_json(url, now=clock)
+                expires = observed + min(notice_lifetime, timedelta(days=1))
+                if not baseline.observed_at <= observed <= _utc(clock()) < expires:
+                    continue
+                holidays, makeup = parse(payload, year)
+            except (OSError, ValueError, TypeError, AttributeError, OverflowError):
+                continue
+            # A valid but different schedule may be a correction, not an
+            # outage. Do not pick a second source merely because it agrees.
+            if holidays != baseline.holidays or makeup != baseline.makeup_workdays:
+                return None
+            snap = HolidaySnapshot.from_verified_notice({
+                "region": "CN", "year": year, "complete": True,
+                "source_url": baseline.source_url, "notice_id": baseline.notice_id,
+                "published_on": baseline.published_on.isoformat(),
+                "holidays": sorted(d.isoformat() for d in holidays),
+                "makeup_workdays": sorted(d.isoformat() for d in makeup),
+            }, observed_at=observed, expires_at=expires, retrieved_url=url)
+            if snap.revision != baseline.revision:
+                return None
+            return _attach(snap, "annual-notice", snap._evidence_key())
+        return None
+
     def official(year: int) -> HolidaySnapshot | None:
         if government_loader is not None:
             snap = government_loader(year)
@@ -134,18 +194,31 @@ def build_china_calendar(
             if loc is None:
                 snap = load_discovered_notice(year, lifetime=notice_lifetime, now=clock)
             else:
-                snap = load_official_notice(loc, lifetime=notice_lifetime, now=clock)
+                prior = prior_references(year)
+                revisions = {ref.revision for ref in prior}
+                if len(revisions) > 1:
+                    # An older bundled revision is not a competing current
+                    # official reference; use the most recent trusted one.
+                    latest = max(prior, key=lambda ref: ref.observed_at)
+                    if any(ref.observed_at == latest.observed_at and ref.revision != latest.revision
+                           for ref in prior):
+                        return None
+                    revisions = {latest.revision}
+                options = {"latest_revision": next(iter(revisions))} if revisions else {}
+                try:
+                    snap = load_official_notice(loc, lifetime=notice_lifetime, now=clock, **options)
+                except OfficialNoticeUnavailable:
+                    # A real public fetch is required. Injected payload-only
+                    # transports cannot supply a fresh observation.
+                    snap = corroborate(year) if fetch is fetch_public_json else None
         if (type(snap) is not HolidaySnapshot or snap.year != year
                 or not snap.source_verified
                 or not snap.observed_at <= _utc(clock()) < snap.expires_at):
             return None
         ref = VerifiedAnnualReference.from_snapshot(snap)
-        supplied = reference_for(year) if reference_for is not None else None
-        for previous in (acquired.get(year), supplied, bundle_reference(year)):
-            if (type(previous) is VerifiedAnnualReference and previous.year == year
-                    and previous.source_verified
-                    and (ref.observed_at < previous.observed_at
-                         or (ref.observed_at == previous.observed_at and ref != previous))):
+        for previous in prior_references(year):
+            if (ref.observed_at < previous.observed_at
+                    or (ref.observed_at == previous.observed_at and ref != previous)):
                 return None
         acquired[year] = ref
         return snap
