@@ -1,7 +1,7 @@
 """Local annual evidence cache and bounded, ordered refresh.
 
 The loader boundary is intentionally *verified* evidence, not arbitrary JSON.
-Production loaders must independently verify the complete official notice.
+Production loaders must verify complete dates against the government notice.
 No network, scheduler, secret, pricing rule, or execution authority lives here.
 """
 from __future__ import annotations
@@ -29,6 +29,7 @@ class HolidayDecision:
     observed_at: datetime | None = None
     expires_at: datetime | None = None
     coverage_year: int | None = None
+    retrieved_url: str | None = None
 
 
 class HolidayCalendar:
@@ -88,7 +89,8 @@ class HolidayCalendar:
                 "published_on": snap.published_on.isoformat(),
                 "holidays": sorted(d.isoformat() for d in snap.holidays),
                 "makeup_workdays": sorted(d.isoformat() for d in snap.makeup_workdays),
-            }, observed_at=snap.observed_at, expires_at=snap.expires_at)
+            }, observed_at=snap.observed_at, expires_at=snap.expires_at,
+               retrieved_url=snap.retrieved_url)
         except (AttributeError, TypeError, ValueError, OverflowError):
             return False
         if checked != snap:
@@ -212,9 +214,10 @@ class HolidayCalendar:
             if snap is None:
                 return HolidayDecision(region, day, DayKind.UNKNOWN,
                                        "annual_evidence_unavailable_or_expired")
-            return HolidayDecision(region, day, kind, "verified_annual_notice",
+            reason = "verified_api_corroboration" if snap.retrieved_url else "verified_annual_notice"
+            return HolidayDecision(region, day, kind, reason,
                                    snap.source_url, snap.revision, snap.observed_at,
-                                   snap.expires_at, snap.year)
+                                   snap.expires_at, snap.year, snap.retrieved_url)
 
     def prepare(self, day: date, *, region: str = "CN", next_year: bool = False) -> bool:
         """Refresh the needed year once; optionally prefetch next year.

@@ -702,3 +702,145 @@ class OfficialNoticeDiscoveryTests(unittest.TestCase):
                 self.assertTrue(cal.prepare(date(2028, 1, 1)))
                 self.assertIs(cal.lookup(date(2028, 1, 1), at=self.AT).kind, DayKind.HOLIDAY)
             self.assertEqual(discover.call_count, 1)
+
+
+class IndependentAPIFallbackTests(unittest.TestCase):
+    # Use the reviewed date sets, but synthetic observation/transport only.
+    AT = datetime(2026, 12, 20, 12, tzinfo=timezone.utc)
+    TIMOR = "https://timor.tech/api/holiday/year/2026/"
+    OTHER = "https://raw.githubusercontent.com/NateScarlet/holiday-cn/master/2026.json"
+
+    def exercise(self, *, mode, clock=None):
+        from kinotch_time_policy.official import OfficialNoticeUnavailable
+        clock = clock or [self.AT]
+        calls = []
+        def read(url, *, now):
+            calls.append(url)
+            if mode in ("all_down", "second", "unknown_paper") and url == self.TIMOR:
+                raise OSError("first source unavailable")
+            if mode == "all_down":
+                raise OSError("second source unavailable")
+            payload = response(dict(DATA[0], source_url=CN_NOTICE_LOCATORS[2026].url), url == self.TIMOR)
+            if mode == "conflict" and url == self.TIMOR:
+                del payload["holiday"]["10-01"]
+            if mode == "unknown_paper" and url == self.OTHER:
+                payload["papers"].append("https://www.gov.cn/zhengce/content/202612/content_9999999.htm")
+            stamp = clock[0]-timedelta(days=2) if mode == "stale" else clock[0]
+            return payload, stamp
+        with patch("kinotch_time_policy.official.load_official_notice",
+                   side_effect=OfficialNoticeUnavailable("official outage")), patch(
+                   "kinotch_time_policy.acquisition._read_public_json", side_effect=read):
+            cal = build_china_calendar(now=lambda: clock[0])
+            ok = cal.prepare(date(2026, 10, 1))
+            if ok:
+                for _ in range(10):
+                    self.assertTrue(cal.prepare(date(2026, 10, 1)))
+            result = cal.lookup(date(2026, 10, 1), at=clock[0])
+        return ok, result, calls, cal
+
+    def test_one_available_source_is_enough_with_fresh_complete_match(self):
+        for mode, expected in (("first", [self.TIMOR]), ("second", [self.TIMOR, self.OTHER])):
+            with self.subTest(mode=mode):
+                ok, result, calls, cal = self.exercise(mode=mode)
+                self.assertTrue(ok)
+                self.assertIs(result.kind, DayKind.HOLIDAY)
+                self.assertEqual(result.reason, "verified_api_corroboration")
+                self.assertEqual(result.source_url, CN_NOTICE_LOCATORS[2026].url)
+                self.assertEqual(result.retrieved_url, expected[-1])
+                self.assertEqual(result.observed_at, self.AT)
+                self.assertEqual(result.expires_at, self.AT+timedelta(days=1))
+                self.assertEqual(calls, expected)
+                self.assertIs(cal.lookup(date(2026, 10, 10), at=self.AT).kind, DayKind.MAKEUP_WORKDAY)
+                self.assertIs(cal.lookup(date(2026, 10, 1), at=result.expires_at).kind, DayKind.UNKNOWN)
+
+    def test_outage_stale_or_conflicting_valid_data_is_not_permission(self):
+        for mode, expected in (("all_down", [self.TIMOR, self.OTHER]),
+                               ("stale", [self.TIMOR, self.OTHER]),
+                               ("conflict", [self.TIMOR]), ("unknown_paper", [self.TIMOR, self.OTHER])):
+            with self.subTest(mode=mode):
+                ok, result, calls, _ = self.exercise(mode=mode)
+                self.assertFalse(ok)
+                self.assertIs(result.kind, DayKind.UNKNOWN)
+                self.assertEqual(calls, expected)
+
+    def test_official_ambiguity_and_known_changed_revision_do_not_fall_back_to_old_dates(self):
+        from kinotch_time_policy.official import OfficialNoticeUnavailable
+        day = date(2026, 10, 1)
+        changed = dict(DATA[0], holidays=[d for d in DATA[0]["holidays"] if d != day.isoformat()])
+        reference = VerifiedAnnualReference.from_snapshot(snapshot(changed,
+            observed_at=self.AT-timedelta(days=2), expires_at=self.AT-timedelta(days=1)))
+        for error, ref in ((ValueError("ambiguous official text"), None),
+                           (OfficialNoticeUnavailable("outage"), reference)):
+            with patch("kinotch_time_policy.official.load_official_notice", side_effect=error), patch(
+                    "kinotch_time_policy.acquisition._read_public_json") as read:
+                cal = build_china_calendar(now=lambda: self.AT, reference_for=lambda year: ref)
+                self.assertFalse(cal.prepare(day))
+                self.assertIs(cal.lookup(day, at=self.AT).kind, DayKind.UNKNOWN)
+                read.assert_not_called()
+
+    def test_api_metadata_requires_exact_url_and_http_date_accounts_for_age(self):
+        from kinotch_time_policy.acquisition import _read_public_json
+        with patch("kinotch_time_policy.acquisition.urllib.request.build_opener") as build:
+            reply = MagicMock()
+            build.return_value.open.return_value.__enter__.return_value = reply
+            reply.geturl.return_value = self.TIMOR
+            reply.read.return_value = json.dumps(response(DATA[0], True)).encode()
+            reply.headers = {"Date": format_datetime(self.AT, usegmt=True), "Age":"60"}
+            _, observed = _read_public_json(self.TIMOR, now=lambda: self.AT)
+            self.assertEqual(observed, self.AT-timedelta(seconds=60))
+            reply.headers = {}
+            with self.assertRaises(ValueError):
+                _read_public_json(self.TIMOR, now=lambda: self.AT)
+            reply.headers = {"Date": format_datetime(self.AT, usegmt=True)}
+            reply.geturl.return_value = "https://example.invalid/"
+            with self.assertRaises(ValueError):
+                _read_public_json(self.TIMOR, now=lambda: self.AT)
+
+    def test_official_transport_failure_distinct_from_fresh_invalid_document(self):
+        from kinotch_time_policy.official import OfficialNoticeUnavailable
+        loc = CN_NOTICE_LOCATORS[2026]
+        def down(url):
+            raise TimeoutError()
+        with self.assertRaises(OfficialNoticeUnavailable):
+            load_official_notice(loc, lifetime=timedelta(days=7), fetch=down, now=lambda: self.AT)
+        def broken(url):
+            if url != loc.url:
+                raise TimeoutError()
+            page = OfficialPage(url, "invalid official document", self.AT, "a"*64)
+            return _attach(page, "official-page", page._evidence_key())
+        with self.assertRaises(OfficialNoticeUnavailable):
+            load_official_notice(loc, lifetime=timedelta(days=7), fetch=broken, now=lambda: self.AT)
+        def unclear(url):
+            if url != loc.url:
+                raise TimeoutError()
+            body = TEXT[2026].replace("共3天。", "共4天。", 1) + "2025年11月4日"
+            page = OfficialPage(url, body, self.AT, "a"*64)
+            return _attach(page, "official-page", page._evidence_key())
+        with self.assertRaises(ValueError) as failure:
+            load_official_notice(loc, lifetime=timedelta(days=7), fetch=unclear, now=lambda: self.AT)
+        self.assertNotIsInstance(failure.exception, OfficialNoticeUnavailable)
+
+
+    def test_actual_start_policy_on_holiday_with_independent_api_or_all_outage(self):
+        from kinotch_time_policy.official import OfficialNoticeUnavailable
+        from kinotch_time_policy.runtime import DeepSeekTimePolicy
+        from test_shared_refresh_candidate import TERMS
+        at = datetime(2027, 1, 1, 2, tzinfo=timezone.utc)
+        for available in (True, False):
+            calls = []
+            def read(url, *, now):
+                calls.append(url)
+                if not available:
+                    raise OSError("all public sources down")
+                return response(DATA[1], True), at
+            def price_page(url):
+                page = OfficialPage(url, TERMS, at, "b"*64)
+                return _attach(page, "official-page", page._evidence_key())
+            with patch("kinotch_time_policy.official.load_official_notice",
+                       side_effect=OfficialNoticeUnavailable("official outage")), patch(
+                       "kinotch_time_policy.acquisition._read_public_json", side_effect=read):
+                policy = DeepSeekTimePolicy(now=lambda: at,
+                    pricing=PricingEvidenceCache(now=lambda: at, fetch=price_page),
+                    holidays=build_china_calendar(now=lambda: at))
+                self.assertEqual(policy.evaluate_start().allowed, available)
+                self.assertEqual(len(calls), 1 if available else 2)
