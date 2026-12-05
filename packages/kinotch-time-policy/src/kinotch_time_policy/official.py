@@ -429,6 +429,7 @@ def load_replacement_notice(
     year: int, *, published_after: date, lifetime: timedelta,
     fetch: Callable[[str], OfficialPage] = fetch_official_page,
     now: Callable[[], datetime] | None = None,
+    on_accepted: Callable[[OfficialPage], None] | None = None,
 ) -> HolidaySnapshot | None:
     """Accept only a complete, uniquely identified later central annual notice.
 
@@ -445,7 +446,7 @@ def load_replacement_notice(
         return None
     try:
         return _load_notice(locator, lifetime=lifetime, fetch=fetch, now=clock,
-                            urls=(locator.url,))
+                            urls=(locator.url,), on_accepted=on_accepted)
     except (OSError, ValueError, TypeError, AttributeError, OverflowError):
         return None
 

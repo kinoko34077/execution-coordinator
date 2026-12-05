@@ -160,6 +160,66 @@ class BundleCandidateTests(unittest.TestCase):
                 _render(report, now=self.AT)
 
 
+    def test_known_correction_later_complete_notice_roundtrip(self):
+        old = CN_NOTICE_LOCATORS[2026]
+        url = "https://www.gov.cn/zhengce/zhengceku/202611/content_7999998.htm"
+        correction_url = url.replace("7999998", "7999999")
+        title = "国务院办公厅关于调整2026年节假日安排的通知"
+        correction = {"title": title, "url": correction_url, "puborg": "国务院办公厅",
+                      "pubtimeStr": "2026.11.06"}
+        revised = {"title": "国务院办公厅关于2026年部分节假日安排的通知",
+                   "url": url, "puborg": "国务院办公厅",
+                   "pcode": "国办发明电〔2026〕11号", "pubtimeStr": "2026.11.07"}
+        body = (TEXT[2026].replace(old.notice_id, revised["pcode"])
+                .replace("至7日（周三）放假调休，共7天", "至8日（周四）放假调休，共8天")
+                + "2026年11月7日")
+        def fetch(target):
+            if target in (url, correction_url):
+                page = OfficialPage(target, body if target == url else title, self.AT, "b"*64)
+                return _attach(page, "official-page", page._evidence_key())
+            return fixture_page(target, self.AT)
+        def search(query, *, now):
+            if query == revised["title"]:
+                return [{"title": revised["title"], "url": old.url,
+                         "puborg": "国务院办公厅", "pcode": old.notice_id,
+                         "pubtimeStr": "2025.11.04"}, revised]
+            return [correction] if "2026" in query else []
+        with patch("kinotch_time_policy.official._search_government_rows", side_effect=search):
+            report = collect_refresh_candidate(now=lambda: self.AT, fetch=fetch, include_corrections=True)
+            data = self.literals(prepare_bundle_candidate(now=lambda: self.AT, fetch=fetch))
+        self.assertEqual(report["annual"][0]["source_url"], url)
+        self.assertEqual(report["annual"][0]["page_sha256"], "b"*64)
+        self.assertIn("2026-10-08", report["annual"][0]["holidays"])
+        self.assertEqual(data["_NOTICE_LOCATORS"][0], (2026, url, revised["pcode"], "2026-11-07"))
+        installed = {y: NoticeLocator(y, u, n, date.fromisoformat(p))
+                     for y, u, n, p in data["_NOTICE_LOCATORS"]}
+        with patch("kinotch_time_policy.official.CN_NOTICE_LOCATORS", installed), patch.multiple(
+                bundled, **{k: v for k, v in data.items() if k != "_NOTICE_LOCATORS"}):
+            snap = bundled.bundled_notice(2026, at=self.AT, lifetime=timedelta(days=7))
+            self.assertTrue(snap.source_verified)
+            self.assertEqual(snap.revision, report["annual"][0]["revision"])
+            self.assertIn(date(2026, 10, 8), snap.holidays)
+            self.assertIsNone(bundled.bundled_notice(2026, at=snap.expires_at,
+                                                     lifetime=timedelta(days=7)))
+        # The CLI cannot publish the old identity over an unresolved correction,
+        # accept same-day ordering, or substitute an old mirror for the new original.
+        for section, key, value in (
+            ("annual", "retrieved_url", old.url),
+            ("annual", "published_on", "2026-11-06"),
+            ("corrections", "status", "INCOMPLETE"),
+        ):
+            changed = deepcopy(report)
+            changed[section][0][key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                _render(changed, now=self.AT)
+        def no_replacement(query, *, now):
+            return [] if query == revised["title"] else search(query, now=now)
+        with patch("kinotch_time_policy.official._search_government_rows", side_effect=no_replacement):
+            unresolved = collect_refresh_candidate(now=lambda: self.AT, fetch=fetch, include_corrections=True)
+        self.assertEqual(unresolved["annual"][0]["source_url"], old.url)
+        with self.assertRaises(ValueError):
+            _render(unresolved, now=self.AT)
+
     def test_discovered_future_year_roundtrip_without_hand_editing_locator(self):
         # Synthetic publication for an as-yet unpublished year, not live evidence.
         at = datetime(2027, 12, 4, 12, tzinfo=timezone.utc)

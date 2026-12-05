@@ -6,7 +6,7 @@ package update. Output is a report, not a trusted runtime evidence source.
 """
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import json
 import re
 from typing import Callable
@@ -15,10 +15,48 @@ from .holidays import _utc
 from .official import (
     CN_NOTICE_LOCATORS, MAX_HOLIDAY_EVIDENCE_AGE, MAX_PRICING_EVIDENCE_AGE,
     OfficialPage, fetch_official_page, load_official_notice, load_discovered_notice, load_official_pricing,
-    scan_holiday_corrections,
+    scan_holiday_corrections, load_replacement_notice, _GOV_URL,
 )
 
 _BEIJING = timezone(timedelta(hours=8))
+
+
+def _review_correction_floor(scan: dict, year: int, at: datetime) -> date | None:
+    """Only a complete bounded scan can support a reviewed bundle proposal."""
+    if (type(scan) is not dict or scan.get("year") != year
+            or scan.get("status") != "SCANNED"
+            or scan.get("proves_no_correction") is not False
+            or type(scan.get("candidates")) is not list):
+        raise ValueError("incomplete correction scan requires review")
+    dates = []
+    china_day = _utc(at).astimezone(_BEIJING).date()
+    for item in scan["candidates"]:
+        if (type(item) is not dict or item.get("status") != "DOCUMENT_CANDIDATE"
+                or item.get("issuer") not in ("国务院办公厅", "国务院")
+                or not isinstance(item.get("source_url"), str)
+                or _GOV_URL.fullmatch(item["source_url"]) is None
+                or not isinstance(item.get("published_on"), str)
+                or not isinstance(item.get("page_sha256"), str)
+                or re.fullmatch(r"[0-9a-f]{64}", item["page_sha256"]) is None
+                or not isinstance(item.get("observed_at"), str)):
+            raise ValueError("unverified correction candidate requires review")
+        published = date.fromisoformat(item["published_on"])
+        observed = _utc(datetime.fromisoformat(item["observed_at"]))
+        if (published.isoformat() != item["published_on"] or published > china_day
+                or published.year not in (year - 1, year)
+                or not observed <= _utc(at) < observed + MAX_HOLIDAY_EVIDENCE_AGE):
+            raise ValueError("invalid correction observation or publication date")
+        dates.append(published)
+    return max(dates, default=None)
+
+
+def _annual_after_corrections(item: dict, scan: dict, at: datetime) -> bool:
+    try:
+        floor = _review_correction_floor(scan, item["year"], at)
+        return (item["status"] == "OBSERVED_CANDIDATE"
+                and (floor is None or date.fromisoformat(item["published_on"]) > floor))
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+        return False
 
 
 def collect_refresh_candidate(
@@ -85,6 +123,16 @@ def collect_refresh_candidate(
             return "STALE_OR_FUTURE_OBSERVATION"
         return default
 
+    def annual_record(snap, target: int) -> dict:
+        item = record(snap)
+        item.update(
+            year=target, notice_id=snap.notice_id,
+            published_on=snap.published_on.isoformat(), revision=snap.revision,
+            holidays=sorted(day.isoformat() for day in snap.holidays),
+            makeup_workdays=sorted(day.isoformat() for day in snap.makeup_workdays),
+        )
+        return item
+
     annual = []
     for target in (year, year + 1):
         pages.clear()
@@ -101,14 +149,7 @@ def collect_refresh_candidate(
                 annual.append({"year": target, "status": failure(
                     MAX_HOLIDAY_EVIDENCE_AGE, "UNPINNED_YEAR" if locator is None else "UNAVAILABLE")})
                 continue
-            item = record(snap)
-            item.update(
-                year=target, notice_id=snap.notice_id,
-                published_on=snap.published_on.isoformat(), revision=snap.revision,
-                holidays=sorted(day.isoformat() for day in snap.holidays),
-                makeup_workdays=sorted(day.isoformat() for day in snap.makeup_workdays),
-            )
-            annual.append(item)
+            annual.append(annual_record(snap, target))
         except (OSError, ValueError, TypeError, AttributeError, OverflowError, KeyError):
             annual.append({"year": target, "status": failure(MAX_HOLIDAY_EVIDENCE_AGE)})
 
@@ -131,6 +172,31 @@ def collect_refresh_candidate(
 
     corrections = ([scan_holiday_corrections(target, now=clock, fetch=fetch)
                     for target in (year, year + 1)] if include_corrections else [])
+    for index, scan in enumerate(corrections):
+        target = year + index
+        item = annual[index]
+        locator = CN_NOTICE_LOCATORS.get(target)
+        try:
+            floor = _review_correction_floor(scan, target, clock())
+            published = (date.fromisoformat(item["published_on"])
+                         if item["status"] == "OBSERVED_CANDIDATE"
+                         else locator.published_on if locator is not None else None)
+            # Retain the original report on unresolved correction; only a
+            # uniquely identified, independently fetched later complete notice
+            # can replace it. An incomplete scan cannot support a proposal.
+            if floor is None and (published is None or item["status"] == "OBSERVED_CANDIDATE"):
+                continue
+            if floor is not None and published is not None and floor < published and item["status"] == "OBSERVED_CANDIDATE":
+                continue
+            threshold = max(d for d in (floor, published) if d is not None)
+            pages.clear()
+            accepted = None
+            revised = load_replacement_notice(target, published_after=threshold,
+                lifetime=MAX_HOLIDAY_EVIDENCE_AGE, fetch=observe, now=clock, on_accepted=accept)
+            if revised is not None and revised.published_on > threshold:
+                annual[index] = annual_record(revised, target)
+        except (OSError, ValueError, TypeError, AttributeError, OverflowError, KeyError):
+            continue
     finished = clock()
     if rolled_back or finished < started:
         raise ValueError("collection clock moved backwards")
@@ -165,8 +231,9 @@ def main() -> int:
     print(json.dumps(report, ensure_ascii=False, sort_keys=True, indent=2))
     return 0 if (all(item["status"] == "OBSERVED_CANDIDATE"
                      for item in [*report["annual"], report["pricing"]])
-                 and all(item["status"] == "SCANNED" and not item["candidates"]
-                         for item in report.get("corrections", []))) else 1
+                 and all(_annual_after_corrections(item, scan,
+                         datetime.fromisoformat(report["collected_at"]))
+                         for item, scan in zip(report["annual"], report.get("corrections", [])))) else 1
 
 
 if __name__ == "__main__":
