@@ -19,7 +19,7 @@ from .official import (
     _CN_NOTICE_MIRRORS, _PRICE_EN, _PRICE_CN, OfficialPage, fetch_official_page,
     _validate_notice_locator,
 )
-from .refresh_candidate import collect_refresh_candidate, _BEIJING
+from .refresh_candidate import collect_refresh_candidate, _BEIJING, _review_correction_floor
 
 
 def _require(condition: bool, message: str) -> None:
@@ -64,10 +64,8 @@ def _render(report: dict, *, now: datetime) -> str:
         _require(type(rows) is list and len(rows) == 2 and
                  all(type(row) is dict and type(row.get("year")) is int for row in rows)
                  and [row["year"] for row in rows] == years, "invalid year coverage")
-    for scan in corrections:
-        _require(scan.get("status") == "SCANNED" and scan.get("candidates") == []
-                 and scan.get("proves_no_correction") is False,
-                 "correction candidate or incomplete scan requires review")
+    floors = {scan["year"]: _review_correction_floor(scan, scan["year"], now)
+              for scan in corrections}
     previous = {record[0]: record for record in _ANNUAL}
     records, receipts = [], []
     locators = dict(CN_NOTICE_LOCATORS)
@@ -76,14 +74,20 @@ def _render(report: dict, *, now: datetime) -> str:
         locator = locators.get(target)
         observed, expires, digest = _observation(
             item, collected, now, MAX_HOLIDAY_EVIDENCE_AGE)
-        if locator is None:
-            # The report was obtained by the existing official discovery and
-            # full-document parser. Render its locator with its observation
-            # for review, not an executable or automatically trusted update.
+        published = date.fromisoformat(item["published_on"])
+        floor = floors[target]
+        _require(floor is None or published > floor,
+                 "correction candidate requires a later complete official notice")
+        if (locator is None or (item["source_url"], item["notice_id"], published) !=
+                (locator.url, locator.notice_id, locator.published_on)):
+            # A later complete document may replace the pinned identity;
+            # never infer ordering from same-day identities or a newer HTTP receipt.
+            _require(locator is None or published > locator.published_on,
+                     "annual locator publication regressed or conflicts")
             _require(item["retrieved_url"] == item["source_url"],
                      "new locator requires direct first-party observation")
             locator = _validate_notice_locator(target, item["source_url"],
-                item["notice_id"], date.fromisoformat(item["published_on"]), at=observed)
+                item["notice_id"], published, at=observed)
             locators[target] = locator
         _require(item["source_url"] == locator.url and
                  item["retrieved_url"] in (locator.url, *_CN_NOTICE_MIRRORS.get(target, ()))
