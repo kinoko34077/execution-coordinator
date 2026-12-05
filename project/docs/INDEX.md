@@ -2,7 +2,7 @@
 
 ## Current operational state
 
-- `packages/kinotch-time-policy/README.md` — #235 / PR #236 統合済み独立共通休日・料金判定。Python 3.10+。実行経路への接続は devflow #1276 M4 / #1281 の受入後。
+- `packages/kinotch-time-policy/README.md` — #235 / PR #236 統合済み独立共通休日・料金判定。Python 3.10+。両実行経路の共通化は EC #255 / dev_agent #202 でソース統合済み。未完了の更新・実運用条件は devflow #1276 / #1281 と #235 を参照。
 
 - `GPT_LIVENESS_PROJECTION.md` — optional read-only KAEP GPT-response evidence projection, finite freshness and explicit non-authority; F5A–D adapter does not ingest GitHub comments independently.
 
