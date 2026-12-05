@@ -253,6 +253,42 @@ def still_current(ref: str, expected_head: str, gh_token: str) -> bool:
     return isinstance(data, dict) and data.get("state") == "open" and (data.get("head") or {}).get("sha") == expected_head
 
 
+class IncompleteModelOutput(Refused):
+    """An observed provider termination, never an accepted answer."""
+    def __init__(self, reason: object, usage: dict, partial: str | None = None):
+        self.reason = reason if isinstance(reason, str) and reason in {
+            "length", "content_filter", "tool_calls", "insufficient_system_resource", "aborted"
+        } else "unknown"
+        self.usage = usage
+        self.partial = partial if self.reason == "length" else None
+        super().__init__(f"model output incomplete; finish_reason={self.reason}; no review acceptance")
+
+
+def safe_model_usage(result: dict) -> dict:
+    usage = result.get("usage")
+    if not isinstance(usage, dict):
+        return {}
+    return {key: usage[key] for key in ("prompt_tokens", "completion_tokens", "total_tokens")
+            if type(usage.get(key)) is int and 0 <= usage[key] <= 100000}
+
+
+def safe_model_text(answer: object) -> str | None:
+    if not isinstance(answer, str) or not answer.strip() or len(answer) > MAX_OUTPUT:
+        return None
+    return answer.replace("@", "@\u200b").replace("<!--", "&lt;!--")
+
+
+def failure_details(exc: Refused) -> str:
+    # Only a known length-truncated reply can be shown as unaccepted reference.
+    # Never expose a filtered, unknown or aborted response body.
+    if isinstance(exc, IncompleteModelOutput):
+        details = f"{exc}。使用トークン: {exc.usage or '不明'}"
+        if exc.partial is not None:
+            details += "\n\n**部分応答（未完了・参考情報のみ。レビュー合格ではありません）**\n\n" + exc.partial
+        return details
+    return str(exc)
+
+
 def deepseek_complete(prompt: str, api_key: str, *, review: bool) -> tuple[str, dict]:
     # Recheck immediately before billable network IO, not only when the job starts.
     policy_check(os.environ.get("DEEPSEEK_ENABLED", "true"))
@@ -279,22 +315,18 @@ def deepseek_complete(prompt: str, api_key: str, *, review: bool) -> tuple[str, 
     if not isinstance(choices, list) or len(choices) != 1:
         raise Refused("unexpected model choices")
     choice = choices[0]
-    if choice.get("finish_reason") != "stop":
-        raise Refused("model output incomplete; no review acceptance")
-    message = choice.get("message") or {}
-    answer = message.get("content")
-    if not isinstance(answer, str) or not answer.strip() or len(answer) > MAX_OUTPUT:
+    if not isinstance(choice, dict):
+        raise Refused("unexpected model choice")
+    usage = safe_model_usage(result)
+    reason = choice.get("finish_reason")
+    message = choice.get("message")
+    answer = message.get("content") if isinstance(message, dict) else None
+    if reason != "stop":
+        raise IncompleteModelOutput(reason, usage, safe_model_text(answer) if reason == "length" else None)
+    safe_answer = safe_model_text(answer)
+    if safe_answer is None:
         raise Refused("model answer empty or too large")
-    usage = result.get("usage") or {}
-    safe_usage = {}
-    for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
-        val = usage.get(key)
-        if type(val) is int and 0 <= val <= 100000:
-            safe_usage[key] = val
-    # Neutralize GitHub mention notifications in model-generated text.
-    # Model content is always data; avoid bot mentions and protocol-looking HTML.
-    safe_answer = answer.replace("@", "@\u200b").replace("<!--", "&lt;!--")
-    return safe_answer, safe_usage
+    return safe_answer, usage
 
 
 def publish(body: str, gh_token: str) -> None:
@@ -366,7 +398,7 @@ def main() -> int:
         try:
             answer = run(event, actor, token, secret)
         except Refused as exc:
-            answer = f"### DeepSeek実行保留\n\n{exc}。課金付きAPIの再試行は自動実施しません。"
+            answer = f"### DeepSeek実行保留\n\n{failure_details(exc)}。課金付きAPIの再試行は自動実施しません。"
         if answer is not None:
             publish(answer, token)
         print("DeepSeek command concluded. No raw prompt/secret/response in Actions logs.")
