@@ -56,6 +56,19 @@ def _finite_positive(value: object) -> bool:
         return False
 
 
+def _request_end(started: datetime, duration_seconds: float | int | None,
+                 maximum: float) -> datetime:
+    if not _finite_positive(duration_seconds) or duration_seconds > maximum:
+        raise ValueError("unknown request window")
+    # Round upward so the interval never shrinks below the supplied bound.
+    numerator, denominator = duration_seconds.as_integer_ratio()
+    micros = (numerator * 1_000_000 + denominator - 1) // denominator
+    end = started + timedelta(microseconds=micros)
+    if end <= started:
+        raise ValueError("unknown request window")
+    return end
+
+
 def _utc(value: datetime, name: str) -> datetime:
     if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
         raise ValueError(f"{name} must be timezone-aware")
@@ -240,18 +253,9 @@ class DeepSeekPricingGuard:
                 "deepseek_pricing_calendar_stale",
                 calendar=calendar,
             )
-        if not _finite_positive(duration_seconds) or duration_seconds > self.max_request_seconds:
-            return self._blocked("deepseek_request_window_unknown", calendar=calendar)
         try:
-            # Round upward to microseconds so a positive sub-resolution
-            # duration or fractional end cannot shrink the billing interval.
-            numerator, denominator = duration_seconds.as_integer_ratio()
-            microseconds = (numerator * 1_000_000 + denominator - 1) // denominator
-            interval = timedelta(microseconds=microseconds)
-            end = started + interval
+            end = _request_end(started, duration_seconds, self.max_request_seconds)
         except (OverflowError, ValueError):
-            return self._blocked("deepseek_request_window_unknown", calendar=calendar)
-        if end <= started:
             return self._blocked("deepseek_request_window_unknown", calendar=calendar)
         # Half-open billing interval [started, end). Evidence must cover it
         # all; a successful preflight at start alone is not sufficient.
