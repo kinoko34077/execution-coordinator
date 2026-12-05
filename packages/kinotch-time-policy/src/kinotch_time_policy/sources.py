@@ -1,4 +1,4 @@
-"""CN annual source adapters; external responses never establish authority.
+"""CN annual source adapters; a response cannot invent government dates.
 
 A verified official notice reference contains only metadata + the digest of
 its complete normalized exception set. It allows a lost/missing local
@@ -27,11 +27,12 @@ class VerifiedAnnualReference:
     observed_at: datetime
     expires_at: datetime
     revision: str
+    retrieved_url: str | None = None
     _proof: object = field(default=None, init=False, compare=False, repr=False)
 
     def _evidence_key(self) -> tuple:
         return (self.year, self.source_url, self.notice_id, self.published_on,
-                self.observed_at, self.expires_at, self.revision)
+                self.observed_at, self.expires_at, self.revision, self.retrieved_url)
 
     @property
     def source_verified(self) -> bool:
@@ -40,25 +41,29 @@ class VerifiedAnnualReference:
     @classmethod
     def from_snapshot(cls, snap: HolidaySnapshot) -> VerifiedAnnualReference:
         if not snap.source_verified:
-            raise ValueError("annual reference requires official acquisition provenance")
+            raise ValueError("annual reference requires verified acquisition provenance")
         ref = cls(snap.year, snap.source_url, snap.notice_id, snap.published_on,
-                  snap.observed_at, snap.expires_at, snap.revision)
+                  snap.observed_at, snap.expires_at, snap.revision, snap.retrieved_url)
         return _attach(ref, "annual-reference", ref._evidence_key())
 
     def accept(self, holidays: set[date], makeup: set[date]) -> HolidaySnapshot:
         if not self.source_verified:
-            raise ValueError("annual reference has no official acquisition provenance")
+            raise ValueError("annual reference has no verified acquisition provenance")
         snap = HolidaySnapshot.from_verified_notice({
             "region": "CN", "year": self.year, "complete": True,
             "source_url": self.source_url, "notice_id": self.notice_id,
             "published_on": self.published_on.isoformat(),
             "holidays": sorted(d.isoformat() for d in holidays),
             "makeup_workdays": sorted(d.isoformat() for d in makeup),
-        }, observed_at=self.observed_at, expires_at=self.expires_at)
+        }, observed_at=self.observed_at, expires_at=self.expires_at,
+           retrieved_url=self.retrieved_url)
         if snap.revision != self.revision:
             raise ValueError("annual source differs from verified official notice")
         return _attach(snap, "annual-notice", snap._evidence_key())
 
+
+_TIMOR_URL = "https://timor.tech/api/holiday/year/{year}/"
+_HOLIDAY_CN_URL = "https://raw.githubusercontent.com/NateScarlet/holiday-cn/master/{year}.json"
 
 FetchJSON = Callable[[str], object]
 ReferenceForYear = Callable[[int], VerifiedAnnualReference | None]
@@ -107,7 +112,7 @@ def timor_loader(fetch: FetchJSON, reference_for: ReferenceForYear) -> VerifiedL
         if ref is None or ref.year != year:
             return None
         return ref.accept(*parse_timor(fetch(
-            f"https://timor.tech/api/holiday/year/{year}/"), year))
+            _TIMOR_URL.format(year=year)), year))
     return load
 
 
@@ -117,7 +122,7 @@ def holiday_cn_loader(fetch: FetchJSON, reference_for: ReferenceForYear) -> Veri
         if ref is None or ref.year != year:
             return None
         return ref.accept(*parse_holiday_cn(fetch(
-            f"https://raw.githubusercontent.com/NateScarlet/holiday-cn/master/{year}.json"), year))
+            _HOLIDAY_CN_URL.format(year=year)), year))
     return load
 
 
