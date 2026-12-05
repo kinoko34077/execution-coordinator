@@ -1,10 +1,14 @@
 # DeepSeekキュー実装（Issue #162）
 
-ピーク時間に投稿された `/deepseek ask ...` と `/deepseek review ...` は拒否せず、元コメントIDと本文ハッシュをIssue内へ記録して予約する。予約は、GitHub Actionsの定期実行によりオフピークになった後で処理する。
+キー登録済み・ON・所有者認証済みで、ピーク時間等の開始不可時に投稿された `/deepseek ask ...` と `/deepseek review ...` は拒否せず、元コメントIDと本文ハッシュをIssue内へ記録して予約する。予約は、GitHub Actionsの定期実行によりオフピークになった後で処理する。
 
 `/deepseek cancel <元コメントID>` により未実行の予約を取り下げる。送信予約が確定した後にAPI通信を取り消せるとは扱わない。 `DEEPSEEK_ENABLED=false` の間は予約を保持し、APIは呼び出さない。
 
 GitHub Actionsのスケジュールは遅延・欠落し得るため厳密な開始時刻を保証しない。二重起動を防ぐため、コメント起動と定期起動を同一グループで直列化し、開始済みマーカーのある依頼は再実行しない。秘密情報はIssueへ記録しない。
+
+## 現行運用条件
+
+利用許可・モデル制限・実接続証拠の正本は [#162](https://github.com/kinoko34077/execution-coordinator/issues/162) と [Gateway運用手順](DEEPSEEK_GITHUB_GATEWAY.md)。受付・定期排出とも低価格モデル `deepseek-flash` 固定、上位モデルへのfallbackなし。料金資料の時間条件とモデル単価順位の確認は別であり、価格順位不明時は利用を保留する。予約済み依頼のみを既存定期実行で排出し、新規依頼の自動生成はしない。
 
 ## 2026-12-05 暫定時間判定
 
