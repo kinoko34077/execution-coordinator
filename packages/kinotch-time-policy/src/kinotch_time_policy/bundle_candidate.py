@@ -5,7 +5,7 @@ attaches provenance nor accepts a caller-selected report or destination.
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import pprint
 import re
 import sys
@@ -17,6 +17,7 @@ from .holidays import HolidaySnapshot, _utc
 from .official import (
     CN_NOTICE_LOCATORS, MAX_HOLIDAY_EVIDENCE_AGE, MAX_PRICING_EVIDENCE_AGE,
     _CN_NOTICE_MIRRORS, _PRICE_EN, _PRICE_CN, OfficialPage, fetch_official_page,
+    _validate_notice_locator,
 )
 from .refresh_candidate import collect_refresh_candidate, _BEIJING
 
@@ -69,12 +70,21 @@ def _render(report: dict, *, now: datetime) -> str:
                  "correction candidate or incomplete scan requires review")
     previous = {record[0]: record for record in _ANNUAL}
     records, receipts = [], []
+    locators = dict(CN_NOTICE_LOCATORS)
     for item in annual:
         target = item["year"]
-        locator = CN_NOTICE_LOCATORS.get(target)
-        _require(locator is not None, "unpinned year requires a reviewed locator")
+        locator = locators.get(target)
         observed, expires, digest = _observation(
             item, collected, now, MAX_HOLIDAY_EVIDENCE_AGE)
+        if locator is None:
+            # The report was obtained by the existing official discovery and
+            # full-document parser. Render its locator with its observation
+            # for review, not an executable or automatically trusted update.
+            _require(item["retrieved_url"] == item["source_url"],
+                     "new locator requires direct first-party observation")
+            locator = _validate_notice_locator(target, item["source_url"],
+                item["notice_id"], date.fromisoformat(item["published_on"]), at=observed)
+            locators[target] = locator
         _require(item["source_url"] == locator.url and
                  item["retrieved_url"] in (locator.url, *_CN_NOTICE_MIRRORS.get(target, ()))
                  and item["notice_id"] == locator.notice_id and
@@ -115,6 +125,9 @@ def _render(report: dict, *, now: datetime) -> str:
         f"# Collected at {collected.isoformat()} (not an observation time).\n"
         "# Bounded correction scan does not prove absence of corrections.\n"
         + "\n".join(receipts) + "\n"
+        + "_NOTICE_LOCATORS = " + pprint.pformat(tuple(
+            (loc.year, loc.url, loc.notice_id, loc.published_on.isoformat())
+            for _, loc in sorted(locators.items())), width=88) + "\n\n"
         + "_ANNUAL = " + pprint.pformat(tuple(records), width=88) + "\n\n"
         + f"_PRICE_OBSERVED = {observed.isoformat()!r}\n"
         + f"_PRICE_PAGE_SHA256 = {digest!r}\n"

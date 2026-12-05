@@ -25,6 +25,7 @@ from .holidays import HolidaySnapshot, _utc
 from .evidence import _attach, _verified
 from .sources import parse_verified_government_notice
 from .storage import _unique_object
+from .bundled_data import _NOTICE_LOCATORS
 
 _PRICE_EN = "https://api-docs.deepseek.com/quick_start/pricing/"
 _PRICE_CN = "https://api-docs.deepseek.com/zh-cn/quick_start/pricing/"
@@ -117,15 +118,12 @@ class NoticeLocator:
     published_on: date
 
 
-# Known first-party locators; future year discovery must yield an independently
-# verified official locator, not infer a notice or publish an unknown year.
-CN_NOTICE_LOCATORS = MappingProxyType({
-    2026: NoticeLocator(2026, "https://www.gov.cn/zhengce/zhengceku/202511/content_7047091.htm",
-                        "国办发明电〔2025〕7号", date(2025, 11, 4)),
-    2027: NoticeLocator(2027, "https://www.gov.cn/zhengce/content/202611/content_7085101.htm",
-                        "国办发明电〔2026〕10号", date(2026, 11, 5)),
-})
+# The reviewed literal data is the single owner of pinned annual identity.
 
+CN_NOTICE_LOCATORS = MappingProxyType({
+    year: NoticeLocator(year, url, notice_id, date.fromisoformat(published))
+    for year, url, notice_id, published in _NOTICE_LOCATORS
+})
 
 # Fixed government republications of the complete nationwide notices.
 # Independently hosted alternatives are checked against the reviewed
@@ -260,6 +258,18 @@ def _search_government_rows(query: str, *, now: Callable[[], datetime]) -> list 
         return None
 
 
+def _validate_notice_locator(year: int, doc_url: str, notice_id: str,
+                             published: date, *, at: datetime) -> NoticeLocator:
+    """Validate the same complete annual identity for discovery and proposals."""
+    if (type(year) is not int or not isinstance(doc_url, str)
+            or _GOV_URL.fullmatch(doc_url) is None or not isinstance(notice_id, str)
+            or re.fullmatch(rf"国办发明电〔{published.year}〕[1-9]\d*号", notice_id) is None
+            or published.year not in (year - 1, year)
+            or published > _utc(at).astimezone(timezone(timedelta(hours=8))).date()):
+        raise ValueError("unsupported annual notice identity")
+    return NoticeLocator(year, doc_url, notice_id, published)
+
+
 def _discover_locator(year: int, *, now: Callable[[], datetime]) -> NoticeLocator | None:
     """Use the government's public search index as a locator, not holiday data."""
     at = _utc(now())
@@ -279,18 +289,11 @@ def _discover_locator(year: int, *, now: Callable[[], datetime]) -> NoticeLocato
             if candidate_title != title:
                 continue
             doc_url, notice_id, publication = row.get("url"), row.get("pcode"), row.get("pubtimeStr")
-            if (row.get("puborg") != "国务院办公厅" or not isinstance(doc_url, str)
-                    or _GOV_URL.fullmatch(doc_url) is None or not isinstance(notice_id, str)
-                    or not isinstance(publication, str)
-                    or re.fullmatch(r"国办发明电〔\d{4}〕[1-9]\d*号", notice_id) is None
+            if (row.get("puborg") != "国务院办公厅" or not isinstance(publication, str)
                     or re.fullmatch(r"\d{4}\.\d{2}\.\d{2}", publication) is None):
                 return None
             published = date.fromisoformat(publication.replace(".", "-"))
-            if (published.year not in (year - 1, year)
-                    or str(published.year) not in notice_id
-                    or published > at.astimezone(timezone(timedelta(hours=8))).date()):
-                return None
-            matches.add(NoticeLocator(year, doc_url, notice_id, published))
+            matches.add(_validate_notice_locator(year, doc_url, notice_id, published, at=at))
         return next(iter(matches)) if len(matches) == 1 else None
     except (OSError, http.client.HTTPException, ValueError, TypeError, AttributeError, OverflowError):
         return None

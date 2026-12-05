@@ -3,7 +3,14 @@
 # Exact official GET/parser observations on 2026-12-04, EC #235.
 # Each record: year, observation UTC, official page SHA-256, normalized
 # annual revision, holiday dates and makeup dates (MM-DD within that year).
-# Notice identity and URLs remain solely in official.CN_NOTICE_LOCATORS.
+# The reviewed locator and annual observation are updated together.
+_NOTICE_LOCATORS = (
+    (2026, "https://www.gov.cn/zhengce/zhengceku/202511/content_7047091.htm",
+     "国办发明电〔2025〕7号", "2025-11-04"),
+    (2027, "https://www.gov.cn/zhengce/content/202611/content_7085101.htm",
+     "国办发明电〔2026〕10号", "2026-11-05"),
+)
+
 _ANNUAL = (
     (2026, "2026-12-04T10:16:22+00:00",
      "0b9d4b2b07360bc0915ff929709a738f1297abf3d11d3a606861faee7e9be535",
