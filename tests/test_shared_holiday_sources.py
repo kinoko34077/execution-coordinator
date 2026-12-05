@@ -803,10 +803,18 @@ class IndependentAPIFallbackTests(unittest.TestCase):
             raise TimeoutError()
         with self.assertRaises(OfficialNoticeUnavailable):
             load_official_notice(loc, lifetime=timedelta(days=7), fetch=down, now=lambda: self.AT)
-        def unclear(url):
+        def broken(url):
             if url != loc.url:
                 raise TimeoutError()
             page = OfficialPage(url, "invalid official document", self.AT, "a"*64)
+            return _attach(page, "official-page", page._evidence_key())
+        with self.assertRaises(OfficialNoticeUnavailable):
+            load_official_notice(loc, lifetime=timedelta(days=7), fetch=broken, now=lambda: self.AT)
+        def unclear(url):
+            if url != loc.url:
+                raise TimeoutError()
+            body = TEXT[2026].replace("共3天。", "共4天。", 1) + "2025年11月4日"
+            page = OfficialPage(url, body, self.AT, "a"*64)
             return _attach(page, "official-page", page._evidence_key())
         with self.assertRaises(ValueError) as failure:
             load_official_notice(loc, lifetime=timedelta(days=7), fetch=unclear, now=lambda: self.AT)
