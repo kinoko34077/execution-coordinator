@@ -12,6 +12,7 @@ import sys
 from typing import Callable
 
 from .bundled_data import _ANNUAL, _PRICE_OBSERVED, _PRICE_PAGE_SHA256, _PRICE_SOURCE_URL
+from .bundled import _reviewed_correction_fences
 from .deepseek_pricing import _PEAK_WINDOWS_UTC
 from .holidays import HolidaySnapshot, _utc
 from .official import (
@@ -19,7 +20,7 @@ from .official import (
     _CN_NOTICE_MIRRORS, _PRICE_EN, _PRICE_CN, OfficialPage, fetch_official_page,
     _validate_notice_locator,
 )
-from .refresh_candidate import collect_refresh_candidate, _BEIJING, _review_correction_floor
+from .refresh_candidate import collect_refresh_candidate, _BEIJING, _review_correction_floor, _review_correction_records
 
 
 def _require(condition: bool, message: str) -> None:
@@ -47,8 +48,7 @@ def _observation(item: dict, collected: datetime, now: datetime, lifetime):
     return observed, expires, digest
 
 
-def _render(report: dict, *, now: datetime) -> str:
-    """Structural validation only; a rendered proposal is not a verified bundle."""
+def _report_scope(report: dict, now: datetime):
     now = _utc(now)
     _require(type(report) is dict and report.get("schema") ==
              "kinotch.time-policy.refresh-candidate.v1"
@@ -64,8 +64,74 @@ def _render(report: dict, *, now: datetime) -> str:
         _require(type(rows) is list and len(rows) == 2 and
                  all(type(row) is dict and type(row.get("year")) is int for row in rows)
                  and [row["year"] for row in rows] == years, "invalid year coverage")
+    return collected, annual, corrections
+
+
+def _merged_fences(corrections, *, now, require_complete):
+    result = _reviewed_correction_fences()
+    for scan in corrections:
+        # Independent incomplete scans may still include a verified direct
+        # correction receipt. Only negative-only proposals can use it.
+        try:
+            records = _review_correction_records(scan, scan["year"], now,
+                                                 require_complete=require_complete)
+        except (ValueError, TypeError, AttributeError, OverflowError):
+            if require_complete:
+                raise
+            continue
+        for record in sorted(records, key=lambda row: (row[1], row[2], row[3], row[4])):
+            year, published = record[:2]
+            locator = CN_NOTICE_LOCATORS.get(year)
+            if locator is not None and date.fromisoformat(published) < locator.published_on:
+                continue  # already superseded in the reviewed bundle
+            previous = result.get(year)
+            if previous is None or published > previous[1]:
+                result[year] = record
+    return result
+
+
+def _literal_proposal(*, collected, locators, records, fences, price, receipts, negative_only=False):
+    observed, digest, source = price
+    mode = ("# NEGATIVE-ONLY: existing positive observations and expiry unchanged.\n"
+            if negative_only else "")
+    return (
+        '"""Reviewed immutable observation literals; not an external cache."""\n\n'
+        "# REVIEW CANDIDATE ONLY — independently verify the observations before adoption.\n"
+        f"# Collected at {collected.isoformat()} (not an observation time).\n"
+        "# Bounded correction scan does not prove absence of corrections.\n"
+        + mode + "\n".join(receipts) + "\n"
+        + "_NOTICE_LOCATORS = " + pprint.pformat(tuple(
+            (loc.year, loc.url, loc.notice_id, loc.published_on.isoformat())
+            for _, loc in sorted(locators.items())), width=88) + "\n\n"
+        + "_CORRECTION_FENCES = " + pprint.pformat(tuple(
+            record for _, record in sorted(fences.items())), width=88) + "\n\n"
+        + "_ANNUAL = " + pprint.pformat(tuple(records), width=88) + "\n\n"
+        + f"_PRICE_OBSERVED = {observed!r}\n"
+        + f"_PRICE_PAGE_SHA256 = {digest!r}\n"
+        + f"_PRICE_SOURCE_URL = {source!r}\n"
+    )
+
+
+def _render_negative_only(report: dict, *, now: datetime) -> str:
+    """Preserve all positive data unchanged; only add reviewed restrictions."""
+    collected, _, corrections = _report_scope(report, now)
+    previous = _reviewed_correction_fences()
+    fences = _merged_fences(corrections, now=now, require_complete=False)
+    _require(fences != previous, "no new verified correction restriction")
+    return _literal_proposal(collected=collected, locators=CN_NOTICE_LOCATORS,
+        records=_ANNUAL, fences=fences,
+        price=(_PRICE_OBSERVED, _PRICE_PAGE_SHA256, _PRICE_SOURCE_URL),
+        receipts=["# Existing positive data retained without re-observation."],
+        negative_only=True)
+
+
+def _render(report: dict, *, now: datetime) -> str:
+    """Structural validation only; a rendered proposal is not a verified bundle."""
+    now = _utc(now)
+    collected, annual, corrections = _report_scope(report, now)
     floors = {scan["year"]: _review_correction_floor(scan, scan["year"], now)
               for scan in corrections}
+    fences = _merged_fences(corrections, now=now, require_complete=True)
     previous = {record[0]: record for record in _ANNUAL}
     records, receipts = [], []
     locators = dict(CN_NOTICE_LOCATORS)
@@ -123,20 +189,9 @@ def _render(report: dict, *, now: datetime) -> str:
     _require(observed > old_at or (observed == old_at and digest == _PRICE_PAGE_SHA256
                   and source == _PRICE_SOURCE_URL),
              "price observation regressed or conflicts")
-    return (
-        '"""Reviewed immutable observation literals; not an external cache."""\n\n'
-        "# REVIEW CANDIDATE ONLY — independently verify the observations before adoption.\n"
-        f"# Collected at {collected.isoformat()} (not an observation time).\n"
-        "# Bounded correction scan does not prove absence of corrections.\n"
-        + "\n".join(receipts) + "\n"
-        + "_NOTICE_LOCATORS = " + pprint.pformat(tuple(
-            (loc.year, loc.url, loc.notice_id, loc.published_on.isoformat())
-            for _, loc in sorted(locators.items())), width=88) + "\n\n"
-        + "_ANNUAL = " + pprint.pformat(tuple(records), width=88) + "\n\n"
-        + f"_PRICE_OBSERVED = {observed.isoformat()!r}\n"
-        + f"_PRICE_PAGE_SHA256 = {digest!r}\n"
-        + f"_PRICE_SOURCE_URL = {source!r}\n"
-    )
+    return _literal_proposal(collected=collected, locators=locators,
+        records=records, fences=fences, price=(observed.isoformat(), digest, source),
+        receipts=receipts)
 
 
 def prepare_bundle_candidate(
@@ -145,7 +200,13 @@ def prepare_bundle_candidate(
 ) -> str:
     """Collect directly and return a review proposal without mutating any file."""
     report = collect_refresh_candidate(now=now, fetch=fetch, include_corrections=True)
-    return _render(report, now=now())
+    finished = now()
+    try:
+        return _render(report, now=finished)
+    except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        # A failure to renew positive data need not discard independent
+        # verified negative evidence. Never renew positive timestamps here.
+        return _render_negative_only(report, now=finished)
 
 
 def main() -> int:
