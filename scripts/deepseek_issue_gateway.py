@@ -15,6 +15,7 @@ DEEPSEEK = "https://api.deepseek.com/chat/completions"
 OWNER = "kinoko34077"
 BOT = "chatgpt-codex-connector[bot]"
 ISSUE_NUMBER = 162
+COMMENTS_URL = f"{HUB}/repos/{OWNER}/execution-coordinator/issues/{ISSUE_NUMBER}/comments"
 COMMAND = re.compile(r"^/deepseek (status|ask|review)(?: ([^\r\n]*))?$")
 PR_REF = re.compile(r"^(kinoko34077/[A-Za-z0-9_.-]+)#([1-9][0-9]{0,7})$")
 MAX_INPUT = 5000
@@ -141,7 +142,6 @@ def read_comment_history(gh_token: str, *, since: str | None = None) -> list[dic
     A partial, duplicate, oversized singleton or exhausted read is refused.
     The HTTP byte limit, total row limit and write retry policy are unchanged.
     """
-    url = f"{HUB}/repos/{OWNER}/execution-coordinator/issues/{ISSUE_NUMBER}/comments"
     rows: list[dict] = []
     seen: set[int] = set()
     size_index = 0
@@ -150,7 +150,7 @@ def read_comment_history(gh_token: str, *, since: str | None = None) -> list[dic
         page = len(rows) // size + 1
         suffix = f"&since={since}" if since else ""
         try:
-            batch = request_json(f"{url}?per_page={size}&page={page}{suffix}", token=gh_token)
+            batch = request_json(f"{COMMENTS_URL}?per_page={size}&page={page}{suffix}", token=gh_token)
         except ResponseTooLarge:
             if size_index == len(COMMENT_PAGE_SIZES) - 1:
                 raise
@@ -299,7 +299,7 @@ def deepseek_complete(prompt: str, api_key: str, *, review: bool) -> tuple[str, 
 
 def publish(body: str, gh_token: str) -> None:
     request_json(
-        f"{HUB}/repos/{OWNER}/execution-coordinator/issues/{ISSUE_NUMBER}/comments",
+        COMMENTS_URL,
         token=gh_token,
         data={"body": body[:18000]},
     )
