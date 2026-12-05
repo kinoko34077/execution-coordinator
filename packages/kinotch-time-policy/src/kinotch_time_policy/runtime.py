@@ -1,0 +1,78 @@
+"""Minimal in-process consumer entry; refresh then evaluate, no permission.
+
+Instantiate once per existing process/operation lifecycle. No publisher,
+scheduler, new service, or persisted authority is needed to use direct
+official acquisition. Cross-process outage resilience remains separate.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from typing import Callable
+
+from .acquisition import build_china_calendar
+from .calendar import HolidayCalendar
+from .deepseek_pricing import (
+    DeepSeekPricingDecision, DeepSeekPricingGuard, _BEIJING,
+    _is_weekend, _request_end,
+)
+from .official import PricingEvidenceCache
+
+
+class DeepSeekTimePolicy:
+    """One shared entry for both consumer hosts; caller owns execution bounds."""
+
+    def __init__(
+        self, *, now: Callable[[], datetime] | None = None,
+        pricing: PricingEvidenceCache | None = None,
+        holidays: HolidayCalendar | None = None,
+        max_request_seconds: float = 300.0,
+        pre_peak_start_buffer_seconds: int = 0,
+    ) -> None:
+        self._now = now or (lambda: datetime.now(timezone.utc))
+        self._pricing = pricing if pricing is not None else PricingEvidenceCache(now=self._now)
+        self._holidays = holidays if holidays is not None else build_china_calendar(now=self._now)
+        # Reuse constructor validation for host bounds and start margin.
+        self._guard_options = dict(now=self._now, max_request_seconds=max_request_seconds,
+                                   holidays=self._holidays,
+                                   pre_peak_start_buffer_seconds=pre_peak_start_buffer_seconds)
+        DeepSeekPricingGuard(None, **self._guard_options)
+
+    def evaluate(self, *, duration_seconds: float | int | None) -> DeepSeekPricingDecision:
+        """Refresh only required evidence; sample guard clock after all I/O.
+
+        A caller-supplied duration is a required upstream contract, not a
+        timeout estimate. Unknown duration must not cause acquisition or allow.
+        A day change during refresh is conservatively handled by the final
+        guard, which independently checks the actual full interval.
+        """
+        guard = DeepSeekPricingGuard(None, **self._guard_options)
+        try:
+            started = guard.current_time()
+        except (ValueError, TypeError, OverflowError):
+            return guard._blocked("deepseek_clock_unknown")
+        try:
+            _request_end(started, duration_seconds, guard.max_request_seconds)
+        except (ValueError, TypeError, OverflowError):
+            return guard._blocked("deepseek_request_window_unknown")
+        self._pricing.refresh()
+        price = self._pricing.current()
+        if price is not None and price.holiday_exemptions_verified:
+            try:
+                started = guard.current_time()
+                end = _request_end(started, duration_seconds, guard.max_request_seconds)
+                day = started.astimezone(_BEIJING).date()
+                last = (end - timedelta(microseconds=1)).astimezone(_BEIJING).date()
+                needed = set()
+                while True:
+                    if not _is_weekend(day):
+                        needed.add(day.year)
+                    if day == last:
+                        break
+                    day += timedelta(days=1)
+                for year in sorted(needed):
+                    self._holidays.refresh(year)
+            except (ValueError, TypeError, OverflowError):
+                return guard._blocked("deepseek_request_window_unknown", calendar=price)
+        # Use latest evidence after refresh, with no cached allow decision.
+        return DeepSeekPricingGuard(self._pricing.current(), **self._guard_options).evaluate(
+            duration_seconds=duration_seconds)
