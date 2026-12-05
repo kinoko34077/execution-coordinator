@@ -83,6 +83,7 @@ def fetch_official_page(url: str) -> OfficialPage:
     """Fixed official HTTPS GET; no redirects, credentials or unbounded body."""
     if not isinstance(url, str) or (
         url not in {_PRICE_EN, _PRICE_CN} and _GOV_URL.fullmatch(url) is None
+        and not any(url in mirrors for mirrors in _CN_NOTICE_MIRRORS.values())
     ):
         raise ValueError("unsupported official notice/pricing URL")
     request = urllib.request.Request(url, headers={
@@ -126,14 +127,19 @@ CN_NOTICE_LOCATORS = MappingProxyType({
 })
 
 
+# Fixed government republications of the complete nationwide notices.
+# Independently hosted alternatives are checked against the reviewed
+# annual revision; they cannot establish a changed national schedule.
 _CN_NOTICE_MIRRORS = MappingProxyType({
-    2027: ("https://www.gov.cn/zhengce/zhengceku/202611/content_7085102.htm",),
+    2026: ("https://www.beijing.gov.cn/zhengce/zhengcefagui/202511/t20251104_4258873.html",),
+    2027: ("https://www.gov.cn/zhengce/zhengceku/202611/content_7085102.htm",
+           "https://www.shache.gov.cn/scx/c118335/202611/6dbd74b2ceba40f886c7decc9a81e527.shtml"),
 })
 
 
 def _article(page: OfficialPage, locator: NoticeLocator) -> str:
-    if (page.url not in (locator.url, *_CN_NOTICE_MIRRORS.get(locator.year, ()))
-            or _GOV_URL.fullmatch(page.url) is None):
+    if (page.url != locator.url and page.url not in _CN_NOTICE_MIRRORS.get(locator.year, ())) or (
+            page.url == locator.url and _GOV_URL.fullmatch(page.url) is None):
         raise ValueError("official notice URL mismatch")
     text = re.sub(r"\s+", "", page.text)
     title = f"国务院办公厅关于{locator.year}年部分节假日安排的通知"
@@ -183,6 +189,15 @@ def _load_notice(locator, *, lifetime, fetch, now, urls, on_accepted=None):
                 _article(page, locator), year=locator.year, source_url=locator.url,
                 notice_id=locator.notice_id, published_on=locator.published_on,
                 observed_at=observed, expires_at=observed + lifetime)
+            if _GOV_URL.fullmatch(url) is None:
+                # A local government can republish the central document, but
+                # cannot amend it. Compare to the reviewed immutable revision
+                # (not its expired observation timestamp). Freshness comes only
+                # from this actual HTTPS observation, never from the bundle.
+                from .bundled_data import _ANNUAL
+                if not any(record[0] == locator.year and record[3] == snapshot.revision
+                           for record in _ANNUAL):
+                    raise ValueError("government republication differs from reviewed notice")
             verified = _attach(snapshot, "annual-notice", snapshot._evidence_key())
             if on_accepted is not None:
                 on_accepted(page)
