@@ -3,6 +3,7 @@ import os
 import unittest
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 from scripts import deepseek_issue_gateway as gw
 from kinotch_time_policy.calendar import HolidayCalendar
@@ -172,13 +173,13 @@ class DeepSeekAdmissionTests(unittest.TestCase):
 
 
     def test_daily_limit_rejects_existing_20_reservations(self):
-        history=[{"user":{"login":"github-actions[bot]"},"body":"### DeepSeek実行受付\\n\\nGitHub comment #"+str(i)} for i in range(20)]
-        with patch.dict(os.environ, {"DEEPSEEK_DAILY_LIMIT":"20"}), patch.object(gw,"request_json",return_value=history):
+        history=[{"id":i+1,"user":{"login":"github-actions[bot]"},"body":"### DeepSeek実行受付\\n\\nGitHub comment #"+str(i)} for i in range(20)]
+        with patch.dict(os.environ, {"DEEPSEEK_DAILY_LIMIT":"20"}), patch.object(gw,"request_json",side_effect=[history, []]):
             with self.assertRaisesRegex(gw.Refused,"daily"):
                 gw.admission_budget("fake-gh",42)
 
     def test_duplicate_request_fails_before_model_call(self):
-        history=[{"user":{"login":"github-actions[bot]"},"body":"### DeepSeek実行受付\\n\\nGitHub comment #42"}]
+        history=[{"id":1,"user":{"login":"github-actions[bot]"},"body":"### DeepSeek実行受付\\n\\nGitHub comment #42"}]
         with patch.dict(os.environ, {"DEEPSEEK_DAILY_LIMIT":"20"}), patch.object(gw,"request_json",return_value=history):
             with self.assertRaisesRegex(gw.Refused,"already answered"):
                 gw.admission_budget("fake-gh",42)
@@ -197,6 +198,90 @@ class DeepSeekAdmissionTests(unittest.TestCase):
         ev["comment"]["user"]["id"]=0
         self.assertIsNone(gw.admission(ev,gw.BOT))
 
+
+
+class CommentHistoryTests(unittest.TestCase):
+    def test_byte_limit_shrinks_at_current_offset_without_skipping(self):
+        history = [{"id": i} for i in range(1, 38)]
+        calls = []
+        def remote(url, *, token):
+            query = parse_qs(urlsplit(url).query)
+            size, page = int(query["per_page"][0]), int(query["page"][0])
+            calls.append((size, page))
+            if (size, page) == (20, 2):
+                raise gw.ResponseTooLarge("remote response too large")
+            return history[(page-1)*size:page*size]
+        with patch.object(gw, "request_json", side_effect=remote):
+            self.assertEqual(gw.read_comment_history("t"), history)
+        self.assertEqual(calls, [(20,1),(20,2),(10,3),(10,4)])
+
+    def test_transport_byte_boundary_raises_specific_get_refusal(self):
+        from io import BytesIO
+        for raw, expected in [(b"[]" + b" " * (gw.MAX_RESPONSE - 2), False),
+                              (b"[]" + b" " * (gw.MAX_RESPONSE - 1), True)]:
+            with self.subTest(oversized=expected), patch.object(gw._HTTP, "open", return_value=BytesIO(raw)):
+                if expected:
+                    with self.assertRaises(gw.ResponseTooLarge):
+                        gw.request_json(gw.COMMENTS_URL, token="fixture")
+                else:
+                    self.assertEqual(gw.request_json(gw.COMMENTS_URL, token="fixture"), [])
+
+    def test_consecutive_size_refusals_preserve_nonzero_offset(self):
+        history = [{"id": i} for i in range(1, 24)]
+        calls = []
+        def remote(url, *, token):
+            query = parse_qs(urlsplit(url).query)
+            size, page = int(query["per_page"][0]), int(query["page"][0])
+            offset = (page - 1) * size
+            calls.append((size, page))
+            if offset == 20 and size > 1:
+                raise gw.ResponseTooLarge("remote response too large")
+            return history[offset:offset+size]
+        with patch.object(gw, "request_json", side_effect=remote):
+            self.assertEqual(gw.read_comment_history("t"), history)
+        self.assertEqual(calls, [(20,1),(20,2),(10,3),(5,5),(1,21),(1,22),(1,23),(1,24)])
+
+    def test_size_refusal_at_singleton_still_fails_closed(self):
+        with patch.object(gw, "request_json", side_effect=gw.ResponseTooLarge("remote response too large")) as remote:
+            with self.assertRaises(gw.ResponseTooLarge):
+                gw.read_comment_history("t")
+            self.assertEqual(remote.call_count, len(gw.COMMENT_PAGE_SIZES))
+
+    def test_duplicate_page_or_invalid_row_refused(self):
+        first = [{"id": i} for i in range(1, 21)]
+        for second in [[{"id":20}], [{"id":None}], [{"id":i} for i in range(21,42)]]:
+            with self.subTest(second=second):
+                with patch.object(gw, "request_json", side_effect=[first, second]):
+                    with self.assertRaises(gw.Refused):
+                        gw.read_comment_history("t")
+
+    def test_non_size_failure_not_retried(self):
+        with patch.object(gw, "request_json", side_effect=gw.Refused("remote request unavailable")) as remote:
+            with self.assertRaises(gw.Refused):
+                gw.read_comment_history("t")
+            remote.assert_called_once()
+
+    def test_total_rows_and_read_count_remain_bounded(self):
+        page = [{"id": i} for i in range(1, 21)]
+        with patch.object(gw, "COMMENT_HISTORY_LIMIT", 20), patch.object(gw, "request_json", return_value=page):
+            with self.assertRaisesRegex(gw.Refused, "configured limit"):
+                gw.read_comment_history("t")
+        with patch.object(gw, "COMMENT_READ_LIMIT", 1), patch.object(gw, "request_json", return_value=page):
+            with self.assertRaisesRegex(gw.Refused, "read budget"):
+                gw.read_comment_history("t")
+
+    def test_daily_budget_checks_later_pages_even_above_100_comments(self):
+        history = [{"id": i, "user":{"login":"nobody"}, "body":""} for i in range(1,122)]
+        history[-1] = {"id":121, "user":{"login":"github-actions[bot]"},
+                       "body":"### DeepSeek実行受付\\n\\nGitHub comment #42"}
+        def remote(url, *, token):
+            query = parse_qs(urlsplit(url).query)
+            self.assertIn("since", query)
+            size, page = int(query["per_page"][0]), int(query["page"][0])
+            return history[(page-1)*size:page*size]
+        with patch.dict(os.environ, {"DEEPSEEK_DAILY_LIMIT":"20"}), patch.object(gw, "request_json", side_effect=remote):
+            with self.assertRaisesRegex(gw.Refused, "already answered"):
+                gw.admission_budget("t",42)
 
 if __name__ == "__main__":
     unittest.main()

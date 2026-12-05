@@ -109,25 +109,40 @@ class QueueAdmissionTests(unittest.TestCase):
 
     def test_off_switch_rejects_new_request_but_preserves_old_queue(self):
         row = origin()
-        with patch.dict(os.environ, {"DEEPSEEK_ENABLED": "false"}), patch.object(q, "records", return_value=[row]), \
+        with patch.dict(os.environ, {"DEEPSEEK_ENABLED": "false"}), patch.object(q, "records") as reader, \
              patch.object(q.gw, "deepseek_complete") as model:
             reply = q.issue_event(webhook(row), "kinoko34077", "t", "k")
+            reader.assert_not_called()
         self.assertIn("停止中", reply)
         self.assertNotIn("dsq:v1", reply)
         model.assert_not_called()
 
     def test_missing_key_rejects_new_request(self):
         row = origin()
-        with patch.dict(os.environ, {"DEEPSEEK_ENABLED": "true"}), patch.object(q, "records", return_value=[row]), \
+        with patch.dict(os.environ, {"DEEPSEEK_ENABLED": "true"}), patch.object(q, "records") as reader, \
              patch.object(q.gw, "deepseek_complete") as model:
             reply = q.issue_event(webhook(row), "kinoko34077", "t", "")
+            reader.assert_not_called()
         self.assertIn("DEEPSEEK_API_KEY", reply)
         model.assert_not_called()
 
+    def test_queue_uses_shared_comment_reader(self):
+        row = origin()
+        with patch.object(q.gw, "read_comment_history", return_value=[row]) as reader:
+            self.assertEqual(q.records("t"), [row])
+            reader.assert_called_once_with("t")
+
     def test_history_fails_closed_on_full_page_limit(self):
-        with patch.object(q.gw, "request_json", return_value=[{}] * 100):
-            with self.assertRaises(q.gw.Refused):
+        from urllib.parse import parse_qs, urlsplit
+        rows = [{"id": i} for i in range(1, q.gw.COMMENT_HISTORY_LIMIT + 1)]
+        def remote(url, *, token):
+            query = parse_qs(urlsplit(url).query)
+            size, page = int(query["per_page"][0]), int(query["page"][0])
+            return rows[(page-1)*size:page*size]
+        with patch.object(q.gw, "request_json", side_effect=remote) as reader:
+            with self.assertRaisesRegex(q.gw.Refused, "configured limit"):
                 q.records("t")
+            self.assertEqual(reader.call_count, q.gw.COMMENT_HISTORY_LIMIT // q.gw.COMMENT_PAGE_SIZES[0])
 
 
 
