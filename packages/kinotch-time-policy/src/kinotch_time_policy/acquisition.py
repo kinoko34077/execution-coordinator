@@ -103,7 +103,7 @@ def build_china_calendar(
     from .official import (CN_NOTICE_LOCATORS, MAX_HOLIDAY_EVIDENCE_AGE,
                            OfficialNoticeUnavailable, load_official_notice, load_discovered_notice,
                            _CN_NOTICE_MIRRORS, load_replacement_notice, scan_holiday_corrections)
-    from .bundled import bundled_notice, _bundled_baseline
+    from .bundled import bundled_notice, _bundled_baseline, _reviewed_correction_fences
 
     if (not isinstance(notice_lifetime, timedelta)
             or not timedelta(0) < notice_lifetime <= MAX_HOLIDAY_EVIDENCE_AGE):
@@ -111,7 +111,15 @@ def build_china_calendar(
     clock = now or (lambda: datetime.now(timezone.utc))
     acquired: dict[int, VerifiedAnnualReference] = {}
     bundled: dict[int, HolidaySnapshot] = {}
-    correction_floor: dict[int, date] = {}
+    try:
+        correction_floor = {year: date.fromisoformat(record[1])
+                            for year, record in _reviewed_correction_fences().items()}
+        reviewed_fences_valid = True
+    except (ValueError, TypeError, OverflowError):
+        # Invalid trusted source data may not reopen a holiday exemption.
+        # Ordinary off-peak and weekend pricing remain independent.
+        correction_floor = {}
+        reviewed_fences_valid = False
     unresolved_official: set[int] = set()
 
     def local_bundle(year: int) -> HolidaySnapshot | None:
@@ -132,7 +140,7 @@ def build_china_calendar(
         return (ref.published_on, ref.observed_at)
 
     def after_correction(year: int, published: date) -> bool:
-        return year not in correction_floor or published > correction_floor[year]
+        return reviewed_fences_valid and (year not in correction_floor or published > correction_floor[year])
 
     def current_reference(year: int) -> VerifiedAnnualReference | None:
         if year in unresolved_official:

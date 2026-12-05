@@ -10,7 +10,7 @@ from unittest.mock import patch
 from test_shared_refresh_candidate import fixture_page
 from test_shared_holiday_sources import TEXT
 from kinotch_time_policy import bundled
-from kinotch_time_policy.bundle_candidate import _render, prepare_bundle_candidate, main
+from kinotch_time_policy.bundle_candidate import _render, _render_negative_only, prepare_bundle_candidate, main
 from kinotch_time_policy.refresh_candidate import collect_refresh_candidate
 from kinotch_time_policy.official import CN_NOTICE_LOCATORS, NoticeLocator, OfficialPage, _PRICE_EN, _PRICE_CN
 from kinotch_time_policy.evidence import _attach
@@ -42,7 +42,7 @@ class BundleCandidateTests(unittest.TestCase):
             self.assertEqual(len(node.targets), 1)
             self.assertIsInstance(node.targets[0], ast.Name)
             values[node.targets[0].id] = ast.literal_eval(node.value)
-        self.assertEqual(set(values), {"_NOTICE_LOCATORS", "_ANNUAL", "_PRICE_OBSERVED", "_PRICE_PAGE_SHA256", "_PRICE_SOURCE_URL"})
+        self.assertEqual(set(values), {"_NOTICE_LOCATORS", "_CORRECTION_FENCES", "_ANNUAL", "_PRICE_OBSERVED", "_PRICE_PAGE_SHA256", "_PRICE_SOURCE_URL"})
         return values
 
     def test_deterministic_data_only_proposal_retains_observation_and_mirror(self):
@@ -159,6 +159,76 @@ class BundleCandidateTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "regressed or conflicts"):
                 _render(report, now=self.AT)
 
+
+    def test_negative_only_review_proposal_survives_restart_and_recovers(self):
+        from kinotch_time_policy.acquisition import build_china_calendar
+        from kinotch_time_policy.official import OfficialNoticeUnavailable
+        from kinotch_time_policy.holidays import DayKind
+        from kinotch_time_policy.sources import VerifiedAnnualReference
+        from test_shared_holiday_calendar import snapshot, DATA
+
+        report = self.report()
+        receipt = {"status": "DOCUMENT_CANDIDATE", "issuer": "国务院办公厅",
+                   "source_url": "https://www.gov.cn/zhengce/zhengceku/202611/content_7999999.htm",
+                   "published_on": "2026-11-06", "observed_at": self.AT.isoformat(),
+                   "page_sha256": "c"*64}
+        report["corrections"][0].update(status="INCOMPLETE", candidates=[receipt,
+            {"status": "INDEX_CANDIDATE", "published_on": "2026-12-01"}])
+        report["pricing"] = {"status": "UNAVAILABLE"}
+        with self.assertRaises(ValueError):
+            _render(report, now=self.AT)
+        with patch("kinotch_time_policy.bundle_candidate.collect_refresh_candidate", return_value=report):
+            proposal = prepare_bundle_candidate(now=lambda: self.AT)
+        self.assertIn("NEGATIVE-ONLY", proposal)
+        values = self.literals(proposal)
+        from kinotch_time_policy import bundled_data
+        for key, value in values.items():
+            if key != "_CORRECTION_FENCES":
+                self.assertEqual(value, getattr(bundled_data, key))
+        self.assertEqual(values["_CORRECTION_FENCES"], ((2026, receipt["published_on"],
+            receipt["source_url"], receipt["observed_at"], receipt["page_sha256"]),))
+        # Simulate a reviewed install; the report alone is not trusted.
+        old = bundled.bundled_notice(2026, at=self.AT, lifetime=timedelta(days=7))
+        self.assertTrue(old.source_verified)
+        ref = VerifiedAnnualReference.from_snapshot(old)
+        day = date(2026, 10, 1)
+        with patch.object(bundled, "_CORRECTION_FENCES", values["_CORRECTION_FENCES"]), patch(
+                "kinotch_time_policy.official.load_official_notice",
+                side_effect=OfficialNoticeUnavailable("outage")), patch(
+                "kinotch_time_policy.official.scan_holiday_corrections",
+                return_value={"status": "INCOMPLETE", "candidates": []}), patch(
+                "kinotch_time_policy.official.load_replacement_notice", return_value=None) as replacement, patch(
+                "kinotch_time_policy.acquisition._read_public_json") as api:
+            for _ in range(2):
+                cal = build_china_calendar(now=lambda: self.AT, reference_for=lambda year: ref)
+                self.assertFalse(cal.refresh(2026))
+                self.assertIs(cal.lookup(day, at=self.AT).kind, DayKind.UNKNOWN)
+                self.assertIsNone(bundled.bundled_notice(2026, at=self.AT, lifetime=timedelta(days=7)))
+                self.assertIsNotNone(bundled.bundled_notice(2027, at=self.AT, lifetime=timedelta(days=7)))
+            api.assert_not_called()
+            replacement.return_value = snapshot(dict(DATA[0], published_on="2026-11-07",
+                notice_id="国办发明电〔2026〕11号",
+                source_url="https://www.gov.cn/zhengce/zhengceku/202611/content_7999998.htm",
+                holidays=[d for d in DATA[0]["holidays"] if d != day.isoformat()]),
+                observed_at=self.AT, expires_at=self.AT+timedelta(days=7))
+            cal = build_china_calendar(now=lambda: self.AT, reference_for=lambda year: ref)
+            self.assertTrue(cal.refresh(2026))
+            self.assertIs(cal.lookup(day, at=self.AT).kind, DayKind.WORKDAY)
+            self.assertEqual(replacement.call_args.kwargs["published_after"], date(2026, 11, 6))
+            # Incomplete search cannot remove an already reviewed restriction.
+            no_new = self.report()
+            with self.assertRaises(ValueError):
+                _render(no_new, now=self.AT)
+            with self.assertRaises(ValueError):
+                _render_negative_only(no_new, now=self.AT)
+        for invalid in (dict(receipt, status="INDEX_CANDIDATE"),
+                        dict(receipt, page_sha256="fake"),
+                        dict(receipt, source_url="https://example.invalid/"),
+                        dict(receipt, observed_at=(self.AT-timedelta(days=8)).isoformat())):
+            bad = deepcopy(report)
+            bad["corrections"][0]["candidates"] = [invalid]
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                _render_negative_only(bad, now=self.AT)
 
     def test_known_correction_later_complete_notice_roundtrip(self):
         old = CN_NOTICE_LOCATORS[2026]

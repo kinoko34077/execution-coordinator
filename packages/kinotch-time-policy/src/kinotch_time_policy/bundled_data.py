@@ -11,6 +11,11 @@ _NOTICE_LOCATORS = (
      "国办发明电〔2026〕10号", "2026-11-05"),
 )
 
+# Negative-only reviewed correction receipts: year, publication date, direct
+# official source, original UTC observation and document SHA-256.
+# Empty until a real independently reviewed correction is available.
+_CORRECTION_FENCES = ()
+
 _ANNUAL = (
     (2026, "2026-12-04T10:16:22+00:00",
      "0b9d4b2b07360bc0915ff929709a738f1297abf3d11d3a606861faee7e9be535",

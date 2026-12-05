@@ -4,8 +4,8 @@
 
 - EC [PR #255](https://github.com/kinoko34077/execution-coordinator/pull/255) と dev_agent [PR #202](https://github.com/kinoko34077/dev_agent/pull/202) はmain統合・両post-main CI成功。共通 `DeepSeekTimePolicy.evaluate_start()` に旧判定を集約。通常平日JST 09:45–13:00 / 14:45–19:00 新規開始禁止。土日・確認済み中国祝日は終日オフピーク。既存厳密入口は別用途に保持。15分は完了保証ではない。
 - [PR #256](https://github.com/kinoko34077/execution-coordinator/pull/256) で固定公式別host fallbackを統合。Verify 47501963857 SUCCESS。dev_agent [PR #203](https://github.com/kinoko34077/dev_agent/pull/203) は同共通版へpin更新・PR CI成功・main統合済み。
-- [PR #259](https://github.com/kinoko34077/execution-coordinator/pull/259) の独立API代替は、全公式経路が通信・鮮度障害の場合に限り、政府の完全な既知年データと一致する実HTTP観測（最大24時間）を利用する。矛盾・全障害はUNKNOWN。 [PR #262](https://github.com/kinoko34077/execution-coordinator/pull/262) は訂正候補の公開日下限と正式内容未解決を同一processで保持し、旧版復活を防止、後発完全通知の再取得による復旧を共通化。dev_agentへの最終版pinは別PRで追跡する。
-- 別題部分訂正の任意解釈、訂正下限の真正なプロセス間配布は未完。実稼働配置、実課金、認証・権限・Gate・scheduleは別。進捗は #235 / devflow #1276 / #1281。
+- [PR #259](https://github.com/kinoko34077/execution-coordinator/pull/259) の独立API代替は、全公式経路が通信・鮮度障害の場合に限り、政府の完全な既知年データと一致する実HTTP観測（最大24時間）を利用する。矛盾・全障害はUNKNOWN。 [PR #262](https://github.com/kinoko34077/execution-coordinator/pull/262) は訂正候補の公開日下限と正式内容未解決を同一processで保持し、旧版復活を防止、後発完全通知の再取得による復旧を共通化。dev_agent #204 で同版pin・両main CI成功、devflow #1281 の有限展開を完了。
+- [PR #263](https://github.com/kinoko34077/execution-coordinator/pull/263) で真正後発完全通知の既存レビュー配布候補を生成可能にした。未解決の確認済み訂正も同じreview済みimmutable sourceへ否定専用receiptとして保持し、旧版復活をプロセス間で防ぐ。初期receiptは空（実訂正観測を捏造しない）。正の観測/期限は負の候補によって更新しない。別題部分訂正の任意解釈と自動保護配布・実稼働配置、実課金、認証・権限・Gate・scheduleは別。進捗は #235 / devflow #1276 / #1281。
 
 ## 2026-12-04 共通休日・DeepSeek料金パッケージ — ソース単体受入（当時の履歴）
 

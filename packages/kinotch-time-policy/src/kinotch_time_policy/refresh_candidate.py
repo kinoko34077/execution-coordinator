@@ -12,41 +12,50 @@ import re
 from typing import Callable
 
 from .holidays import _utc
+from .bundled import _validate_correction_fence, _reviewed_correction_fences
 from .official import (
     CN_NOTICE_LOCATORS, MAX_HOLIDAY_EVIDENCE_AGE, MAX_PRICING_EVIDENCE_AGE,
     OfficialPage, fetch_official_page, load_official_notice, load_discovered_notice, load_official_pricing,
-    scan_holiday_corrections, load_replacement_notice, _GOV_URL,
+    scan_holiday_corrections, load_replacement_notice,
 )
 
 _BEIJING = timezone(timedelta(hours=8))
 
 
-def _review_correction_floor(scan: dict, year: int, at: datetime) -> date | None:
-    """Only a complete bounded scan can support a reviewed bundle proposal."""
+def _review_correction_records(scan: dict, year: int, at: datetime, *,
+                               require_complete: bool = True) -> tuple:
+    """Use only verified direct correction receipts; never infer a holiday."""
+    allowed = ("SCANNED",) if require_complete else ("SCANNED", "INCOMPLETE")
     if (type(scan) is not dict or scan.get("year") != year
-            or scan.get("status") != "SCANNED"
+            or scan.get("status") not in allowed
             or scan.get("proves_no_correction") is not False
             or type(scan.get("candidates")) is not list):
         raise ValueError("incomplete correction scan requires review")
-    dates = []
-    china_day = _utc(at).astimezone(_BEIJING).date()
+    records = []
     for item in scan["candidates"]:
-        if (type(item) is not dict or item.get("status") != "DOCUMENT_CANDIDATE"
-                or item.get("issuer") not in ("国务院办公厅", "国务院")
-                or not isinstance(item.get("source_url"), str)
-                or _GOV_URL.fullmatch(item["source_url"]) is None
-                or not isinstance(item.get("published_on"), str)
-                or not isinstance(item.get("page_sha256"), str)
-                or re.fullmatch(r"[0-9a-f]{64}", item["page_sha256"]) is None
-                or not isinstance(item.get("observed_at"), str)):
+        if type(item) is not dict:
+            raise ValueError("invalid correction candidate")
+        if item.get("status") != "DOCUMENT_CANDIDATE":
+            if not require_complete and item.get("status") == "INDEX_CANDIDATE":
+                continue
             raise ValueError("unverified correction candidate requires review")
-        published = date.fromisoformat(item["published_on"])
-        observed = _utc(datetime.fromisoformat(item["observed_at"]))
-        if (published.isoformat() != item["published_on"] or published > china_day
-                or published.year not in (year - 1, year)
-                or not observed <= _utc(at) < observed + MAX_HOLIDAY_EVIDENCE_AGE):
-            raise ValueError("invalid correction observation or publication date")
-        dates.append(published)
+        if item.get("issuer") not in ("国务院办公厅", "国务院"):
+            raise ValueError("invalid correction issuer")
+        record = (year, item.get("published_on"), item.get("source_url"),
+                  item.get("observed_at"), item.get("page_sha256"))
+        _, observed = _validate_correction_fence(record)
+        if not observed <= _utc(at) < observed + MAX_HOLIDAY_EVIDENCE_AGE:
+            raise ValueError("invalid correction observation freshness")
+        records.append(record)
+    return tuple(records)
+
+
+def _review_correction_floor(scan: dict, year: int, at: datetime) -> date | None:
+    records = _review_correction_records(scan, year, at)
+    reviewed = _reviewed_correction_fences().get(year)
+    dates = [date.fromisoformat(record[1]) for record in records]
+    if reviewed is not None:
+        dates.append(date.fromisoformat(reviewed[1]))
     return max(dates, default=None)
 
 

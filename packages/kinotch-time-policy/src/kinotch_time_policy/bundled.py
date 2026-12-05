@@ -7,13 +7,48 @@ This is a bootstrap/fallback, not an automatically refreshed publication.
 """
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
+import re
 
 from .evidence import _attach
 from .holidays import HolidaySnapshot, _utc
 from .deepseek_pricing import DeepSeekPricingCalendar
 
-from .bundled_data import _ANNUAL, _PRICE_OBSERVED, _PRICE_PAGE_SHA256, _PRICE_SOURCE_URL
+from .bundled_data import _ANNUAL, _CORRECTION_FENCES, _PRICE_OBSERVED, _PRICE_PAGE_SHA256, _PRICE_SOURCE_URL
+
+
+def _validate_correction_fence(record: tuple) -> tuple[date, datetime]:
+    """Reviewed receipt restricts older evidence; it cannot mint a holiday."""
+    from .official import _GOV_URL
+
+    if type(record) is not tuple or len(record) != 5:
+        raise ValueError("invalid correction fence record")
+    year, publication, url, stamp, digest = record
+    if (type(year) is not int or not 1 <= year <= 9999
+            or any(type(value) is not str for value in (publication, url, stamp, digest))
+            or _GOV_URL.fullmatch(url) is None
+            or re.fullmatch(r"[0-9a-f]{64}", digest) is None):
+        raise ValueError("invalid correction fence identity")
+    published = date.fromisoformat(publication)
+    observed = _utc(datetime.fromisoformat(stamp))
+    china_day = observed.astimezone(timezone(timedelta(hours=8))).date()
+    if (published.isoformat() != publication or observed.isoformat() != stamp
+            or published.year not in (year - 1, year) or published > china_day):
+        raise ValueError("invalid correction fence observation")
+    return published, observed
+
+
+def _reviewed_correction_fences() -> dict[int, tuple]:
+    """One monotonic receipt per year from the same reviewed source bundle."""
+    if type(_CORRECTION_FENCES) is not tuple:
+        raise ValueError("invalid correction fence table")
+    result = {}
+    for record in _CORRECTION_FENCES:
+        _validate_correction_fence(record)
+        if record[0] in result:
+            raise ValueError("duplicate correction fence year")
+        result[record[0]] = record
+    return result
 
 
 def _bundled_baseline(year: int, *, lifetime: timedelta) -> HolidaySnapshot | None:
@@ -27,6 +62,9 @@ def _bundled_baseline(year: int, *, lifetime: timedelta) -> HolidaySnapshot | No
     try:
         loc = CN_NOTICE_LOCATORS.get(year)
         if loc is None:
+            return None
+        fence = _reviewed_correction_fences().get(year)
+        if fence is not None and loc.published_on <= date.fromisoformat(fence[1]):
             return None
         for record_year, stamp, _page_hash, revision, holidays, makeup in _ANNUAL:
             if record_year != year:
