@@ -8,6 +8,7 @@ import os
 from datetime import timedelta
 import unittest
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 from test_shared_time_policy import at, fixture
 from test_deepseek_queue import origin, bot, queued, webhook
@@ -53,7 +54,7 @@ class RepresentativeQueueTests(unittest.TestCase):
                     raise q.gw.Refused("fixture transport outcome unknown")
                 return {"choices":[{"finish_reason":"stop","message":{"content":"fixture answer"}}],
                         "usage":{"total_tokens":4}}
-            self.assertTrue(url.startswith(q.URL))
+            self.assertTrue(url.startswith(q.gw.COMMENTS_URL))
             if data is not None:
                 self.assertTrue(data["body"].startswith("### DeepSeek実行受付"))
                 effects.append("reserve")
@@ -61,14 +62,19 @@ class RepresentativeQueueTests(unittest.TestCase):
                 if advance_after_reservation is not None:
                     clock[0] = advance_after_reservation
                 return {}
-            if "&since=" in url:
-                effects.append("budget")
+            query = parse_qs(urlsplit(url).query)
+            size, page = int(query["per_page"][0]), int(query["page"][0])
+            if "since" in query:
+                if page == 1:
+                    effects.append("budget")
                 if budget_full:
-                    return [bot("### DeepSeek実行受付\n\nGitHub comment #"+str(i))
-                            for i in range(20)]
-                return [item for item in rows if item.get("user", {}).get("login") == "github-actions[bot]"]
-            self.assertIn("&page=", url)
-            return list(rows)
+                    data_rows = [bot("### DeepSeek実行受付\n\nGitHub comment #"+str(i), source=900+i)
+                                 for i in range(20)]
+                else:
+                    data_rows = [item for item in rows if item.get("user", {}).get("login") == "github-actions[bot]"]
+            else:
+                data_rows = rows
+            return data_rows[(page-1)*size:page*size]
 
         with patch.dict(os.environ, {"DEEPSEEK_ENABLED":enabled, "DEEPSEEK_DAILY_LIMIT":"20"}), \
              patch.object(q.gw, "offpeak_allowed", side_effect=timing), \
