@@ -119,6 +119,30 @@ class QueueAdmissionTests(unittest.TestCase):
             model.assert_called_once()
             publisher.assert_called_once()
 
+    def test_partial_review_rechecks_pinned_head_and_retains_context(self):
+        ref = "kinoko34077/devflow#17"
+        head = "a" * 40
+        for current in (True, False, q.gw.Refused("unavailable")):
+            with self.subTest(current=current):
+                row = origin(body="/deepseek review " + ref)
+                err = q.gw.IncompleteModelOutput("length", {"completion_tokens":1100}, "partial review text")
+                args = {"side_effect":current} if isinstance(current, Exception) else {"return_value":current}
+                with patch.dict(os.environ, {"DEEPSEEK_ENABLED":"true"}), \
+                     patch.object(q.gw, "offpeak_allowed", return_value=True), \
+                     patch.object(q.gw, "admission_budget"), \
+                     patch.object(q.gw, "review_prompt", return_value=("prompt",head,ref)), \
+                     patch.object(q.gw, "deepseek_complete", side_effect=err) as model, \
+                     patch.object(q.gw, "still_current", **args) as check, \
+                     patch.object(q.gw, "publish"):
+                    reply = q.run_one(row,"t","k",[row,queued(row)])
+                    self.assertIn(head,reply)
+                    self.assertIn(ref,reply)
+                    self.assertIn("completion_tokens",reply)
+                    self.assertEqual("partial review text" in reply,current is True)
+                    self.assertIn("dsd:v1 id=101",reply)
+                    check.assert_called_once_with(ref,head,"t")
+                    model.assert_called_once()
+
     def test_started_request_never_replayed(self):
         row = origin()
         rows = [row, queued(row), bot("### DeepSeek実行受付\n\nGitHub comment #101")]
