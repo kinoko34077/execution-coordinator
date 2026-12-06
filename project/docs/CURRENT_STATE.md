@@ -3,8 +3,10 @@
 ## 2026-12-06 DeepSeek GitHub gateway — 実接続・条件付き利用受入
 
 - [#162](https://github.com/kinoko34077/execution-coordinator/issues/162) は利用者によるSecret登録、[status検出](https://github.com/kinoko34077/execution-coordinator/issues/162#issuecomment-7441743667)、[実API疎通](https://github.com/kinoko34077/execution-coordinator/issues/162#issuecomment-7441751928)（OK、60 input / 1 output tokens）を受入。実請求額・残高・将来の稼働可用性は未確認。再試験は不要。
-- 現行許可は同Issueのオフピーク開始限定・低価格モデル `deepseek-flash` 固定、非思考、上位fallback禁止。15分開始停止は課金完了保証でない。モデル単価順位は時間判定の自動検証対象外、価格順位不明時は公式再確認まで利用保留。操作と復旧は [`docs/DEEPSEEK_GITHUB_GATEWAY.md`](../../docs/DEEPSEEK_GITHUB_GATEWAY.md)。
+- 現行許可は同Issueのオフピーク開始限定・低価格モデル `deepseek-flash` 固定、非思考、上位fallback禁止。15分開始停止は課金完了保証でない。モデル単価順位は #270 で既存公式観測と一体化。Flashが全オフピーク単価でProを下回ることを確認できない場合は送信拒否（未知表は他公式言語へ代替、真正な同額/逆転は停止）。操作と復旧は [`docs/DEEPSEEK_GITHUB_GATEWAY.md`](../../docs/DEEPSEEK_GITHUB_GATEWAY.md)。
 - [#266](https://github.com/kinoko34077/execution-coordinator/pull/266) merged `5a2b2da144441e9cec109c85c42cf2f2bdbe964e`、Verify47544448945 / post-main47544624300 SUCCESS、独立Review指摘なし。DA #208 post-main47532761367/47532761358 SUCCESS。DA自身の有料接続・資格・GateとController `PAID_PROVIDER_ADMISSION: denied` は不変。
+
+- 実運用の履歴サイズ超過は #268、長期全履歴依存・遅延原文・空キュー負担は #269、不完全応答の終端診断・部分結果保全は #271、PR公開性/headの送信前後照合は #272 でmain統合済み。詳細証拠と利用条件は [#162](https://github.com/kinoko34077/execution-coordinator/issues/162) / [監査 #235](https://github.com/kinoko34077/execution-coordinator/issues/235) を参照。統合後の無課金 [status](https://github.com/kinoko34077/execution-coordinator/issues/162#issuecomment-7452726723) はON・Secret登録検出・時間/価格条件通過、モデル未呼出し。DAは #265 の既存pin/独立Gateを維持し、今回のEC利用許可を転用しない。
 
 ## 2026-12-05 共通休日・DeepSeek料金パッケージ — 両経路のソース統合
 
