@@ -27,9 +27,13 @@ class DeepSeekTimePolicy:
         holidays: HolidayCalendar | None = None,
         max_request_seconds: float = 300.0,
         pre_peak_start_buffer_seconds: int = 0,
+        require_lowest_flash: bool = False,
     ) -> None:
+        if type(require_lowest_flash) is not bool:
+            raise ValueError("explicit model comparison requirement expected")
+        self._require_lowest_flash = require_lowest_flash
         self._now = now or (lambda: datetime.now(timezone.utc))
-        self._pricing = pricing if pricing is not None else PricingEvidenceCache(now=self._now)
+        self._pricing = pricing if pricing is not None else PricingEvidenceCache(now=self._now, require_lowest_flash=require_lowest_flash)
         self._holidays = holidays if holidays is not None else build_china_calendar(now=self._now)
         # Reuse constructor validation for host bounds and start margin.
         self._guard_options = dict(now=self._now, max_request_seconds=max_request_seconds,
@@ -65,6 +69,8 @@ class DeepSeekTimePolicy:
                 return guard._blocked("deepseek_request_window_unknown")
         self._pricing.refresh()
         price = self._pricing.current()
+        if self._require_lowest_flash and (price is None or not price.source_verified or not price.flash_lower_priced):
+            return guard._blocked("deepseek_lower_price_model_unverified", calendar=price)
         if price is not None and price.holiday_exemptions_verified:
             try:
                 started = guard.current_time()
@@ -86,7 +92,10 @@ class DeepSeekTimePolicy:
             except (ValueError, TypeError, OverflowError):
                 return guard._blocked("deepseek_request_window_unknown", calendar=price)
         # Use latest evidence after refresh, with no cached allow decision.
-        final = DeepSeekPricingGuard(self._pricing.current(), **self._guard_options)
+        price = self._pricing.current()
+        if self._require_lowest_flash and (price is None or not price.source_verified or not price.flash_lower_priced):
+            return guard._blocked("deepseek_lower_price_model_unverified", calendar=price)
+        final = DeepSeekPricingGuard(price, **self._guard_options)
         if provisional_start:
             return final.evaluate_start()
         return final.evaluate(duration_seconds=duration_seconds)

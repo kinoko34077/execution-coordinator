@@ -18,7 +18,11 @@ MAX_QUEUED_AGE = timedelta(days=3)
 
 
 def records(token: str) -> list[dict]:
-    return gw.read_comment_history(token)
+    # GitHub's since filter is based on updated_at. A valid origin and
+    # every later receipt for it must be within this interval. Retain a
+    # one-second overlap for the inclusive 72-hour boundary and UTC rounding.
+    floor = datetime.now(timezone.utc) - MAX_QUEUED_AGE - timedelta(seconds=1)
+    return gw.read_comment_history(token, since=floor.strftime("%Y-%m-%dT%H:%M:%SZ"))
 
 
 def parsed(row: dict) -> tuple[str, str] | None:
@@ -105,7 +109,9 @@ def cancellation_target(event: dict, actor: str) -> int | None:
 def cancel_reply(source: int, rows: list[dict]) -> str:
     original = next((x for x in rows if x.get("id") == source), None)
     if original is None or parsed(original) is None:
-        return "### DeepSeek取り下げ不可\n\n該当する依頼はありません。"
+        return "### DeepSeek取り下げ不可\n\n有効期間内の該当依頼はありません。"
+    if not fresh_request(original):
+        return f"### DeepSeek取り下げ不可\n\n依頼 #{source} は期限切れです。"
     current, _ = state(rows, source)
     if current == "started":
         return f"### DeepSeek取り下げ不可\n\n依頼 #{source} は実行開始済みです。"
@@ -121,11 +127,13 @@ def queue_reply(original: dict, rows: list[dict]) -> str:
     source = original.get("id")
     if type(source) is not int or source <= 0 or parsed(original) is None:
         raise gw.Refused("invalid request origin")
+    if not fresh_request(original):
+        return f"### DeepSeek依頼期限切れ\n\n依頼 #{source} は実行しません。"
     current, _ = state(rows, source)
     if current != "new":
         return f"### DeepSeek重複受付拒否\n\n依頼 #{source} は {current} です。"
     pending = sum(state(rows, row["id"])[0] == "queued"
-                  for row in rows if type(row.get("id")) is int and parsed(row))
+                  for row in rows if type(row.get("id")) is int and parsed(row) and fresh_request(row))
     if pending >= 100:
         raise gw.Refused("pending queue is full")
     return (f"<!-- dsq:v1 id={source} sha={digest(original)} -->\n"
@@ -161,6 +169,10 @@ def run_one(original: dict, token: str, key: str, rows: list[dict]) -> str | Non
     else:
         prompt, head, label = arg, None, None
     gw.admission_budget(token, source)
+    # The preparation and budget read can themselves cross the expiry.
+    if not fresh_request(original):
+        return (f"<!-- dsd:v1 id={source} -->\n### DeepSeek依頼期限切れ\n\n"
+                f"依頼 #{source} は実行しません。")
     # Check off-peak and OFF again immediately before the irreversible reservation.
     # The DeepSeek transport repeats this check before its HTTPS request.
     gw.policy_check(os.environ.get("DEEPSEEK_ENABLED", "true"))
@@ -190,14 +202,14 @@ def run_one(original: dict, token: str, key: str, rows: list[dict]) -> str | Non
 def scheduled_once(token: str, key: str, rows: list[dict]) -> str | None:
     if not key or not gw.gate_enabled(os.environ.get("DEEPSEEK_ENABLED", "true")):
         return None
-    if not gw.offpeak_allowed():
-        return None
     candidates = sorted(
-        (r for r in rows if type(r.get("id")) is int and parsed(r)),
+        (r for r in rows if type(r.get("id")) is int and parsed(r) and fresh_request(r)),
         key=lambda r: r["id"],
     )
     for row in candidates:
         if state(rows, row["id"])[0] == "queued":
+            if not gw.offpeak_allowed():
+                return None
             return run_one(row, token, key, rows)
     return None
 
@@ -218,10 +230,21 @@ def issue_event(event: dict, actor: str, token: str, key: str) -> str | None:
         return "### DeepSeek停止中\n\n新規受付は停止中です。既存の予約は保持します。"
     if not key:
         return "### DeepSeek未設定\n\nDEEPSEEK_API_KEY を登録してから依頼してください。"
+    original = event["comment"]
+    if not fresh_request(original):
+        return "### DeepSeek依頼期限切れ\n\n有効期間外のイベントは実行しません。"
     rows = records(token)
+    # A delayed webhook is not authority to send an edited or deleted prompt.
+    source = original.get("id")
+    current = next((row for row in rows if row.get("id") == source), None)
+    if (type(source) is not int or source <= 0 or current is None
+            or parsed(current) != accepted or not fresh_request(current)
+            or current.get("created_at") != original.get("created_at")
+            or digest(current) != digest(original)):
+        return "### DeepSeek依頼無効\n\n現在の原文と受付イベントが一致しません。"
     if not gw.offpeak_allowed():
-        return queue_reply(event["comment"], rows)
-    return run_one(event["comment"], token, key, rows)
+        return queue_reply(current, rows)
+    return run_one(current, token, key, rows)
 
 
 def main() -> int:
@@ -234,8 +257,7 @@ def main() -> int:
         if os.environ.get("GITHUB_EVENT_NAME") == "schedule":
             if not key or not gw.gate_enabled(os.environ.get("DEEPSEEK_ENABLED", "true")):
                 return 0
-            if not gw.offpeak_allowed():
-                return 0
+            # Only an existing, live pending request needs a pricing decision.
             reply = scheduled_once(token, key, records(token))
         else:
             with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as stream:
