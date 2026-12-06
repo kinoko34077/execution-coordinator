@@ -173,7 +173,12 @@ class QueueAdmissionTests(unittest.TestCase):
         row = origin()
         with patch.object(q.gw, "read_comment_history", return_value=[row]) as reader:
             self.assertEqual(q.records("t"), [row])
-            reader.assert_called_once_with("t")
+            reader.assert_called_once()
+            self.assertEqual(reader.call_args.args, ("t",))
+            since = datetime.fromisoformat(reader.call_args.kwargs["since"].replace("Z", "+00:00"))
+            age = datetime.now(timezone.utc) - since
+            self.assertGreaterEqual(age, q.MAX_QUEUED_AGE)
+            self.assertLess(age, q.MAX_QUEUED_AGE + timedelta(seconds=3))
 
     def test_history_fails_closed_on_full_page_limit(self):
         from urllib.parse import parse_qs, urlsplit
@@ -202,6 +207,70 @@ class QueueAdmissionTests(unittest.TestCase):
             reply = q.run_one(row, "t", "k", rows)
         self.assertIn("期限切れ", reply)
         model.assert_not_called()
+
+    def test_old_event_rejected_before_history_and_pricing(self):
+        row = origin()
+        row["created_at"] = (datetime.now(timezone.utc) - timedelta(days=4)).isoformat()
+        with patch.object(q, "records") as reader, patch.object(q.gw, "offpeak_allowed") as timing:
+            reply = q.issue_event(webhook(row), "kinoko34077", "t", "k")
+        self.assertIn("期限切れ", reply)
+        reader.assert_not_called()
+        timing.assert_not_called()
+
+    def test_delayed_event_refuses_changed_or_deleted_origin(self):
+        row = origin()
+        for rows in ([], [{**row, "body": "/deepseek ask changed"}],
+                     [{**row, "created_at": "2020-01-01T00:00:00Z"}]):
+            with self.subTest(rows=rows), patch.object(q, "records", return_value=rows), \
+                 patch.object(q.gw, "offpeak_allowed") as timing, patch.object(q.gw, "publish") as publisher:
+                reply = q.issue_event(webhook(row), "kinoko34077", "t", "k")
+                self.assertIn("依頼無効", reply)
+                timing.assert_not_called()
+                publisher.assert_not_called()
+
+    def test_empty_or_expired_queue_skips_pricing(self):
+        row = origin()
+        row["created_at"] = (datetime.now(timezone.utc) - timedelta(days=4)).isoformat()
+        for rows in ([], [row, queued(row)]):
+            with patch.object(q.gw, "offpeak_allowed") as timing:
+                self.assertIsNone(q.scheduled_once("t", "k", rows))
+                timing.assert_not_called()
+
+    def test_expiry_during_preparation_never_reserves(self):
+        row = origin()
+        with patch.object(q, "fresh_request", side_effect=[True, False]), \
+             patch.object(q.gw, "offpeak_allowed", return_value=True), \
+             patch.object(q.gw, "admission_budget"), patch.object(q.gw, "publish") as publisher, \
+             patch.object(q.gw, "deepseek_complete") as model:
+            reply = q.run_one(row, "t", "k", [row])
+        self.assertIn("期限切れ", reply)
+        publisher.assert_not_called()
+        model.assert_not_called()
+
+    def test_rolling_window_includes_exact_expiry_boundary(self):
+        now = datetime(2026,12,6,12,0,0,123456,tzinfo=timezone.utc)
+        with patch.object(q, "datetime") as clock, patch.object(q.gw, "read_comment_history", return_value=[]) as reader:
+            clock.now.return_value = now
+            q.records("t")
+        self.assertEqual(reader.call_args.kwargs["since"], "2026-12-03T11:59:59Z")
+        row = origin()
+        row["created_at"] = (now - q.MAX_QUEUED_AGE).isoformat()
+        self.assertTrue(q.fresh_request(row, now))
+        self.assertFalse(q.fresh_request(row, now + timedelta(microseconds=1)))
+
+    def test_expired_origin_cannot_queue_or_cancel(self):
+        row = origin()
+        row["created_at"] = (datetime.now(timezone.utc)-timedelta(days=4)).isoformat()
+        self.assertIn("期限切れ", q.queue_reply(row, [row]))
+        self.assertIn("期限切れ", q.cancel_reply(row["id"], [row, queued(row)]))
+
+    def test_expired_pending_does_not_fill_capacity(self):
+        old = [origin(i+200) for i in range(100)]
+        for row in old:
+            row["created_at"] = (datetime.now(timezone.utc)-timedelta(days=4)).isoformat()
+        row = origin()
+        rows = [row] + old + [queued(x) for x in old]
+        self.assertIn("dsq:v1 id=101", q.queue_reply(row, rows))
 
     def test_unknown_creation_time_is_not_executed(self):
         row = origin()

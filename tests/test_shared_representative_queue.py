@@ -64,7 +64,9 @@ class RepresentativeQueueTests(unittest.TestCase):
                 return {}
             query = parse_qs(urlsplit(url).query)
             size, page = int(query["per_page"][0]), int(query["page"][0])
-            if "since" in query:
+            # Budget reads begin at UTC midnight; live-queue reads include
+            # a rolling 72h interval and must still include the origin.
+            if query.get("since", [""])[0].endswith("T00:00:00Z"):
                 if page == 1:
                     effects.append("budget")
                 if budget_full:
