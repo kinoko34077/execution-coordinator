@@ -100,6 +100,49 @@ class QueueAdmissionTests(unittest.TestCase):
         self.assertEqual(model.call_count, 1)
         publisher.assert_called_once()
 
+    def test_length_partial_is_terminal_reference_and_never_replayed(self):
+        row = origin()
+        rows = [row, queued(row)]
+        err = q.gw.IncompleteModelOutput("length", {"completion_tokens":600}, "partial")
+        with patch.dict(os.environ, {"DEEPSEEK_ENABLED":"true"}), \
+             patch.object(q.gw, "offpeak_allowed", return_value=True), \
+             patch.object(q.gw, "admission_budget"), \
+             patch.object(q.gw, "deepseek_complete", side_effect=err) as model, \
+             patch.object(q.gw, "publish") as publisher:
+            reply = q.scheduled_once("t","k",rows)
+            self.assertIn("dsd:v1 id=101",reply)
+            self.assertIn("部分応答（未完了",reply)
+            self.assertIn("finish_reason=length",reply)
+            self.assertIn("completion_tokens",reply)
+            self.assertNotIn("### DeepSeek応答（参考情報）",reply)
+            self.assertIsNone(q.scheduled_once("t","k",rows + [bot(reply, source=801)]))
+            model.assert_called_once()
+            publisher.assert_called_once()
+
+    def test_partial_review_rechecks_pinned_head_and_retains_context(self):
+        ref = "kinoko34077/devflow#17"
+        head = "a" * 40
+        for current in (True, False, q.gw.Refused("unavailable")):
+            with self.subTest(current=current):
+                row = origin(body="/deepseek review " + ref)
+                err = q.gw.IncompleteModelOutput("length", {"completion_tokens":1100}, "partial review text")
+                args = {"side_effect":current} if isinstance(current, Exception) else {"return_value":current}
+                with patch.dict(os.environ, {"DEEPSEEK_ENABLED":"true"}), \
+                     patch.object(q.gw, "offpeak_allowed", return_value=True), \
+                     patch.object(q.gw, "admission_budget"), \
+                     patch.object(q.gw, "review_prompt", return_value=("prompt",head,ref)), \
+                     patch.object(q.gw, "deepseek_complete", side_effect=err) as model, \
+                     patch.object(q.gw, "still_current", **args) as check, \
+                     patch.object(q.gw, "publish"):
+                    reply = q.run_one(row,"t","k",[row,queued(row)])
+                    self.assertIn(head,reply)
+                    self.assertIn(ref,reply)
+                    self.assertIn("completion_tokens",reply)
+                    self.assertEqual("partial review text" in reply,current is True)
+                    self.assertIn("dsd:v1 id=101",reply)
+                    check.assert_called_once_with(ref,head,"t")
+                    model.assert_called_once()
+
     def test_started_request_never_replayed(self):
         row = origin()
         rows = [row, queued(row), bot("### DeepSeek実行受付\n\nGitHub comment #101")]
@@ -203,6 +246,31 @@ class QueueAdmissionTests(unittest.TestCase):
         self.assertIn("期限切れ", reply)
         publisher.assert_not_called()
         model.assert_not_called()
+
+    def test_rolling_window_includes_exact_expiry_boundary(self):
+        now = datetime(2026,12,6,12,0,0,123456,tzinfo=timezone.utc)
+        with patch.object(q, "datetime") as clock, patch.object(q.gw, "read_comment_history", return_value=[]) as reader:
+            clock.now.return_value = now
+            q.records("t")
+        self.assertEqual(reader.call_args.kwargs["since"], "2026-12-03T11:59:59Z")
+        row = origin()
+        row["created_at"] = (now - q.MAX_QUEUED_AGE).isoformat()
+        self.assertTrue(q.fresh_request(row, now))
+        self.assertFalse(q.fresh_request(row, now + timedelta(microseconds=1)))
+
+    def test_expired_origin_cannot_queue_or_cancel(self):
+        row = origin()
+        row["created_at"] = (datetime.now(timezone.utc)-timedelta(days=4)).isoformat()
+        self.assertIn("期限切れ", q.queue_reply(row, [row]))
+        self.assertIn("期限切れ", q.cancel_reply(row["id"], [row, queued(row)]))
+
+    def test_expired_pending_does_not_fill_capacity(self):
+        old = [origin(i+200) for i in range(100)]
+        for row in old:
+            row["created_at"] = (datetime.now(timezone.utc)-timedelta(days=4)).isoformat()
+        row = origin()
+        rows = [row] + old + [queued(x) for x in old]
+        self.assertIn("dsq:v1 id=101", q.queue_reply(row, rows))
 
     def test_unknown_creation_time_is_not_executed(self):
         row = origin()

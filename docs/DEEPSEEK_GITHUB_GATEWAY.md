@@ -50,3 +50,6 @@ DeepSeek's [official API pricing](https://api-docs.deepseek.com/quick_start/pric
 ## Evidence and verification
 
 Owning Issue #162, implementing PR #163. The offline tests in `tests/test_deepseek_issue_gateway.py` validate event ownership, UTC peak boundaries, Japan timezone conversion, OFF switch, zero HTTP calls while blocked, public PR pinning, and response validation. GitHub Actions `verify` runs the suite; the live GitHub-hosted ask path was accepted on 2026-12-06 using the receipt above. PR #266 and its merged-main Verify 47544624300 accepted the nonbillable status diagnostics. No live peak call or arbitrary amendment interpretation was tested.
+
+### 出力制限と不完全結果の扱い
+API送信時の既存max_tokens（ask 600、review 1100）は生成量・最大出力費用の境界で、受信後の破棄は既発生費用を戻さない。固定値の根拠は再評価対象であり、本変更では課金上限を変更しない。正常終了のみを完成回答とする。不完全終了は公式finish_reasonの許可リストと安全なtoken usageを記録し、lengthのみ検証済み上限内の部分本文を「未完了・参考情報のみ」として既存終端receiptに残す。content_filter・unknown・aborted等の本文は取得・公開・再試行しない。部分結果はいかなるReview受入・再課金・再送の許可にもならない。実費用の確認にはproviderの請求情報が必要。

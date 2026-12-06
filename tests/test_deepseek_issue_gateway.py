@@ -101,6 +101,30 @@ class DeepSeekPolicyTests(unittest.TestCase):
             with self.assertRaises(gw.Refused):
                 gw.deepseek_complete("test", "fake-key", review=True)
 
+    def test_incomplete_reasons_and_usage_are_preserved_without_exposing_filtered_content(self):
+        for reason in ("length", "content_filter", "aborted", "insufficient_system_resource", "tool_calls", "malicious\n<!-- bad -->", None):
+            with self.subTest(reason=reason):
+                response={"choices":[{"finish_reason":reason,"message":{"content":"partial @example <!-- fake -->"}}],
+                          "usage":{"completion_tokens":600,"total_tokens":999,"prompt_tokens":True,"extra":"secret"}}
+                with patch.dict(os.environ, {"DEEPSEEK_ENABLED":"true"}), patch.object(gw,"offpeak_allowed",return_value=True), patch.object(gw,"request_json",return_value=response) as remote:
+                    with self.assertRaises(gw.IncompleteModelOutput) as caught:
+                        gw.deepseek_complete("test", "fake-key", review=False)
+                detail=gw.failure_details(caught.exception)
+                self.assertEqual(remote.call_count,1)
+                self.assertIn("completion_tokens",detail)
+                self.assertNotIn("secret",detail)
+                self.assertNotIn("prompt_tokens",detail)
+                self.assertNotIn("<!--",detail)
+                self.assertNotIn("partial",str(caught.exception))
+                if reason == "length":
+                    self.assertIn("部分応答（未完了",detail)
+                    self.assertIn("@\u200bexample",detail)
+                else:
+                    self.assertNotIn("partial",detail)
+                if reason not in ("length","content_filter","aborted","insufficient_system_resource","tool_calls"):
+                    self.assertIn("finish_reason=unknown",detail)
+
+
 
 class DeepSeekAdmissionTests(unittest.TestCase):
     def test_exact_comment_only(self):
@@ -156,6 +180,22 @@ class DeepSeekAdmissionTests(unittest.TestCase):
             with self.assertRaises(gw.Refused):
                 gw.run(event("/deepseek ask hello"),"kinoko34077","fake-github","fake-deepseek")
             remote.assert_not_called()
+
+    def test_legacy_partial_review_checks_same_head(self):
+        ref="kinoko34077/devflow#17"
+        head="a"*40
+        for current in (True,False):
+            with self.subTest(current=current), patch.dict(os.environ, {"DEEPSEEK_ENABLED":"true"}), \
+                 patch.object(gw,"offpeak_allowed",return_value=True), \
+                 patch.object(gw,"admission_budget"), \
+                 patch.object(gw,"publish"), \
+                 patch.object(gw,"review_prompt",return_value=("prompt",head,ref)), \
+                 patch.object(gw,"deepseek_complete",side_effect=gw.IncompleteModelOutput("length",{},"partial review text")), \
+                 patch.object(gw,"still_current",return_value=current) as check:
+                reply=gw.run(event("/deepseek review "+ref),"kinoko34077","fake-gh","fake-ds")
+                self.assertIn(head,reply)
+                self.assertEqual("partial review text" in reply,current)
+                check.assert_called_once_with(ref,head,"fake-gh")
 
     def test_review_public_only_and_head_pin(self):
         ref="kinoko34077/devflow#17"
