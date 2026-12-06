@@ -31,8 +31,9 @@ _POLICY_SOURCE = str(Path(__file__).resolve().parents[1] / "packages/kinotch-tim
 if _POLICY_SOURCE not in sys.path:
     sys.path.insert(0, _POLICY_SOURCE)
 from kinotch_time_policy.runtime import DeepSeekTimePolicy
+from kinotch_time_policy.deepseek_pricing import LOW_PRICE_MODEL
 
-_TIME_POLICY = DeepSeekTimePolicy()
+_TIME_POLICY = DeepSeekTimePolicy(require_lowest_flash=True)
 
 
 class Refused(Exception):
@@ -304,7 +305,7 @@ def deepseek_complete(prompt: str, api_key: str, *, review: bool) -> tuple[str, 
     if not api_key:
         raise Refused("DEEPSEEK_API_KEY secret is missing")
     payload = {
-        "model": "deepseek-flash",
+        "model": LOW_PRICE_MODEL,
         "reasoning_effort": "none",
         "max_tokens": 1100 if review else 600,
         "stream": False,
