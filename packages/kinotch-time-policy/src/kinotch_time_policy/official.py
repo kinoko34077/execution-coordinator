@@ -460,8 +460,11 @@ def load_official_pricing(
     fetch: Callable[[str], OfficialPage] = fetch_official_page,
     now: Callable[[], datetime] | None = None,
     on_accepted: Callable[[OfficialPage], None] | None = None,
+    require_lowest_flash: bool = False,
 ) -> DeepSeekPricingCalendar | None:
-    """First supported verified official pricing clause; no paid API call."""
+    """First supported verified pricing observation; known price reversal is not a fallback."""
+    if type(require_lowest_flash) is not bool:
+        raise ValueError("explicit model comparison requirement expected")
     if not isinstance(lifetime, timedelta) or not timedelta(0) < lifetime <= MAX_PRICING_EVIDENCE_AGE:
         raise ValueError("official pricing lifetime outside bounded policy")
     for url in (_PRICE_EN, _PRICE_CN):
@@ -476,6 +479,8 @@ def load_official_pricing(
             calendar = DeepSeekPricingCalendar.from_verified_terms(
                 page.text, source_url=url, observed_at=observed,
                 expires_at=observed + lifetime)
+            if require_lowest_flash and calendar.flash_lower_priced is None:
+                continue
             verified = _attach(calendar, "pricing-terms", calendar._evidence_key())
             if on_accepted is not None:
                 on_accepted(page)
@@ -547,7 +552,8 @@ class PricingEvidenceCache:
             from .bundled import bundled_pricing
             candidate = bundled_pricing(at=at, lifetime=self._lifetime)
             if candidate is None or (self._require_lowest_flash and not candidate.flash_lower_priced):
-                candidate = load_official_pricing(lifetime=self._lifetime, fetch=self._fetch, now=self._now)
+                candidate = load_official_pricing(lifetime=self._lifetime, fetch=self._fetch, now=self._now,
+                                                  require_lowest_flash=self._require_lowest_flash)
             at = _utc(self._now())
             if (type(candidate) is not DeepSeekPricingCalendar
                     or not candidate.source_verified or not candidate.is_current(at)):

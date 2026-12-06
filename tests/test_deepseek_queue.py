@@ -100,6 +100,49 @@ class QueueAdmissionTests(unittest.TestCase):
         self.assertEqual(model.call_count, 1)
         publisher.assert_called_once()
 
+    def test_length_partial_is_terminal_reference_and_never_replayed(self):
+        row = origin()
+        rows = [row, queued(row)]
+        err = q.gw.IncompleteModelOutput("length", {"completion_tokens":600}, "partial")
+        with patch.dict(os.environ, {"DEEPSEEK_ENABLED":"true"}), \
+             patch.object(q.gw, "offpeak_allowed", return_value=True), \
+             patch.object(q.gw, "admission_budget"), \
+             patch.object(q.gw, "deepseek_complete", side_effect=err) as model, \
+             patch.object(q.gw, "publish") as publisher:
+            reply = q.scheduled_once("t","k",rows)
+            self.assertIn("dsd:v1 id=101",reply)
+            self.assertIn("部分応答（未完了",reply)
+            self.assertIn("finish_reason=length",reply)
+            self.assertIn("completion_tokens",reply)
+            self.assertNotIn("### DeepSeek応答（参考情報）",reply)
+            self.assertIsNone(q.scheduled_once("t","k",rows + [bot(reply, source=801)]))
+            model.assert_called_once()
+            publisher.assert_called_once()
+
+    def test_partial_review_rechecks_pinned_head_and_retains_context(self):
+        ref = "kinoko34077/devflow#17"
+        head = "a" * 40
+        for current in (True, False, q.gw.Refused("unavailable")):
+            with self.subTest(current=current):
+                row = origin(body="/deepseek review " + ref)
+                err = q.gw.IncompleteModelOutput("length", {"completion_tokens":1100}, "partial review text")
+                args = {"side_effect":current} if isinstance(current, Exception) else {"return_value":current}
+                with patch.dict(os.environ, {"DEEPSEEK_ENABLED":"true"}), \
+                     patch.object(q.gw, "offpeak_allowed", return_value=True), \
+                     patch.object(q.gw, "admission_budget"), \
+                     patch.object(q.gw, "review_prompt", return_value=("prompt",head,ref)), \
+                     patch.object(q.gw, "deepseek_complete", side_effect=err) as model, \
+                     patch.object(q.gw, "still_current", **args) as check, \
+                     patch.object(q.gw, "publish"):
+                    reply = q.run_one(row,"t","k",[row,queued(row)])
+                    self.assertIn(head,reply)
+                    self.assertIn(ref,reply)
+                    self.assertIn("completion_tokens",reply)
+                    self.assertEqual("partial review text" in reply,current is True)
+                    self.assertIn("dsd:v1 id=101",reply)
+                    check.assert_called_once_with(ref,head,"t")
+                    model.assert_called_once()
+
     def test_started_request_never_replayed(self):
         row = origin()
         rows = [row, queued(row), bot("### DeepSeek実行受付\n\nGitHub comment #101")]
@@ -109,25 +152,40 @@ class QueueAdmissionTests(unittest.TestCase):
 
     def test_off_switch_rejects_new_request_but_preserves_old_queue(self):
         row = origin()
-        with patch.dict(os.environ, {"DEEPSEEK_ENABLED": "false"}), patch.object(q, "records", return_value=[row]), \
+        with patch.dict(os.environ, {"DEEPSEEK_ENABLED": "false"}), patch.object(q, "records") as reader, \
              patch.object(q.gw, "deepseek_complete") as model:
             reply = q.issue_event(webhook(row), "kinoko34077", "t", "k")
+            reader.assert_not_called()
         self.assertIn("停止中", reply)
         self.assertNotIn("dsq:v1", reply)
         model.assert_not_called()
 
     def test_missing_key_rejects_new_request(self):
         row = origin()
-        with patch.dict(os.environ, {"DEEPSEEK_ENABLED": "true"}), patch.object(q, "records", return_value=[row]), \
+        with patch.dict(os.environ, {"DEEPSEEK_ENABLED": "true"}), patch.object(q, "records") as reader, \
              patch.object(q.gw, "deepseek_complete") as model:
             reply = q.issue_event(webhook(row), "kinoko34077", "t", "")
+            reader.assert_not_called()
         self.assertIn("DEEPSEEK_API_KEY", reply)
         model.assert_not_called()
 
+    def test_queue_uses_shared_comment_reader(self):
+        row = origin()
+        with patch.object(q.gw, "read_comment_history", return_value=[row]) as reader:
+            self.assertEqual(q.records("t"), [row])
+            reader.assert_called_once_with("t")
+
     def test_history_fails_closed_on_full_page_limit(self):
-        with patch.object(q.gw, "request_json", return_value=[{}] * 100):
-            with self.assertRaises(q.gw.Refused):
+        from urllib.parse import parse_qs, urlsplit
+        rows = [{"id": i} for i in range(1, q.gw.COMMENT_HISTORY_LIMIT + 1)]
+        def remote(url, *, token):
+            query = parse_qs(urlsplit(url).query)
+            size, page = int(query["per_page"][0]), int(query["page"][0])
+            return rows[(page-1)*size:page*size]
+        with patch.object(q.gw, "request_json", side_effect=remote) as reader:
+            with self.assertRaisesRegex(q.gw.Refused, "configured limit"):
                 q.records("t")
+            self.assertEqual(reader.call_count, q.gw.COMMENT_HISTORY_LIMIT // q.gw.COMMENT_PAGE_SIZES[0])
 
 
 

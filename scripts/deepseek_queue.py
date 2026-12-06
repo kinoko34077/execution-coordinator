@@ -9,26 +9,16 @@ from datetime import datetime, timedelta, timezone
 
 from scripts import deepseek_issue_gateway as gw
 
-URL = f"{gw.HUB}/repos/{gw.OWNER}/execution-coordinator/issues/{gw.ISSUE_NUMBER}/comments"
 QUEUE = re.compile(r"<!-- dsq:v1 id=(\d+) sha=([0-9a-f]{64}) -->")
 CANCEL = re.compile(r"<!-- dsc:v1 id=(\d+) -->")
 START = re.compile(r"\A### DeepSeek実行受付\s*\n\s*GitHub comment #(\d+)")
 FINISH = re.compile(r"<!-- dsd:v1 id=(\d+) -->")
 CANCEL_CMD = re.compile(r"^/deepseek cancel ([1-9]\d{0,18})$")
-MAX_PAGES = 10
 MAX_QUEUED_AGE = timedelta(days=3)
 
 
 def records(token: str) -> list[dict]:
-    all_rows = []
-    for page in range(1, MAX_PAGES + 1):
-        batch = gw.request_json(f"{URL}?per_page=100&page={page}", token=token)
-        if not isinstance(batch, list) or any(not isinstance(x, dict) for x in batch):
-            raise gw.Refused("invalid queue history")
-        all_rows.extend(batch)
-        if len(batch) < 100:
-            return all_rows
-    raise gw.Refused("queue history requires paging beyond configured limit")
+    return gw.read_comment_history(token)
 
 
 def parsed(row: dict) -> tuple[str, str] | None:
@@ -190,7 +180,7 @@ def run_one(original: dict, token: str, key: str, rows: list[dict]) -> str | Non
                 f"依頼 #{source}; 使用トークン: {usage}")
     except gw.Refused as exc:
         return (f"<!-- dsd:v1 id={source} -->\n### DeepSeek実行失敗\n\n"
-                f"依頼 #{source}: {exc}。自動再試行はしません。")
+                f"依頼 #{source}: {gw.failure_details(exc, review_ref=arg if head is not None else None, head=head, gh_token=token)}。自動再試行はしません。")
 
 
 def scheduled_once(token: str, key: str, rows: list[dict]) -> str | None:
@@ -215,9 +205,8 @@ def issue_event(event: dict, actor: str, token: str, key: str) -> str | None:
         return None
     if accepted and accepted[0] == "status":
         return gw.run(event, actor, token, key)
-    rows = records(token)
     if cancellation is not None:
-        return cancel_reply(cancellation, rows)
+        return cancel_reply(cancellation, records(token))
     if accepted is None or accepted[0] not in ("ask", "review"):
         return None
     # OFF stops new admissions, while preserving requests previously queued.
@@ -225,6 +214,7 @@ def issue_event(event: dict, actor: str, token: str, key: str) -> str | None:
         return "### DeepSeek停止中\n\n新規受付は停止中です。既存の予約は保持します。"
     if not key:
         return "### DeepSeek未設定\n\nDEEPSEEK_API_KEY を登録してから依頼してください。"
+    rows = records(token)
     if not gw.offpeak_allowed():
         return queue_reply(event["comment"], rows)
     return run_one(event["comment"], token, key, rows)

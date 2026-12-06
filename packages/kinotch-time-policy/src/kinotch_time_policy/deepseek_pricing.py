@@ -55,7 +55,8 @@ _PEAK_WINDOWS_UTC: tuple[tuple[time, time], ...] = (
 LOW_PRICE_MODEL = "deepseek-flash"
 
 
-def _flash_lower_priced(text: str) -> bool:
+def _flash_lower_priced(text: str) -> bool | None:
+    """True: strictly cheaper; False: known non-cheaper; None: unsupported table."""
     normalized = re.sub(r"\s+", " ", text)
     foot = r"(?:\s*\(\s*\d+\s*\))?"
     number = r"([0-9]{1,8}(?:\.[0-9]{1,8})?)"
@@ -87,7 +88,7 @@ def _flash_lower_priced(text: str) -> bool:
         values = tuple(Decimal(value) for value in tables[0])
         if len(values) == 12 and all(value > 0 for value in values):
             return all(values[index] < values[index + 1] for index in (0, 4, 8))
-    return False
+    return None
 
 
 def _finite_positive(value: object) -> bool:
@@ -127,7 +128,7 @@ class DeepSeekPricingCalendar:
     expires_at: datetime
     peak_windows_utc: tuple[tuple[time, time], ...] = _PEAK_WINDOWS_UTC
     holiday_terms_matched: bool = False
-    flash_lower_priced: bool = False
+    flash_lower_priced: bool | None = None
     _proof: object = field(default=None, init=False, compare=False, repr=False)
 
     def _evidence_key(self) -> tuple:
@@ -154,7 +155,7 @@ class DeepSeekPricingCalendar:
         expires = _utc(self.expires_at, "expires_at")
         if expires <= observed:
             raise ValueError("expires_at must be after observed_at")
-        if type(self.flash_lower_priced) is not bool:
+        if self.flash_lower_priced is not None and type(self.flash_lower_priced) is not bool:
             raise ValueError("model price comparison must be explicit")
         if type(self.holiday_terms_matched) is not bool:
             raise ValueError("holiday exemption evidence must be explicit")

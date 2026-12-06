@@ -15,12 +15,16 @@ DEEPSEEK = "https://api.deepseek.com/chat/completions"
 OWNER = "kinoko34077"
 BOT = "chatgpt-codex-connector[bot]"
 ISSUE_NUMBER = 162
+COMMENTS_URL = f"{HUB}/repos/{OWNER}/execution-coordinator/issues/{ISSUE_NUMBER}/comments"
 COMMAND = re.compile(r"^/deepseek (status|ask|review)(?: ([^\r\n]*))?$")
 PR_REF = re.compile(r"^(kinoko34077/[A-Za-z0-9_.-]+)#([1-9][0-9]{0,7})$")
 MAX_INPUT = 5000
 MAX_OUTPUT = 10500
 MAX_RESPONSE = 128000
 DAILY_LIMIT_DEFAULT = 20
+COMMENT_HISTORY_LIMIT = 1000
+COMMENT_READ_LIMIT = 100
+COMMENT_PAGE_SIZES = (20, 10, 5, 1)
 # Use the same immutable checkout as this script, without a network install.
 # The independently installable package also serves the dev_agent consumer.
 _POLICY_SOURCE = str(Path(__file__).resolve().parents[1] / "packages/kinotch-time-policy/src")
@@ -34,6 +38,10 @@ _TIME_POLICY = DeepSeekTimePolicy(require_lowest_flash=True)
 
 class Refused(Exception):
     """A request failed a checked admission or bounded response invariant."""
+
+
+class ResponseTooLarge(Refused):
+    """A read exceeded the per-response byte limit; only safe GETs may split."""
 
 
 class _NoCrossOriginRedirect(urllib.request.HTTPRedirectHandler):
@@ -80,7 +88,7 @@ def request_json(url: str, *, token: str = "", data: dict | None = None) -> dict
         ) as resp:
             raw = resp.read(MAX_RESPONSE + 1)
         if len(raw) > MAX_RESPONSE:
-            raise Refused("remote response too large")
+            raise ResponseTooLarge("remote response too large")
         return json.loads(raw)
     except urllib.error.HTTPError as exc:
         # Never expose body, headers or a credential-bearing endpoint.
@@ -127,11 +135,49 @@ def admission(event: dict, actor: str) -> tuple[str, str] | None:
     return mode, arg
 
 
+def read_comment_history(gh_token: str, *, since: str | None = None) -> list[dict]:
+    """Read the fixed Issue with complete, bounded GET pagination.
+
+    On a byte-limit refusal, shrink the page at the same offset. Each
+    smaller size divides the preceding size, so no row is skipped.
+    A partial, duplicate, oversized singleton or exhausted read is refused.
+    The HTTP byte limit, total row limit and write retry policy are unchanged.
+    """
+    rows: list[dict] = []
+    seen: set[int] = set()
+    size_index = 0
+    for _ in range(COMMENT_READ_LIMIT):
+        size = COMMENT_PAGE_SIZES[size_index]
+        page = len(rows) // size + 1
+        suffix = f"&since={since}" if since else ""
+        try:
+            batch = request_json(f"{COMMENTS_URL}?per_page={size}&page={page}{suffix}", token=gh_token)
+        except ResponseTooLarge:
+            if size_index == len(COMMENT_PAGE_SIZES) - 1:
+                raise
+            size_index += 1
+            continue
+        if not isinstance(batch, list) or len(batch) > size:
+            raise Refused("invalid comment history page")
+        for row in batch:
+            if not isinstance(row, dict) or type(row.get("id")) is not int or row["id"] <= 0:
+                raise Refused("invalid comment history row")
+            if row["id"] in seen:
+                raise Refused("duplicate comment history row; incomplete paging")
+            seen.add(row["id"])
+        rows.extend(batch)
+        if len(rows) >= COMMENT_HISTORY_LIMIT:
+            raise Refused("comment history requires paging beyond configured limit")
+        if len(batch) < size:
+            return rows
+    raise Refused("comment history read budget exceeded")
+
+
 def admission_budget(gh_token: str, source_id: object) -> None:
     """Reject duplicate event delivery or an unexpected burst of one-off calls.
 
     This is an optional guard over ordinary issue comments, not a credit ledger.
-    If the response is paginated or untrusted, fail closed.
+    If complete, bounded history cannot be established, fail closed.
     """
     try:
         limit = int(os.environ.get("DEEPSEEK_DAILY_LIMIT", str(DAILY_LIMIT_DEFAULT)))
@@ -141,12 +187,7 @@ def admission_budget(gh_token: str, source_id: object) -> None:
         raise Refused("daily limit out of range")
     today = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
     since = today.strftime("%Y-%m-%dT%H:%M:%SZ")
-    history = request_json(
-        f"{HUB}/repos/{OWNER}/execution-coordinator/issues/{ISSUE_NUMBER}/comments"
-        f"?per_page=100&since={since}", token=gh_token
-    )
-    if not isinstance(history, list) or len(history) == 100:
-        raise Refused("comment history incomplete; not sending model request")
+    history = read_comment_history(gh_token, since=since)
     target = f"GitHub comment #{source_id}"
     used = 0
     for item in history:
@@ -213,6 +254,51 @@ def still_current(ref: str, expected_head: str, gh_token: str) -> bool:
     return isinstance(data, dict) and data.get("state") == "open" and (data.get("head") or {}).get("sha") == expected_head
 
 
+class IncompleteModelOutput(Refused):
+    """An observed provider termination, never an accepted answer."""
+    def __init__(self, reason: object, usage: dict, partial: str | None = None):
+        self.reason = reason if isinstance(reason, str) and reason in {
+            "length", "content_filter", "tool_calls", "insufficient_system_resource", "aborted"
+        } else "unknown"
+        self.usage = usage
+        self.partial = partial if self.reason == "length" else None
+        super().__init__(f"model output incomplete; finish_reason={self.reason}; no review acceptance")
+
+
+def safe_model_usage(result: dict) -> dict:
+    usage = result.get("usage")
+    if not isinstance(usage, dict):
+        return {}
+    return {key: usage[key] for key in ("prompt_tokens", "completion_tokens", "total_tokens")
+            if type(usage.get(key)) is int and 0 <= usage[key] <= 100000}
+
+
+def safe_model_text(answer: object) -> str | None:
+    if not isinstance(answer, str) or not answer.strip() or len(answer) > MAX_OUTPUT:
+        return None
+    return answer.replace("@", "@\u200b").replace("<!--", "&lt;!--")
+
+
+def failure_details(exc: Refused, *, review_ref: str | None = None, head: str | None = None, gh_token: str = "") -> str:
+    # Only a known length-truncated reply can be shown as unaccepted reference.
+    # Never expose a filtered, unknown or aborted response body.
+    if isinstance(exc, IncompleteModelOutput):
+        details = f"{exc}。使用トークン: {exc.usage or '不明'}"
+        if review_ref is not None and head is not None:
+            details += f"\n\n対象: `{review_ref}` / Reviewed head: `{head}`"
+            if exc.partial is not None:
+                try:
+                    current = still_current(review_ref, head, gh_token)
+                except Refused:
+                    current = False
+                if not current:
+                    return details + "\n\nPRの現行headを確認できないため部分本文は非公開。"
+        if exc.partial is not None:
+            details += "\n\n**部分応答（未完了・参考情報のみ。レビュー合格ではありません）**\n\n" + exc.partial
+        return details
+    return str(exc)
+
+
 def deepseek_complete(prompt: str, api_key: str, *, review: bool) -> tuple[str, dict]:
     # Recheck immediately before billable network IO, not only when the job starts.
     policy_check(os.environ.get("DEEPSEEK_ENABLED", "true"))
@@ -239,27 +325,23 @@ def deepseek_complete(prompt: str, api_key: str, *, review: bool) -> tuple[str, 
     if not isinstance(choices, list) or len(choices) != 1:
         raise Refused("unexpected model choices")
     choice = choices[0]
-    if choice.get("finish_reason") != "stop":
-        raise Refused("model output incomplete; no review acceptance")
-    message = choice.get("message") or {}
-    answer = message.get("content")
-    if not isinstance(answer, str) or not answer.strip() or len(answer) > MAX_OUTPUT:
+    if not isinstance(choice, dict):
+        raise Refused("unexpected model choice")
+    usage = safe_model_usage(result)
+    reason = choice.get("finish_reason")
+    message = choice.get("message")
+    answer = message.get("content") if isinstance(message, dict) else None
+    if reason != "stop":
+        raise IncompleteModelOutput(reason, usage, safe_model_text(answer) if reason == "length" else None)
+    safe_answer = safe_model_text(answer)
+    if safe_answer is None:
         raise Refused("model answer empty or too large")
-    usage = result.get("usage") or {}
-    safe_usage = {}
-    for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
-        val = usage.get(key)
-        if type(val) is int and 0 <= val <= 100000:
-            safe_usage[key] = val
-    # Neutralize GitHub mention notifications in model-generated text.
-    # Model content is always data; avoid bot mentions and protocol-looking HTML.
-    safe_answer = answer.replace("@", "@\u200b").replace("<!--", "&lt;!--")
-    return safe_answer, safe_usage
+    return safe_answer, usage
 
 
 def publish(body: str, gh_token: str) -> None:
     request_json(
-        f"{HUB}/repos/{OWNER}/execution-coordinator/issues/{ISSUE_NUMBER}/comments",
+        COMMENTS_URL,
         token=gh_token,
         data={"body": body[:18000]},
     )
@@ -302,7 +384,10 @@ def run(event: dict, actor: str, gh_token: str, ds_key: str) -> str | None:
         if not ds_key:
             raise Refused("DEEPSEEK_API_KEY secret is missing")
         publish(f"### DeepSeek実行受付\n\n{marker}\n\n対象: {target}\nHead: `{sha}`。再実行は拒否します。", gh_token)
-        result, usage = deepseek_complete(prompt, ds_key, review=True)
+        try:
+            result, usage = deepseek_complete(prompt, ds_key, review=True)
+        except IncompleteModelOutput as exc:
+            return f"### DeepSeek実行失敗\n\n{marker}: {failure_details(exc, review_ref=argument, head=sha, gh_token=gh_token)}。自動再試行はしません。"
         if not still_current(argument, sha, gh_token):
             raise Refused("PR head moved during review; result discarded")
         header = (
@@ -326,7 +411,7 @@ def main() -> int:
         try:
             answer = run(event, actor, token, secret)
         except Refused as exc:
-            answer = f"### DeepSeek実行保留\n\n{exc}。課金付きAPIの再試行は自動実施しません。"
+            answer = f"### DeepSeek実行保留\n\n{failure_details(exc)}。課金付きAPIの再試行は自動実施しません。"
         if answer is not None:
             publish(answer, token)
         print("DeepSeek command concluded. No raw prompt/secret/response in Actions logs.")
