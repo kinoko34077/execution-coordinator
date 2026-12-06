@@ -191,11 +191,35 @@ class DeepSeekAdmissionTests(unittest.TestCase):
                  patch.object(gw,"publish"), \
                  patch.object(gw,"review_prompt",return_value=("prompt",head,ref)), \
                  patch.object(gw,"deepseek_complete",side_effect=gw.IncompleteModelOutput("length",{},"partial review text")), \
-                 patch.object(gw,"still_current",return_value=current) as check:
+                 patch.object(gw,"still_current",side_effect=[True,current]) as check:
                 reply=gw.run(event("/deepseek review "+ref),"kinoko34077","fake-gh","fake-ds")
                 self.assertIn(head,reply)
                 self.assertEqual("partial review text" in reply,current)
-                check.assert_called_once_with(ref,head,"fake-gh")
+                self.assertEqual(check.call_count, 2)
+                check.assert_called_with(ref,head,"fake-gh")
+
+    def test_still_current_checks_public_visibility_and_head(self):
+        ref = "kinoko34077/devflow#17"
+        head = "a"*40
+        for values, allowed in (([{"private":True}], False),
+                                ([{"private":False},{"state":"closed","head":{"sha":head}}], False),
+                                ([{"private":False},{"state":"open","head":{"sha":"b"*40}}], False),
+                                ([{"private":False},{"state":"open","head":{"sha":head}}], True)):
+            with self.subTest(values=values), patch.object(gw,"request_json",side_effect=values):
+                self.assertEqual(gw.still_current(ref,head,"fake-gh"),allowed)
+
+    def test_legacy_review_rejects_changed_target_before_model(self):
+        ref = "kinoko34077/devflow#17"
+        head = "a"*40
+        with patch.dict(os.environ, {"DEEPSEEK_ENABLED":"true"}), \
+             patch.object(gw,"offpeak_allowed",return_value=True), \
+             patch.object(gw,"admission_budget"), patch.object(gw,"publish"), \
+             patch.object(gw,"review_prompt",return_value=("prompt",head,ref)), \
+             patch.object(gw,"still_current",return_value=False), \
+             patch.object(gw,"deepseek_complete") as model:
+            with self.assertRaisesRegex(gw.Refused,"no model request"):
+                gw.run(event("/deepseek review "+ref),"kinoko34077","fake-gh","fake-ds")
+            model.assert_not_called()
 
     def test_review_public_only_and_head_pin(self):
         ref="kinoko34077/devflow#17"

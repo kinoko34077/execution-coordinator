@@ -126,7 +126,7 @@ class QueueAdmissionTests(unittest.TestCase):
             with self.subTest(current=current):
                 row = origin(body="/deepseek review " + ref)
                 err = q.gw.IncompleteModelOutput("length", {"completion_tokens":1100}, "partial review text")
-                args = {"side_effect":current} if isinstance(current, Exception) else {"return_value":current}
+                args = {"side_effect":[True,current]}
                 with patch.dict(os.environ, {"DEEPSEEK_ENABLED":"true"}), \
                      patch.object(q.gw, "offpeak_allowed", return_value=True), \
                      patch.object(q.gw, "admission_budget"), \
@@ -140,8 +140,23 @@ class QueueAdmissionTests(unittest.TestCase):
                     self.assertIn("completion_tokens",reply)
                     self.assertEqual("partial review text" in reply,current is True)
                     self.assertIn("dsd:v1 id=101",reply)
-                    check.assert_called_once_with(ref,head,"t")
+                    self.assertEqual(check.call_count, 2)
+                    check.assert_called_with(ref,head,"t")
                     model.assert_called_once()
+
+    def test_review_changed_target_never_sends_model(self):
+        ref = "kinoko34077/devflow#17"
+        row = origin(body="/deepseek review " + ref)
+        for outcome in (False, q.gw.Refused("unavailable")):
+            args = {"side_effect":outcome} if isinstance(outcome, Exception) else {"return_value":outcome}
+            with self.subTest(outcome=outcome), patch.object(q.gw,"offpeak_allowed",return_value=True), \
+                 patch.object(q.gw,"admission_budget"), patch.object(q.gw,"publish") as publisher, \
+                 patch.object(q.gw,"review_prompt",return_value=("prompt","a"*40,ref)), \
+                 patch.object(q.gw,"still_current",**args), patch.object(q.gw,"deepseek_complete") as model:
+                reply = q.run_one(row,"t","k",[row,queued(row)])
+                self.assertIn("dsd:v1 id=101",reply)
+                model.assert_not_called()
+                publisher.assert_called_once()
 
     def test_started_request_never_replayed(self):
         row = origin()
