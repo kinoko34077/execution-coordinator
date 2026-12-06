@@ -168,6 +168,10 @@ def run_one(original: dict, token: str, key: str, rows: list[dict]) -> str | Non
     gw.publish(f"### DeepSeek実行受付\n\nGitHub comment #{source}\n\n"
                "この依頼は再実行しません。", token)
     try:
+        # A public PR may change during patch preparation or reservation.
+        # No charge on a rejected pre-send check; the reservation remains one-use.
+        if head is not None and not gw.still_current(arg, head, token):
+            raise gw.Refused("PR no longer public/open/current; no model request")
         text, usage = gw.deepseek_complete(prompt, key, review=(mode == "review"))
         if head is not None:
             if not gw.still_current(arg, head, token):

@@ -249,6 +249,9 @@ def still_current(ref: str, expected_head: str, gh_token: str) -> bool:
     if not match:
         return False
     repo, num = match.groups()
+    meta = request_json(f"{HUB}/repos/{repo}", token=gh_token)
+    if not isinstance(meta, dict) or meta.get("private") is not False:
+        return False
     data = request_json(f"{HUB}/repos/{repo}/pulls/{num}", token=gh_token)
     return isinstance(data, dict) and data.get("state") == "open" and (data.get("head") or {}).get("sha") == expected_head
 
@@ -384,6 +387,8 @@ def run(event: dict, actor: str, gh_token: str, ds_key: str) -> str | None:
             raise Refused("DEEPSEEK_API_KEY secret is missing")
         publish(f"### DeepSeek実行受付\n\n{marker}\n\n対象: {target}\nHead: `{sha}`。再実行は拒否します。", gh_token)
         try:
+            if not still_current(argument, sha, gh_token):
+                raise Refused("PR no longer public/open/current; no model request")
             result, usage = deepseek_complete(prompt, ds_key, review=True)
         except IncompleteModelOutput as exc:
             return f"### DeepSeek実行失敗\n\n{marker}: {failure_details(exc, review_ref=argument, head=sha, gh_token=gh_token)}。自動再試行はしません。"
