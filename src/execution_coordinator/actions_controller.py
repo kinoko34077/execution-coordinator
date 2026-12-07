@@ -704,26 +704,32 @@ def _emit_outputs(values: dict[str, Any]) -> None:
             handle.write(f"{key}={value}\n")
 
 
-def _runtime():
+def _runtime(*, discover_controls: bool):
     from .actions_gateway import ActionsMutationGateway
-    from .bootstrap_pickup import list_control_documents, load_devflow_tools
-    from .discovery import GitHubIssueReader
     from .github_state import GitHubStateStore
-    from .pull_request_read import GitHubPullRequestReader
 
     lane_token = os.environ["GITHUB_TOKEN"]
-    read_token = os.environ.get("COORDINATOR_READ_TOKEN") or lane_token
     repository = os.environ["GITHUB_REPOSITORY"]
+    state = GitHubStateStore(token=lane_token, repository=repository, issue_number=3)
+    gateway = ActionsMutationGateway(token=lane_token, repository=repository, state_reader=state.load_body)
+    if not discover_controls:
+        # Finalization/reconciliation use the existing state and mutation
+        # authority. Unrelated discovery failures must not block cleanup.
+        return None, None, state, (), gateway
+
+    from .bootstrap_pickup import list_control_documents, load_devflow_tools
+    from .discovery import GitHubIssueReader
+    from .pull_request_read import GitHubPullRequestReader
+
+    read_token = os.environ.get("COORDINATOR_READ_TOKEN") or lane_token
     tools = load_devflow_tools(os.environ["DEVFLOW_PATH"])
     core = tools.devflow_mcp_core
-    state = GitHubStateStore(token=lane_token, repository=repository, issue_number=3)
     reader = GitHubIssueReader(token=read_token)
     github_reader = core.GitHubReader(token=read_token)
     pull_reader = GitHubPullRequestReader(token=read_token)
     controls = list_control_documents(
         read_token, reader, core=core, github_reader=github_reader
     )
-    gateway = ActionsMutationGateway(token=lane_token, repository=repository, state_reader=state.load_body)
     return reader, pull_reader, state, controls, gateway
 
 
@@ -747,7 +753,9 @@ def main(argv: list[str] | None = None) -> int:  # pragma: no cover - workflow i
     args = parser.parse_args(argv)
 
     context_dir = Path(args.context_dir)
-    reader, pull_reader, state, controls, gateway = _runtime()
+    reader, pull_reader, state, controls, gateway = _runtime(
+        discover_controls=args.command in {"prepare-offer", "accept-and-claim"}
+    )
     now = datetime.now(timezone.utc).replace(microsecond=0)
     if args.command == "prepare-offer":
         result = prepare_offer(controls, issue_reader=reader, state_reader=state, now=now, context_dir=context_dir)

@@ -167,6 +167,40 @@ class ControlTrustReadError(ControlListingError):
     """The shared Control verifier could not complete its source observation."""
 
 
+class _ControlProvenanceReader:
+    """Preserve unavailable reads across the canonical boolean verifier.
+
+    The shared verifier owns all trust rules. Its historical boolean API
+    also catches DevflowMCPError, so a missing observation must not be
+    mistaken for a conclusive rejection when composing a portfolio.
+    """
+
+    def __init__(self, delegate: Any) -> None:
+        self.delegate = delegate
+
+    def _read(self, method: str, *args: Any, **kwargs: Any) -> Any:
+        try:
+            result = getattr(self.delegate, method)(*args, **kwargs)
+        except Exception as exc:
+            raise ControlTrustReadError("canonical Control source unavailable") from exc
+        if result is None:
+            # Contents API 404 may mean unavailable access, not absence.
+            raise ControlTrustReadError("canonical Control source unavailable")
+        return result
+
+    def list_issues(self, *args: Any, **kwargs: Any) -> Any:
+        return self._read("list_issues", *args, **kwargs)
+
+    def get_issue(self, *args: Any, **kwargs: Any) -> Any:
+        return self._read("get_issue", *args, **kwargs)
+
+    def get_file(self, *args: Any, **kwargs: Any) -> Any:
+        return self._read("get_file", *args, **kwargs)
+
+    def list_issue_comments(self, *args: Any, **kwargs: Any) -> Any:
+        return self._read("list_issue_comments", *args, **kwargs)
+
+
 def _verify_control_document(
     document: IssueDocument,
     *,
@@ -184,19 +218,13 @@ def _verify_control_document(
     ):
         return _attach_control_trust_evidence(document, decision="UNTRUSTED")
     try:
-        sections = (
-            parsed_sections
-            if parsed_sections is not None
-            else core.parse_sections(document.body, reject_duplicates=True)
-        )
-        core.WORKFLOW_CONTRACT.validate_repository_control_sections(sections)
-        repository = sections.get("Repository", "").strip()
-        normalized = core.normalize_repository(repository)
-        if (
-            normalized != repository
-            or document.title.strip() != f"[REPO] {repository.split('/', 1)[-1]}"
-        ):
+        title = document.title.strip()
+        if not title.startswith("[REPO] "):
             return _attach_control_trust_evidence(document, decision="UNTRUSTED")
+        short_name = title.removeprefix("[REPO] ").strip()
+        if not short_name or "/" in short_name or any(c.isspace() for c in short_name):
+            return _attach_control_trust_evidence(document, decision="UNTRUSTED")
+        repository = core.normalize_repository(short_name)
         issue = {
             "number": document.number,
             "state": document.state,
@@ -208,16 +236,26 @@ def _verify_control_document(
             "user": {"id": document.author_id, "login": document.author_login},
         }
         trusted = service.is_repository_control_trusted(issue, repository)
+        if type(trusted) is not bool:
+            raise ControlTrustReadError("canonical Control verifier returned a non-boolean result")
+        if not trusted:
+            return _attach_control_trust_evidence(document, decision="UNTRUSTED")
+        # Only a genuinely trusted source has the authority to make a
+        # malformed Control schema an incomplete portfolio observation.
+        sections = (
+            parsed_sections
+            if parsed_sections is not None
+            else core.parse_sections(document.body, reject_duplicates=True)
+        )
+        core.WORKFLOW_CONTRACT.validate_repository_control_sections(sections)
+        recorded_repository = sections.get("Repository", "").strip()
+        if recorded_repository != repository or title != f"[REPO] {repository.split('/', 1)[-1]}":
+            raise ControlTrustReadError("trusted Control identity/schema mismatch")
     except Exception as exc:
         raise ControlTrustReadError(
             f"canonical trust verification failed for {DEVFLOW}#{document.number}"
         ) from exc
-    if type(trusted) is not bool:
-        raise ControlTrustReadError("canonical Control verifier returned a non-boolean result")
-    return _attach_control_trust_evidence(
-        document,
-        decision="VERIFIED" if trusted else "UNTRUSTED",
-    )
+    return _attach_control_trust_evidence(document, decision="VERIFIED")
 
 
 def _candidate_evidence(
@@ -691,11 +729,18 @@ def list_control_documents(
     documents = tuple(reader.read_issue(DEVFLOW, number) for number in sorted(control_numbers))
     if core is None or github_reader is None:
         return documents
-    service = core.DevflowService(github_reader)
-    return tuple(
-        _verify_control_document(document, core=core, service=service)
+    service = core.DevflowService(_ControlProvenanceReader(github_reader))
+    verified = tuple(
+        checked
         for document in documents
+        if has_canonical_control_trust(
+            checked := _verify_control_document(document, core=core, service=service)
+        )
     )
+    identities = [document.title.strip().casefold() for document in verified]
+    if len(identities) != len(set(identities)):
+        raise ControlListingError("multiple trusted Controls identify one repository")
+    return verified
 
 
 def list_exact_control_document(repository: str, reader: IssueReader, *, core: Any, github_reader: Any) -> tuple[IssueDocument, ...]:
@@ -706,7 +751,7 @@ def list_exact_control_document(repository: str, reader: IssueReader, *, core: A
     require matching identity and sections before composing the frontier.
     """
     try:
-        service = core.DevflowService(github_reader)
+        service = core.DevflowService(_ControlProvenanceReader(github_reader))
         control = service.get_repository_control(repository)
         number = control["issue_number"]
         if type(number) is not int or number < 1 or control["repository"] != repository:

@@ -198,7 +198,7 @@ class ExactControlDocumentTests(unittest.TestCase):
         core = types.SimpleNamespace(
             DevflowService=unittest.mock.Mock(return_value=service),
             parse_sections=unittest.mock.Mock(return_value=sections),
-            normalize_repository=lambda value: value,
+            normalize_repository=lambda value: value if "/" in value else "kinoko34077/" + value,
             WORKFLOW_CONTRACT=contract,
         )
         reader = unittest.mock.Mock()
@@ -206,7 +206,8 @@ class ExactControlDocumentTests(unittest.TestCase):
         github_reader = object()
         self.assertEqual((verified_control(document),), list_exact_control_document(
             "kinoko34077/dev_agent", reader, core=core, github_reader=github_reader))
-        core.DevflowService.assert_called_once_with(github_reader)
+        core.DevflowService.assert_called_once()
+        self.assertIs(core.DevflowService.call_args.args[0].delegate, github_reader)
         service.get_repository_control.assert_called_once_with("kinoko34077/dev_agent")
         reader.read_issue.assert_called_once_with("kinoko34077/devflow", 15)
         core.parse_sections.assert_called_once_with("body", reject_duplicates=True)
@@ -235,7 +236,7 @@ class ExactControlDocumentTests(unittest.TestCase):
                 core = types.SimpleNamespace(
                     DevflowService=unittest.mock.Mock(return_value=service),
                     parse_sections=unittest.mock.Mock(return_value=parsed),
-                    normalize_repository=lambda value: value,
+                    normalize_repository=lambda value: value if "/" in value else "kinoko34077/" + value,
                     WORKFLOW_CONTRACT=contract,
                 )
                 reader = unittest.mock.Mock()
@@ -263,7 +264,7 @@ class CanonicalControlTrustTests(unittest.TestCase):
         contract = types.SimpleNamespace(validate_repository_control_sections=lambda values: None)
         core = types.SimpleNamespace(
             parse_sections=unittest.mock.Mock(return_value=sections),
-            normalize_repository=lambda value: value,
+            normalize_repository=lambda value: value if "/" in value else "owner/" + value,
             WORKFLOW_CONTRACT=contract,
         )
         return core
@@ -313,6 +314,57 @@ class CanonicalControlTrustTests(unittest.TestCase):
         service.is_repository_control_trusted.side_effect = RuntimeError("source unavailable")
         with self.assertRaises(ControlTrustReadError):
             _verify_control_document(document, core=self._core(service), service=service)
+
+
+class ControlReadFailureBoundaryTests(unittest.TestCase):
+    def test_untrusted_document_is_rejected_before_schema_and_excluded(self):
+        from execution_coordinator.bootstrap_pickup import _verify_control_document
+
+        fake = _doc("kinoko34077/devflow", 999999, "not a Control", title="[REPO] fake", association="NONE")
+        service = unittest.mock.Mock()
+        service.is_repository_control_trusted.return_value = False
+        core = types.SimpleNamespace(
+            normalize_repository=lambda value: "kinoko34077/" + value,
+            parse_sections=unittest.mock.Mock(side_effect=ValueError("invalid schema")),
+            DevflowService=unittest.mock.Mock(return_value=service),
+        )
+        reader = unittest.mock.Mock()
+        reader.read_issue.return_value = fake
+        raw = [{"number": fake.number, "title": fake.title, "state": "open"}]
+        with patch("execution_coordinator.bootstrap_pickup.urllib.request.urlopen",
+                   return_value=io.BytesIO(json.dumps(raw).encode())):
+            self.assertEqual((), list_control_documents("", reader, core=core, github_reader=object()))
+        core.parse_sections.assert_not_called()
+        service.is_repository_control_trusted.assert_called_once()
+
+    def test_unavailable_provenance_does_not_become_a_conclusive_rejection(self):
+        from execution_coordinator.bootstrap_pickup import _ControlProvenanceReader, ControlTrustReadError
+
+        delegate = unittest.mock.Mock()
+        delegate.get_issue.side_effect = ValueError("read failed")
+        delegate.get_file.return_value = None
+        reader = _ControlProvenanceReader(delegate)
+        # The canonical verifier's historical catch list includes ValueError,
+        # but the adapter preserves actual read failures outside that list.
+        with self.assertRaises(ControlTrustReadError):
+            reader.get_issue("kinoko34077/devflow", 718)
+        with self.assertRaises(ControlTrustReadError):
+            reader.get_file("kinoko34077/example", ".github/repository-bootstrap.json")
+
+    def test_trusted_malformed_control_remains_fail_closed(self):
+        from execution_coordinator.bootstrap_pickup import _verify_control_document, ControlTrustReadError
+
+        service = unittest.mock.Mock()
+        service.is_repository_control_trusted.return_value = True
+        core = types.SimpleNamespace(
+            normalize_repository=lambda value: "kinoko34077/" + value,
+            parse_sections=unittest.mock.Mock(side_effect=ValueError("invalid schema")),
+        )
+        with self.assertRaises(ControlTrustReadError):
+            _verify_control_document(
+                _doc("kinoko34077/devflow", 107, "malformed", title="[REPO] repo"),
+                core=core, service=service,
+            )
 
 
 class _Store:

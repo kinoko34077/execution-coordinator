@@ -38,6 +38,34 @@ class _PullReader:
         return self.snapshot
 
 
+class ActionsControllerCleanupBoundaryTests(unittest.TestCase):
+    def test_cleanup_entries_do_not_read_or_load_control_discovery(self):
+        from execution_coordinator import actions_controller
+
+        for command, arg, handler in (
+            ("reconcile-bootstrap", "--bootstrap-result", "reconcile_bootstrap"),
+            ("finalize-work", "--work-result", "finalize_work"),
+        ):
+            with self.subTest(command=command), \
+                 patch.dict("os.environ", {
+                     "GITHUB_TOKEN": "fixture",
+                     "GITHUB_REPOSITORY": "kinoko34077/execution-coordinator",
+                 }, clear=True), \
+                 patch("execution_coordinator.bootstrap_pickup.load_devflow_tools",
+                       side_effect=AssertionError("unrelated verifier load")), \
+                 patch("execution_coordinator.bootstrap_pickup.list_control_documents",
+                       side_effect=AssertionError("unrelated Control discovery")), \
+                 patch("execution_coordinator.github_state.GitHubStateStore.load_body",
+                       return_value=_Store().body), \
+                 patch.object(actions_controller, "_read_json", return_value={}), \
+                 patch.object(actions_controller, "_emit_outputs"), \
+                 patch.object(actions_controller, handler, return_value={}) as finish:
+                self.assertEqual(0, actions_controller.main(
+                    [command, arg, "unused.json", "--evidence-ref", "fixture"]
+                ))
+                finish.assert_called_once()
+
+
 class ActionsControllerTests(unittest.TestCase):
     def _fixture(self):
         control, task, _ = _portfolio_control("owner/a", 201, 8, priority="P1")
