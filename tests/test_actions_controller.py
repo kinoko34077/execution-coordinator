@@ -25,6 +25,7 @@ from execution_coordinator.runtime_maintenance import expire_stale_claims
 from execution_coordinator.snapshot import parse_issue_body
 from tests.test_agent import _Gateway
 from tests.test_bootstrap_pickup import NOW, _Reader, _Store, _doc, _portfolio_control, _digest
+from tests.control_trust_fixtures import verified_control
 
 
 class _PullReader:
@@ -47,7 +48,7 @@ class ActionsControllerTests(unittest.TestCase):
         """Preserve exact Control/portfolio source digests for a real Ledger fixture."""
         body = task.body + "\n\n## Type\n\n`MAINTENANCE`\n"
         return (
-            replace(control, body=control.body.replace(_digest(task.body), _digest(body))),
+            verified_control(replace(control, body=control.body.replace(_digest(task.body), _digest(body)))),
             replace(task, body=body),
         )
 

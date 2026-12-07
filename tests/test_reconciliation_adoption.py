@@ -16,6 +16,7 @@ from execution_coordinator.reconciliation import (
     discover_reconciliation_claim_candidates,
 )
 from execution_coordinator.snapshot import state_from_data, state_to_data
+from tests.control_trust_fixtures import verified_control
 
 
 REPOSITORY = "owner/repo"
@@ -118,7 +119,7 @@ def _control_body(publications: list[dict[str, object]], *, repository: str = RE
 
 
 def _control_document(publications: list[dict[str, object]], *, repository: str = REPOSITORY) -> IssueDocument:
-    return IssueDocument(
+    return verified_control(IssueDocument(
         repository="kinoko34077/devflow",
         number=107,
         state="open",
@@ -126,7 +127,7 @@ def _control_document(publications: list[dict[str, object]], *, repository: str 
         html_url="https://github.com/kinoko34077/devflow/issues/107",
         title=f"[REPO] {repository.split('/', 1)[1]}",
         author_association="OWNER",
-    )
+    ))
 
 
 def _task_document(*, body: str = TASK_BODY) -> IssueDocument:

@@ -12,6 +12,7 @@ from execution_coordinator.github_state import IssueBodyRead
 from execution_coordinator.model import CoordinatorState, Role
 from execution_coordinator.query import ClaimabilityReason
 from execution_coordinator.snapshot import render_issue_body
+from tests.control_trust_fixtures import verified_control
 
 
 BEGIN = "<!-- DEVFLOW_EXECUTION_CANDIDATES_V1_BEGIN -->"
@@ -65,7 +66,7 @@ def _control_body(*, block: str | None = None) -> str:
 
 
 def _document(repository: str, number: int, body: str, *, title: str = "Task") -> IssueDocument:
-    return IssueDocument(
+    document = IssueDocument(
         repository=repository,
         number=number,
         state="open",
@@ -74,6 +75,7 @@ def _document(repository: str, number: int, body: str, *, title: str = "Task") -
         title=title,
         author_association="MEMBER",
     )
+    return verified_control(document) if repository == "kinoko34077/devflow" and title.startswith("[REPO] ") else document
 
 
 class _IssueReader:

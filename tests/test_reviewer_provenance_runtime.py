@@ -11,6 +11,7 @@ from execution_coordinator.actions_pickup import (
 )
 from execution_coordinator.bootstrap_pickup import GatherInputs, gather_evidence, run_pickup
 from execution_coordinator.discovery import IssueDocument
+from tests.control_trust_fixtures import verified_control
 from execution_coordinator.model import Role
 from execution_coordinator.portfolio_metadata import (
     PortfolioMetadataError,
@@ -105,7 +106,7 @@ def _review_control(*, malformed_requirement=False, metadata=True):
         f"{BEGIN}\n{json.dumps(projection)}\n{END}\n"
         + pblock
     )
-    control = IssueDocument(
+    control = verified_control(IssueDocument(
         repository="kinoko34077/devflow",
         number=107,
         state="open",
@@ -113,7 +114,7 @@ def _review_control(*, malformed_requirement=False, metadata=True):
         html_url="https://github.com/kinoko34077/devflow/issues/107",
         title="[REPO] repo",
         author_association="OWNER",
-    )
+    ))
     task = IssueDocument(
         repository=repository,
         number=task_number,

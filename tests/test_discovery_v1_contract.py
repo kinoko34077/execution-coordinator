@@ -10,6 +10,7 @@ from execution_coordinator.discovery import (
     discover_claim_candidates,
 )
 from execution_coordinator.model import Role
+from tests.control_trust_fixtures import untrusted_control, verified_control
 
 
 BEGIN = "<!-- DEVFLOW_EXECUTION_CANDIDATES_V1_BEGIN -->"
@@ -93,7 +94,7 @@ def _doc(
     url: str | None = None,
     is_pull_request: bool = False,
 ) -> IssueDocument:
-    return IssueDocument(
+    document = IssueDocument(
         repository=repository,
         number=number,
         state=state,
@@ -102,6 +103,11 @@ def _doc(
         title=title,
         author_association=author_association,
         is_pull_request=is_pull_request,
+    )
+    return (
+        verified_control(document)
+        if repository == "kinoko34077/devflow" and title.startswith("[REPO] ")
+        else document
     )
 
 
@@ -124,16 +130,23 @@ class DurableCandidateControlProjectionTests(unittest.TestCase):
         task_documents: dict[int, IssueDocument] | None = None,
         control_body: str | None = None,
         control_author_association: str = "MEMBER",
+        control_trust_decision: str = "VERIFIED",
     ) -> _Reader:
         body = control_body or _control_body(block=block)
+        control = _doc(
+            "kinoko34077/devflow",
+            107,
+            body,
+            title="[REPO] repo",
+            author_association=control_author_association,
+        )
+        control = (
+            verified_control(control)
+            if control_trust_decision == "VERIFIED"
+            else untrusted_control(control)
+        )
         documents: dict[tuple[str, int], IssueDocument] = {
-            ("kinoko34077/devflow", 107): _doc(
-                "kinoko34077/devflow",
-                107,
-                body,
-                title="[REPO] repo",
-                author_association=control_author_association,
-            )
+            ("kinoko34077/devflow", 107): control
         }
         for number, document in (task_documents or {}).items():
             documents[("owner/repo", number)] = document
@@ -238,7 +251,7 @@ class DurableCandidateControlProjectionTests(unittest.TestCase):
         self.assertEqual(result.candidates, ())
         self.assertIn("digest", result.failures[0].reason.lower())
 
-    def test_untrusted_control_and_task_authors_fail_closed(self) -> None:
+    def test_canonical_control_trust_is_independent_of_task_author_trust(self) -> None:
         candidate = _envelope(task_number=7, task_body="task")
         reader = self._reader(
             block=_block(candidates=[candidate]),
@@ -247,15 +260,24 @@ class DurableCandidateControlProjectionTests(unittest.TestCase):
         )
         result = discover_claim_candidates((CONTROL,), reader)
         self.assertEqual(result.candidates, ())
-        self.assertIn("trusted", result.failures[0].reason.lower())
+        self.assertIn("trust", result.failures[0].reason.lower())
 
         reader = self._reader(
             block=_block(candidates=[candidate]),
-            task_documents={7: _doc("owner/repo", 7, "task", author_association="NONE")},
+            task_documents={7: _doc("owner/repo", 7, "task")},
+            control_author_association="NONE",
+        )
+        result = discover_claim_candidates((CONTROL,), reader)
+        self.assertEqual(len(result.candidates), 1)
+
+        reader = self._reader(
+            block=_block(candidates=[candidate]),
+            task_documents={7: _doc("owner/repo", 7, "task")},
+            control_trust_decision="UNTRUSTED",
         )
         result = discover_claim_candidates((CONTROL,), reader)
         self.assertEqual(result.candidates, ())
-        self.assertIn("trusted", result.failures[0].reason.lower())
+        self.assertIn("trust", result.failures[0].reason.lower())
 
     def test_control_repository_state_and_current_human_gate_veto_candidates(self) -> None:
         task_body = "task"

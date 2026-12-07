@@ -4,6 +4,7 @@ from dataclasses import replace
 import unittest
 
 from execution_coordinator.portfolio_runtime import read_portfolio_runtime
+from execution_coordinator.discovery import _attach_control_trust_evidence
 from tests.test_bootstrap_pickup import NOW, _Reader, _Store, _portfolio_control
 
 
@@ -45,6 +46,7 @@ class PortfolioRuntimeTests(unittest.TestCase):
                 1,
             ),
         )
+        control = _attach_control_trust_evidence(control, decision="VERIFIED")
 
         result = read_portfolio_runtime(
             (control,),
@@ -78,6 +80,26 @@ class PortfolioRuntimeTests(unittest.TestCase):
         self.assertIsNone(result.ranked)
         self.assertEqual((), result.requirements)
         self.assertIsNotNone(result.metadata_error)
+
+    def test_unverified_open_control_does_not_become_an_empty_portfolio(self) -> None:
+        control, task, _ = _portfolio_control("owner/a", 201, 8)
+        control = replace(control, control_trust=None)
+
+        result = read_portfolio_runtime(
+            (control,),
+            issue_reader=_Reader(control, task),
+            state_reader=_Store(),
+            worker_id="controller:claude-v1",
+            now=NOW,
+        )
+
+        self.assertFalse(result.complete)
+        self.assertIsNone(result.ranked)
+        self.assertEqual((), result.requirements)
+        self.assertIn("trust verification", result.metadata_error or "")
+        self.assertIsNotNone(result.frontier.read)
+        assert result.frontier.read is not None
+        self.assertTrue(result.frontier.read.discovery.failures)
 
     def test_future_ready_at_is_filtered_by_existing_ranker(self) -> None:
         ca, ta, _ = _portfolio_control(

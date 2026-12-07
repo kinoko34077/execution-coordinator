@@ -706,7 +706,7 @@ def _emit_outputs(values: dict[str, Any]) -> None:
 
 def _runtime():
     from .actions_gateway import ActionsMutationGateway
-    from .bootstrap_pickup import list_control_documents
+    from .bootstrap_pickup import list_control_documents, load_devflow_tools
     from .discovery import GitHubIssueReader
     from .github_state import GitHubStateStore
     from .pull_request_read import GitHubPullRequestReader
@@ -714,10 +714,15 @@ def _runtime():
     lane_token = os.environ["GITHUB_TOKEN"]
     read_token = os.environ.get("COORDINATOR_READ_TOKEN") or lane_token
     repository = os.environ["GITHUB_REPOSITORY"]
+    tools = load_devflow_tools(os.environ["DEVFLOW_PATH"])
+    core = tools.devflow_mcp_core
     state = GitHubStateStore(token=lane_token, repository=repository, issue_number=3)
     reader = GitHubIssueReader(token=read_token)
+    github_reader = core.GitHubReader(token=read_token)
     pull_reader = GitHubPullRequestReader(token=read_token)
-    controls = list_control_documents(read_token, reader)
+    controls = list_control_documents(
+        read_token, reader, core=core, github_reader=github_reader
+    )
     gateway = ActionsMutationGateway(token=lane_token, repository=repository, state_reader=state.load_body)
     return reader, pull_reader, state, controls, gateway
 

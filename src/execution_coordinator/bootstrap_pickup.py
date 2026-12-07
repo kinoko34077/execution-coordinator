@@ -38,10 +38,12 @@ from .execution_request import (
     validate_exact_execution_binding,
 )
 from .discovery import (
-    TRUSTED_AUTHOR_ASSOCIATIONS,
+    ControlSnapshotReader,
     DurableIssueSource,
     IssueDocument,
     IssueReader,
+    _attach_control_trust_evidence,
+    has_canonical_control_trust,
     _sections,
     _strip_code_value,
 )
@@ -138,7 +140,7 @@ def control_summary(document: IssueDocument) -> dict[str, Any]:
     # duplicated, or unknown declarations stay on the legacy fail-closed path.
     pickup_scope = _strip_code_value(section("pickup external block scope")).strip()
     trusted = (
-        document.author_association in TRUSTED_AUTHOR_ASSOCIATIONS
+        has_canonical_control_trust(document)
         and document.title.strip() == f"[REPO] {repository.split('/', 1)[-1]}"
     )
     scoped_external_wait = (
@@ -159,6 +161,63 @@ def control_summary(document: IssueDocument) -> dict[str, Any]:
 
 class ControlListingError(RuntimeError):
     """The complete open Repository Control listing could not be verified."""
+
+
+class ControlTrustReadError(ControlListingError):
+    """The shared Control verifier could not complete its source observation."""
+
+
+def _verify_control_document(
+    document: IssueDocument,
+    *,
+    core: Any,
+    service: Any,
+    parsed_sections: dict[str, str] | None = None,
+) -> IssueDocument:
+    """Attach a decision from Devflow's canonical verifier to this snapshot."""
+
+    if (
+        document.repository != DEVFLOW
+        or document.state.casefold() != "open"
+        or document.is_pull_request
+        or document.html_url != f"https://github.com/{DEVFLOW}/issues/{document.number}"
+    ):
+        return _attach_control_trust_evidence(document, decision="UNTRUSTED")
+    try:
+        sections = (
+            parsed_sections
+            if parsed_sections is not None
+            else core.parse_sections(document.body, reject_duplicates=True)
+        )
+        core.WORKFLOW_CONTRACT.validate_repository_control_sections(sections)
+        repository = sections.get("Repository", "").strip()
+        normalized = core.normalize_repository(repository)
+        if (
+            normalized != repository
+            or document.title.strip() != f"[REPO] {repository.split('/', 1)[-1]}"
+        ):
+            return _attach_control_trust_evidence(document, decision="UNTRUSTED")
+        issue = {
+            "number": document.number,
+            "state": document.state,
+            "html_url": document.html_url,
+            "title": document.title,
+            "body": document.body,
+            "author_association": document.author_association,
+            "updated_at": document.updated_at,
+            "user": {"id": document.author_id, "login": document.author_login},
+        }
+        trusted = service.is_repository_control_trusted(issue, repository)
+    except Exception as exc:
+        raise ControlTrustReadError(
+            f"canonical trust verification failed for {DEVFLOW}#{document.number}"
+        ) from exc
+    if type(trusted) is not bool:
+        raise ControlTrustReadError("canonical Control verifier returned a non-boolean result")
+    return _attach_control_trust_evidence(
+        document,
+        decision="VERIFIED" if trusted else "UNTRUSTED",
+    )
 
 
 def _candidate_evidence(
@@ -580,8 +639,17 @@ def execute_exact_selection(
         raise
 
 
-def list_control_documents(token: str, reader: IssueReader) -> tuple[IssueDocument, ...]:
+def list_control_documents(
+    token: str,
+    reader: IssueReader,
+    *,
+    core: Any | None = None,
+    github_reader: Any | None = None,
+) -> tuple[IssueDocument, ...]:
     """Read the complete bounded open-Control listing, then use the exact reader."""
+
+    if (core is None) != (github_reader is None):
+        raise ValueError("core and github_reader must be supplied together")
 
     control_numbers: set[int] = set()
     for page in range(1, CONTROL_MAX_PAGES + 1):
@@ -620,7 +688,14 @@ def list_control_documents(token: str, reader: IssueReader) -> tuple[IssueDocume
     else:
         raise ControlListingError(f"control listing exceeded the {CONTROL_MAX_PAGES}-page safety limit")
 
-    return tuple(reader.read_issue(DEVFLOW, number) for number in sorted(control_numbers))
+    documents = tuple(reader.read_issue(DEVFLOW, number) for number in sorted(control_numbers))
+    if core is None or github_reader is None:
+        return documents
+    service = core.DevflowService(github_reader)
+    return tuple(
+        _verify_control_document(document, core=core, service=service)
+        for document in documents
+    )
 
 
 def list_exact_control_document(repository: str, reader: IssueReader, *, core: Any, github_reader: Any) -> tuple[IssueDocument, ...]:
@@ -631,11 +706,13 @@ def list_exact_control_document(repository: str, reader: IssueReader, *, core: A
     require matching identity and sections before composing the frontier.
     """
     try:
-        control = core.DevflowService(github_reader).get_repository_control(repository)
+        service = core.DevflowService(github_reader)
+        control = service.get_repository_control(repository)
         number = control["issue_number"]
         if type(number) is not int or number < 1 or control["repository"] != repository:
             raise ValueError("invalid resolved Control identity")
         document = reader.read_issue(DEVFLOW, number)
+        sections = core.parse_sections(document.body, reject_duplicates=True)
         if (
             document.repository != DEVFLOW
             or document.number != number
@@ -643,10 +720,15 @@ def list_exact_control_document(repository: str, reader: IssueReader, *, core: A
             or document.is_pull_request
             or document.title != control["title"]
             or document.html_url != control["url"]
-            or core.parse_sections(document.body, reject_duplicates=True) != control["sections"]
+            or sections != control["sections"]
         ):
             raise ValueError("resolved Control changed before exact detail read")
-        return (document,)
+        verified = _verify_control_document(
+            document, core=core, service=service, parsed_sections=sections
+        )
+        if not has_canonical_control_trust(verified):
+            raise ValueError("exact Control lost canonical trust before detail read")
+        return (verified,)
     except Exception as exc:
         raise ControlListingError("exact Control could not be resolved and verified") from exc
 
@@ -891,6 +973,7 @@ def load_devflow_tools(devflow_path: str) -> Any:
         chat_worker_profile=importlib.import_module("tools.chat_worker_profile"),
         chat_worker_bootstrap=importlib.import_module("tools.chat_worker_bootstrap"),
         github_issue_trust=importlib.import_module("tools.github_issue_trust"),
+        devflow_mcp_core=importlib.import_module("tools.devflow_mcp_core"),
     )
 
 
@@ -964,12 +1047,12 @@ def main(argv: list[str] | None = None) -> int:
             "model": args.reviewer_model,
         }
     reader = GitHubIssueReader(token=token)
+    core = tools.devflow_mcp_core
+    head_reader = core.GitHubReader(token=token)
     exact_options = {}
     if exact:
         # Use the canonical GET-only branch observation, not a local ref or
-        # a second HEAD implementation. Resolve imports only for this mode.
-        core = importlib.import_module("tools.devflow_mcp_core")
-        head_reader = core.GitHubReader(token=token)
+        # a second HEAD implementation.
         exact_options = {
             "target_task_ref": args.target_task_ref,
             "expected_head": args.expected_head,
@@ -978,19 +1061,21 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if not agents:
             control_documents = ()
-        elif exact:
+        elif args.target is not None:
             control_documents = list_exact_control_document(
                 args.target, reader, core=core, github_reader=head_reader
             )
         else:
-            control_documents = list_control_documents(token, reader)
+            control_documents = list_control_documents(
+                token, reader, core=core, github_reader=head_reader
+            )
         outcome = run_pickup(
             target_repository=args.target,
             observation=observation,
             work_intent=args.intent,
             accepted_work_classes=tuple(args.accepted_work_classes) if args.accepted_work_classes is not None else None,
             devflow_tools=tools,
-            issue_reader=reader,
+            issue_reader=ControlSnapshotReader(control_documents, reader),
             state_reader=state,
             control_documents=control_documents,
             agents_md_read=agents,

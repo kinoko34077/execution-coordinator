@@ -4,6 +4,7 @@ from dataclasses import replace
 import unittest
 
 from execution_coordinator.reconciliation import discover_reconciliation_claim_candidates
+from tests.control_trust_fixtures import verified_control
 from tests.test_reconciliation_adoption import (
     CONTROL_SOURCE,
     _Reader,
@@ -24,6 +25,7 @@ class ReconciliationControlGateTests(unittest.TestCase):
             control,
             body=control.body.replace("`owner/repo`", "`other/repo`", 1),
         )
+        control = verified_control(control)
         reader = _Reader(control, _task_document())
 
         result = discover_reconciliation_claim_candidates((CONTROL_SOURCE,), reader)
@@ -35,6 +37,7 @@ class ReconciliationControlGateTests(unittest.TestCase):
     def test_inactive_control_repository_state_vetoes_publication(self) -> None:
         control = _canonical_control()
         control = replace(control, body=control.body.replace("`ACTIVE`", "`PARKED`", 1))
+        control = verified_control(control)
         reader = _Reader(control, _task_document())
 
         result = discover_reconciliation_claim_candidates((CONTROL_SOURCE,), reader)
@@ -49,6 +52,7 @@ class ReconciliationControlGateTests(unittest.TestCase):
             control,
             body=control.body.replace("[IMPLEMENT]", "[USER_DECISION]", 1),
         )
+        control = verified_control(control)
         reader = _Reader(control, _task_document())
 
         result = discover_reconciliation_claim_candidates((CONTROL_SOURCE,), reader)

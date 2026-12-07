@@ -258,7 +258,13 @@ def handle(
 
 def main() -> int:  # pragma: no cover - exercised by the workflow
     from .actions_gateway import ActionsMutationGateway
-    from .bootstrap_pickup import list_control_documents, load_devflow_tools, run_pickup
+    from .bootstrap_pickup import (
+        ControlSnapshotReader,
+        list_control_documents,
+        list_exact_control_document,
+        load_devflow_tools,
+        run_pickup,
+    )
     from .discovery import GitHubIssueReader
     from .github_state import GitHubStateStore
 
@@ -269,19 +275,33 @@ def main() -> int:  # pragma: no cover - exercised by the workflow
     read_token = os.environ.get("COORDINATOR_READ_TOKEN") or lane_token
     repository = os.environ["GITHUB_REPOSITORY"]
     tools = load_devflow_tools(os.environ["DEVFLOW_PATH"])
+    core = tools.devflow_mcp_core
     state = GitHubStateStore(token=lane_token, repository=repository, issue_number=3)
     reader = GitHubIssueReader(token=read_token)
+    github_reader = core.GitHubReader(token=read_token)
     now = datetime.now(timezone.utc).replace(microsecond=0)
 
     def gateway() -> ActionsMutationGateway:
         return ActionsMutationGateway(token=lane_token, repository=repository, state_reader=state.load_body)
 
     def pickup(**kwargs: Any) -> dict[str, Any]:
+        target_repository = kwargs.get("target_repository")
+        if target_repository is None:
+            controls = list_control_documents(
+                read_token, reader, core=core, github_reader=github_reader
+            )
+        else:
+            controls = list_exact_control_document(
+                target_repository,
+                reader,
+                core=core,
+                github_reader=github_reader,
+            )
         return run_pickup(
             devflow_tools=tools,
-            issue_reader=reader,
+            issue_reader=ControlSnapshotReader(controls, reader),
             state_reader=state,
-            control_documents=list_control_documents(read_token, reader),
+            control_documents=controls,
             agents_md_read=True,
             now=now,
             gateway_factory=gateway,

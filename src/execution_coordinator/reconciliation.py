@@ -13,6 +13,7 @@ from .discovery import (
     IssueDocument,
     IssueReader,
     TRUSTED_AUTHOR_ASSOCIATIONS,
+    has_canonical_control_trust,
     _required_section,
     _sections,
     _strip_code_value,
@@ -209,8 +210,8 @@ def _validate_control_source(
         raise ValueError("Control source URL identity mismatch")
     if document.state != "open" or document.is_pull_request:
         raise ValueError("Repository Control must be an open Issue")
-    if document.author_association not in TRUSTED_AUTHOR_ASSOCIATIONS:
-        raise ValueError("Repository Control author is not trusted")
+    if not has_canonical_control_trust(document):
+        raise ValueError("Repository Control has no matching canonical trust evidence")
 
 
 def _projection_payload(body: str) -> dict[str, object] | None:

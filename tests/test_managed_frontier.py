@@ -12,6 +12,7 @@ from execution_coordinator.model import CoordinatorState, Role
 from execution_coordinator.query import ClaimabilityReason
 from execution_coordinator.reconciliation import MARKER_BEGIN, MARKER_END
 from execution_coordinator.snapshot import render_issue_body
+from tests.control_trust_fixtures import verified_control
 
 
 NOW = datetime(2026, 9, 28, 5, 0, tzinfo=timezone.utc)
@@ -27,7 +28,7 @@ def _digest(body: str) -> str:
 
 
 def _document(repository: str, number: int, body: str, *, title: str = "Task") -> IssueDocument:
-    return IssueDocument(
+    document = IssueDocument(
         repository=repository,
         number=number,
         state="open",
@@ -36,6 +37,7 @@ def _document(repository: str, number: int, body: str, *, title: str = "Task") -
         title=title,
         author_association="MEMBER",
     )
+    return verified_control(document) if repository == "kinoko34077/devflow" and title.startswith("[REPO] ") else document
 
 
 def _normal_projection(task_body: str, *, task_number: int = 8) -> str:

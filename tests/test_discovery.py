@@ -52,6 +52,9 @@ class DiscoveryTransportTests(unittest.TestCase):
                     "title": "Candidate PR",
                     "body": "PR body",
                     "html_url": "https://github.com/owner/repo/pull/7",
+                    "updated_at": "2026-12-07T08:00:00Z",
+                    "author_association": "NONE",
+                    "user": {"id": 41898282, "login": "github-actions[bot]"},
                     "pull_request": {
                         "url": "https://api.github.com/repos/owner/repo/pulls/7"
                     },
@@ -77,6 +80,9 @@ class DiscoveryTransportTests(unittest.TestCase):
         self.assertEqual(document.repository, "owner/repo")
         self.assertEqual(document.number, 7)
         self.assertEqual(document.title, "Candidate PR")
+        self.assertEqual(document.author_id, 41898282)
+        self.assertEqual(document.author_login, "github-actions[bot]")
+        self.assertEqual(document.updated_at, "2026-12-07T08:00:00Z")
 
     def test_github_issue_reader_omits_auth_when_token_empty(self) -> None:
         seen = []
