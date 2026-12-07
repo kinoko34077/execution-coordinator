@@ -21,6 +21,7 @@ jobs:
     timeout-minutes: 12
     env:
       PYTHONPATH: src
+      DEVFLOW_PATH: devflow
       CONTEXT_DIR: .controller-auto-launch
       TARGET_DIR: target
       # Fee-bearing Claude execution requires fresh, direct human approval
@@ -33,6 +34,14 @@ jobs:
       - name: Checkout execution coordinator
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
+
+      - name: Checkout canonical Devflow Control verifier
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: kinoko34077/devflow
+          ref: 9e719159dedcde22b94067b79883c6283edbb21e
+          path: devflow
           persist-credentials: false
 
       - name: Set up Python

@@ -13,6 +13,7 @@ from execution_coordinator.portfolio_metadata import WORK_CLASSES, PortfolioMeta
 from execution_coordinator.query import ClaimCandidate
 from execution_coordinator.ranking import candidate_fingerprint
 from execution_coordinator.snapshot import render_issue_body
+from tests.control_trust_fixtures import verified_control
 
 NOW = datetime(2026, 9, 29, 8, 15, tzinfo=timezone.utc)
 CBEGIN = "<!-- DEVFLOW_EXECUTION_CANDIDATES_V1_BEGIN -->"
@@ -102,7 +103,7 @@ def _control(*, work_class: str | None = None) -> IssueDocument:
         f"{CBEGIN}\n{json.dumps(projection)}\n{CEND}\n\n"
         f"{PBEGIN}\n{json.dumps(portfolio)}\n{PEND}\n"
     )
-    return _doc("kinoko34077/devflow", 107, body, title="[REPO] repo")
+    return verified_control(_doc("kinoko34077/devflow", 107, body, title="[REPO] repo"))
 
 
 class _Reader:

@@ -229,6 +229,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('queue: max', text)
         self.assertIn("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", text)
         self.assertIn("actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97", text)
+        self.assertIn("ref: 9e719159dedcde22b94067b79883c6283edbb21e", text)
+        self.assertIn("persist-credentials: false", text)
         self.assertIn("python -m execution_coordinator.actions_pickup", text)
         # Untrusted comment text must never reach a shell.
         self.assertNotIn("${{ github.event.comment.body }}", text.split("if:")[-1].split("steps:")[1])

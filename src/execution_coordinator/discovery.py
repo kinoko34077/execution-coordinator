@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Iterable, Protocol
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
@@ -92,6 +92,39 @@ class DurableIssueSource:
 
 
 @dataclass(frozen=True, slots=True)
+class _ControlTrustEvidence:
+    """A canonical verifier decision bound to one exact Control snapshot."""
+
+    decision: str
+    verifier: str
+    repository: str
+    number: int
+    state: str
+    body_sha256: str
+    html_url: str
+    title: str
+    author_id: int | None
+    author_login: str | None
+    updated_at: str
+
+    def matches(self, document: "IssueDocument") -> bool:
+        normalized_body = document.body.replace("\r\n", "\n").replace("\r", "\n")
+        digest = hashlib.sha256(normalized_body.encode("utf-8")).hexdigest()
+        return (
+            self.verifier == "DEVFLOW_SHARED_CONTROL_VERIFIER"
+            and self.repository == document.repository
+            and self.number == document.number
+            and self.state == document.state
+            and self.body_sha256 == digest
+            and self.html_url == document.html_url
+            and self.title == document.title
+            and self.author_id == document.author_id
+            and self.author_login == document.author_login
+            and self.updated_at == document.updated_at
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class IssueDocument:
     repository: str
     number: int
@@ -101,6 +134,57 @@ class IssueDocument:
     title: str = ""
     author_association: str = ""
     is_pull_request: bool = False
+    author_id: int | None = None
+    author_login: str | None = None
+    updated_at: str = ""
+    control_trust: _ControlTrustEvidence | None = None
+
+
+def _attach_control_trust_evidence(
+    document: IssueDocument,
+    *,
+    decision: str,
+) -> IssueDocument:
+    """Carry the shared verifier's typed decision with the exact source body."""
+
+    if decision not in {"VERIFIED", "UNTRUSTED"}:
+        raise ValueError("Control trust decision must be VERIFIED or UNTRUSTED")
+    normalized_body = document.body.replace("\r\n", "\n").replace("\r", "\n")
+    evidence = _ControlTrustEvidence(
+        decision=decision,
+        verifier="DEVFLOW_SHARED_CONTROL_VERIFIER",
+        repository=document.repository,
+        number=document.number,
+        state=document.state,
+        body_sha256=hashlib.sha256(normalized_body.encode("utf-8")).hexdigest(),
+        html_url=document.html_url,
+        title=document.title,
+        author_id=document.author_id,
+        author_login=document.author_login,
+        updated_at=document.updated_at,
+    )
+    return replace(document, control_trust=evidence)
+
+
+def has_canonical_control_trust(document: IssueDocument) -> bool:
+    evidence = document.control_trust
+    return (
+        isinstance(evidence, _ControlTrustEvidence)
+        and evidence.decision == "VERIFIED"
+        and evidence.matches(document)
+    )
+
+
+class ControlSnapshotReader:
+    """Reuse verified Control snapshots while delegating all other Issues."""
+
+    def __init__(self, controls: Iterable[IssueDocument], delegate: "IssueReader") -> None:
+        self._controls = {(item.repository, item.number): item for item in controls}
+        self._delegate = delegate
+
+    def read_issue(self, repository: str, issue_number: int) -> IssueDocument:
+        item = self._controls.get((repository, issue_number))
+        return item if item is not None else self._delegate.read_issue(repository, issue_number)
 
 
 @dataclass(frozen=True, slots=True)
@@ -201,6 +285,10 @@ class GitHubIssueReader:
         html_url = payload.get("html_url")
         title = payload.get("title", "")
         author_association = payload.get("author_association", "")
+        author = payload.get("user")
+        author_id = author.get("id") if isinstance(author, dict) else None
+        author_login = author.get("login") if isinstance(author, dict) else None
+        updated_at = payload.get("updated_at", "")
         if not isinstance(number, int):
             raise GitHubApiError("GitHub issue response did not contain an integer number")
         if not isinstance(state, str):
@@ -215,6 +303,12 @@ class GitHubIssueReader:
             title = ""
         if not isinstance(author_association, str):
             author_association = ""
+        if type(author_id) is not int or author_id <= 0:
+            author_id = None
+        if not isinstance(author_login, str):
+            author_login = None
+        if not isinstance(updated_at, str):
+            updated_at = ""
         _validate_response_identity(
             payload, repository, issue_number, html_url, self._api_base_url
         )
@@ -227,6 +321,9 @@ class GitHubIssueReader:
             title=title,
             author_association=author_association,
             is_pull_request="pull_request" in payload,
+            author_id=author_id,
+            author_login=author_login,
+            updated_at=updated_at,
         )
 
 
@@ -472,7 +569,8 @@ def _validate_control(
         raise ValueError("Repository Control identity did not match the requested source")
     if document.is_pull_request or document.state.casefold() != "open":
         raise ValueError("Repository Control must be an open Issue")
-    _require_trusted(document, "Repository Control")
+    if not has_canonical_control_trust(document):
+        raise ValueError("Repository Control has no matching canonical trust evidence")
     if document.title.strip() != f"[REPO] {projection_repository.split('/', 1)[1]}":
         raise ValueError("source Issue is not the canonical [REPO] Repository Control")
 

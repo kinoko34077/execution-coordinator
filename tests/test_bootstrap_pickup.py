@@ -17,7 +17,8 @@ from execution_coordinator.bootstrap_pickup import (
     list_control_documents,
     run_pickup,
 )
-from execution_coordinator.discovery import IssueDocument
+from execution_coordinator.discovery import IssueDocument, has_canonical_control_trust
+from tests.control_trust_fixtures import verified_control
 from execution_coordinator.engine import CoordinationError
 from execution_coordinator.model import CoordinatorState, MutationResult, Role
 from execution_coordinator.mutate import apply_mutation
@@ -70,7 +71,9 @@ def _control(*, roles=("implementer",), status="READY_FOR_IMPLEMENTATION", next_
         + f"## Next Action\n\n{next_action}\n\n"
         + f"{MARK_BEGIN}\n{json.dumps(projection)}\n{MARK_END}\n"
     )
-    return _doc("kinoko34077/devflow", 107, body, title="[REPO] repo", association=association)
+    return verified_control(
+        _doc("kinoko34077/devflow", 107, body, title="[REPO] repo", association=association)
+    )
 
 
 class _Reader:
@@ -190,16 +193,21 @@ class ExactControlDocumentTests(unittest.TestCase):
             "issue_number": 15, "repository": "kinoko34077/dev_agent",
             "title": document.title, "url": document.html_url, "sections": sections,
         }
+        service.is_repository_control_trusted.return_value = True
+        contract = types.SimpleNamespace(validate_repository_control_sections=lambda _: None)
         core = types.SimpleNamespace(
             DevflowService=unittest.mock.Mock(return_value=service),
             parse_sections=unittest.mock.Mock(return_value=sections),
+            normalize_repository=lambda value: value if "/" in value else "kinoko34077/" + value,
+            WORKFLOW_CONTRACT=contract,
         )
         reader = unittest.mock.Mock()
         reader.read_issue.return_value = document
         github_reader = object()
-        self.assertEqual((document,), list_exact_control_document(
+        self.assertEqual((verified_control(document),), list_exact_control_document(
             "kinoko34077/dev_agent", reader, core=core, github_reader=github_reader))
-        core.DevflowService.assert_called_once_with(github_reader)
+        core.DevflowService.assert_called_once()
+        self.assertIs(core.DevflowService.call_args.args[0].delegate, github_reader)
         service.get_repository_control.assert_called_once_with("kinoko34077/dev_agent")
         reader.read_issue.assert_called_once_with("kinoko34077/devflow", 15)
         core.parse_sections.assert_called_once_with("body", reject_duplicates=True)
@@ -223,9 +231,13 @@ class ExactControlDocumentTests(unittest.TestCase):
             with self.subTest(change=change, detail=detail, parsed=parsed):
                 service = unittest.mock.Mock()
                 service.get_repository_control.return_value = dict(original, **change)
+                service.is_repository_control_trusted.return_value = True
+                contract = types.SimpleNamespace(validate_repository_control_sections=lambda _: None)
                 core = types.SimpleNamespace(
                     DevflowService=unittest.mock.Mock(return_value=service),
                     parse_sections=unittest.mock.Mock(return_value=parsed),
+                    normalize_repository=lambda value: value if "/" in value else "kinoko34077/" + value,
+                    WORKFLOW_CONTRACT=contract,
                 )
                 reader = unittest.mock.Mock()
                 reader.read_issue.return_value = detail
@@ -239,6 +251,120 @@ class ExactControlDocumentTests(unittest.TestCase):
         with self.assertRaises(ControlListingError):
             list_exact_control_document("kinoko34077/dev_agent", reader, core=core, github_reader=object())
         reader.read_issue.assert_not_called()
+
+
+class CanonicalControlTrustTests(unittest.TestCase):
+    def _core(self, service):
+        sections = {
+            "Repository": "owner/repo",
+            "Repository State": "ACTIVE",
+            "Work Status": "AUDITED",
+            "Next Action": "[IMPLEMENT] continue",
+        }
+        contract = types.SimpleNamespace(validate_repository_control_sections=lambda values: None)
+        core = types.SimpleNamespace(
+            parse_sections=unittest.mock.Mock(return_value=sections),
+            normalize_repository=lambda value: value if "/" in value else "owner/" + value,
+            WORKFLOW_CONTRACT=contract,
+        )
+        return core
+
+    def test_shared_api_decision_supersedes_association_and_binds_exact_snapshot(self):
+        from dataclasses import replace
+
+        from execution_coordinator.bootstrap_pickup import _verify_control_document
+
+        document = replace(
+            _control(association="NONE"),
+            author_id=41898282,
+            author_login="github-actions[bot]",
+            updated_at="2026-12-07T08:00:00Z",
+        )
+        service = unittest.mock.Mock()
+        service.is_repository_control_trusted.return_value = True
+        core = self._core(service)
+
+        verified = _verify_control_document(document, core=core, service=service)
+
+        self.assertTrue(has_canonical_control_trust(verified))
+        issue = service.is_repository_control_trusted.call_args.args[0]
+        self.assertEqual(
+            {"id": 41898282, "login": "github-actions[bot]"},
+            issue["user"],
+        )
+        self.assertEqual("NONE", issue["author_association"])
+        self.assertFalse(
+            has_canonical_control_trust(
+                replace(verified, body=verified.body + "\nchanged")
+            )
+        )
+
+    def test_shared_api_rejection_and_read_failure_remain_fail_closed(self):
+        from execution_coordinator.bootstrap_pickup import (
+            ControlTrustReadError,
+            _verify_control_document,
+        )
+
+        document = _control(association="OWNER")
+        service = unittest.mock.Mock()
+        service.is_repository_control_trusted.return_value = False
+        rejected = _verify_control_document(document, core=self._core(service), service=service)
+        self.assertFalse(has_canonical_control_trust(rejected))
+
+        service.is_repository_control_trusted.side_effect = RuntimeError("source unavailable")
+        with self.assertRaises(ControlTrustReadError):
+            _verify_control_document(document, core=self._core(service), service=service)
+
+
+class ControlReadFailureBoundaryTests(unittest.TestCase):
+    def test_untrusted_document_is_rejected_before_schema_and_excluded(self):
+        from execution_coordinator.bootstrap_pickup import _verify_control_document
+
+        fake = _doc("kinoko34077/devflow", 999999, "not a Control", title="[REPO] fake", association="NONE")
+        service = unittest.mock.Mock()
+        service.is_repository_control_trusted.return_value = False
+        core = types.SimpleNamespace(
+            normalize_repository=lambda value: "kinoko34077/" + value,
+            parse_sections=unittest.mock.Mock(side_effect=ValueError("invalid schema")),
+            DevflowService=unittest.mock.Mock(return_value=service),
+        )
+        reader = unittest.mock.Mock()
+        reader.read_issue.return_value = fake
+        raw = [{"number": fake.number, "title": fake.title, "state": "open"}]
+        with patch("execution_coordinator.bootstrap_pickup.urllib.request.urlopen",
+                   return_value=io.BytesIO(json.dumps(raw).encode())):
+            self.assertEqual((), list_control_documents("", reader, core=core, github_reader=object()))
+        core.parse_sections.assert_not_called()
+        service.is_repository_control_trusted.assert_called_once()
+
+    def test_unavailable_provenance_does_not_become_a_conclusive_rejection(self):
+        from execution_coordinator.bootstrap_pickup import _ControlProvenanceReader, ControlTrustReadError
+
+        delegate = unittest.mock.Mock()
+        delegate.get_issue.side_effect = ValueError("read failed")
+        delegate.get_file.return_value = None
+        reader = _ControlProvenanceReader(delegate)
+        # The canonical verifier's historical catch list includes ValueError,
+        # but the adapter preserves actual read failures outside that list.
+        with self.assertRaises(ControlTrustReadError):
+            reader.get_issue("kinoko34077/devflow", 718)
+        with self.assertRaises(ControlTrustReadError):
+            reader.get_file("kinoko34077/example", ".github/repository-bootstrap.json")
+
+    def test_trusted_malformed_control_remains_fail_closed(self):
+        from execution_coordinator.bootstrap_pickup import _verify_control_document, ControlTrustReadError
+
+        service = unittest.mock.Mock()
+        service.is_repository_control_trusted.return_value = True
+        core = types.SimpleNamespace(
+            normalize_repository=lambda value: "kinoko34077/" + value,
+            parse_sections=unittest.mock.Mock(side_effect=ValueError("invalid schema")),
+        )
+        with self.assertRaises(ControlTrustReadError):
+            _verify_control_document(
+                _doc("kinoko34077/devflow", 107, "malformed", title="[REPO] repo"),
+                core=core, service=service,
+            )
 
 
 class _Store:
@@ -290,7 +416,9 @@ class GatherEvidenceTests(unittest.TestCase):
     def test_control_summary_flags(self):
         self.assertTrue(control_summary(_control(next_action="`[HUMAN_GATE] decide`"))["human_gate"])
         self.assertTrue(control_summary(_control(work_status="BLOCKED"))["external_blocker"])
-        self.assertFalse(control_summary(_control(association="NONE"))["trusted"])
+        # Canonical Devflow verification is authoritative even when GitHub's
+        # association label is NONE.
+        self.assertTrue(control_summary(_control(association="NONE"))["trusted"])
         self.assertEqual("PARKED", control_summary(_control(repository_state="PARKED"))["repository_state"])
 
     def test_control_blocked_default_requires_explicit_scope(self):
@@ -362,8 +490,8 @@ class GatherEvidenceTests(unittest.TestCase):
         self.assertTrue(control_summary(doc)["external_blocker"])
     def test_candidate_scope_requires_trusted_control_authority(self):
         other = _control(work_status="BLOCKED", pickup_scope="CANDIDATE_SCOPED", association="NONE")
-        self.assertFalse(control_summary(other)["trusted"])
-        self.assertTrue(control_summary(other)["external_blocker"])
+        self.assertTrue(control_summary(other)["trusted"])
+        self.assertFalse(control_summary(other)["external_blocker"])
         valid = _control(work_status="BLOCKED", pickup_scope="CANDIDATE_SCOPED")
         wrong_title = _doc("kinoko34077/devflow", 107, valid.body, title="[REPO] another")
         self.assertFalse(control_summary(wrong_title)["trusted"])
@@ -387,6 +515,7 @@ class GatherEvidenceTests(unittest.TestCase):
             control.body.replace('"blocked": false', '"blocked": true'),
             title="[REPO] repo",
         )
+        blocked = verified_control(blocked)
         blocked_evidence, _ = _gather(blocked)
         [blocked_candidate] = blocked_evidence["frontier"]["candidates"]
         self.assertTrue(blocked_candidate["external_blocker"])
@@ -476,7 +605,7 @@ def _portfolio_control(repository, control_number, task_number, *, priority="P2"
     )
     name = repository.split("/", 1)[1]
     return (
-        _doc("kinoko34077/devflow", control_number, body, title=f"[REPO] {name}"),
+        verified_control(_doc("kinoko34077/devflow", control_number, body, title=f"[REPO] {name}")),
         _doc(repository, task_number, task_body),
         candidate,
     )
@@ -896,7 +1025,8 @@ class CommandTests(unittest.TestCase):
         reader.get_branch_head.return_value = head
         core = types.SimpleNamespace(GitHubReader=Mock(return_value=reader))
         tools = types.SimpleNamespace(chat_worker_profile=types.SimpleNamespace(OBSERVATION_SCHEMA="v1"),
-                                     chat_worker_bootstrap=types.SimpleNamespace(ContractError=ValueError))
+                                     chat_worker_bootstrap=types.SimpleNamespace(ContractError=ValueError),
+                                     devflow_mcp_core=core)
 
         def pickup(**kwargs):
             self.assertEqual("owner/repo", kwargs["target_repository"])

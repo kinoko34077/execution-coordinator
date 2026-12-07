@@ -5,10 +5,11 @@ from datetime import datetime
 
 from .capability import CandidateRequirements
 from .discovery import (
-    TRUSTED_AUTHOR_ASSOCIATIONS,
+    ControlSnapshotReader,
     DurableIssueSource,
     IssueDocument,
     IssueReader,
+    has_canonical_control_trust,
     _sections,
     _strip_code_value,
 )
@@ -51,21 +52,11 @@ def _eligible_control(document: IssueDocument) -> bool:
         document.state.casefold() == "open"
         and not document.is_pull_request
         and bool(repository)
-        and document.author_association in TRUSTED_AUTHOR_ASSOCIATIONS
+        and has_canonical_control_trust(document)
         and document.title.strip() == f"[REPO] {repository.split('/', 1)[-1]}"
         and _section(document, "repository state") == "ACTIVE"
         and not any(token in next_action for token in _HUMAN_TOKENS)
     )
-
-
-class _ControlSnapshotReader:
-    def __init__(self, controls: tuple[IssueDocument, ...], delegate: IssueReader) -> None:
-        self._controls = {(item.repository, item.number): item for item in controls}
-        self._delegate = delegate
-
-    def read_issue(self, repository: str, issue_number: int) -> IssueDocument:
-        item = self._controls.get((repository, issue_number))
-        return item if item is not None else self._delegate.read_issue(repository, issue_number)
 
 
 def read_portfolio_runtime(
@@ -78,6 +69,38 @@ def read_portfolio_runtime(
 ) -> PortfolioRuntimeRead:
     """Compose one read-only managed portfolio snapshot for controller use."""
 
+    control_candidates = tuple(
+        document
+        for document in control_documents
+        if document.state.casefold() == "open"
+        and not document.is_pull_request
+        and document.title.strip().startswith("[REPO] ")
+    )
+    untrusted_controls = tuple(
+        document
+        for document in control_candidates
+        if not has_canonical_control_trust(document)
+    )
+    if untrusted_controls:
+        frontier = enumerate_managed_frontier(
+            tuple(
+                DurableIssueSource(document.repository, document.number)
+                for document in untrusted_controls
+            ),
+            issue_reader=ControlSnapshotReader(control_documents, issue_reader),
+            state_reader=state_reader,
+            now=now,
+            worker_id=worker_id,
+        )
+        return PortfolioRuntimeRead(
+            observed_at=now,
+            frontier=frontier,
+            ranked=None,
+            requirements=(),
+            complete=False,
+            metadata_error="Repository Control trust verification is incomplete",
+        )
+
     selected = tuple(document for document in control_documents if _eligible_control(document))
     sources = tuple(
         DurableIssueSource(document.repository, document.number)
@@ -85,7 +108,7 @@ def read_portfolio_runtime(
     )
     frontier = enumerate_managed_frontier(
         sources,
-        issue_reader=_ControlSnapshotReader(control_documents, issue_reader),
+        issue_reader=ControlSnapshotReader(control_documents, issue_reader),
         state_reader=state_reader,
         now=now,
         worker_id=worker_id,

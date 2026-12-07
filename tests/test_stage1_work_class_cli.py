@@ -16,6 +16,7 @@ def _tools():
     return types.SimpleNamespace(
         chat_worker_profile=types.SimpleNamespace(OBSERVATION_SCHEMA="chat-worker-observation.v1"),
         chat_worker_bootstrap=types.SimpleNamespace(ContractError=_ContractError),
+        devflow_mcp_core=types.SimpleNamespace(GitHubReader=lambda token: object()),
     )
 
 

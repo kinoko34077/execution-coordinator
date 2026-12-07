@@ -13,6 +13,7 @@ CHECKOUT_SHA = "3d3c42e5aac5ba805825da76410c181273ba90b1"
 SETUP_PYTHON_SHA = "5fda3b95a4ea91299a34e894583c3862153e4b97"
 APP_TOKEN_SHA = "bcd2ba49218906704ab6c1aa796996da409d3eb1"
 CLAUDE_BASE_ACTION_SHA = "dd171826d0197ac293cd459b506790de5119f573"
+DEVFLOW_CORE_SHA = "9e719159dedcde22b94067b79883c6283edbb21e"
 
 
 class WorkflowContractTests(unittest.TestCase):
@@ -56,6 +57,15 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("--operation", text)
         self.assertIn("--payload-json", text)
         self.assertIn("--idempotency-key", text)
+        self.assertIn(f"ref: {DEVFLOW_CORE_SHA}", text)
+        self.assertIn("persist-credentials: false", text)
+
+    def test_control_consumers_pin_the_shared_devflow_trust_verifier(self) -> None:
+        for name in ("chat-pickup.yml", "controller-auto-launch.yml"):
+            text = (ROOT / ".github" / "workflows" / name).read_text(encoding="utf-8")
+            self.assertIn("repository: kinoko34077/devflow", text)
+            self.assertIn(f"ref: {DEVFLOW_CORE_SHA}", text)
+            self.assertIn("persist-credentials: false", text)
 
     def test_authority_mutation_job_runs_only_from_main_ref(self) -> None:
         text = MUTATION_WORKFLOW.read_text(encoding="utf-8")
