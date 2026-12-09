@@ -224,8 +224,8 @@ class DeepSeekAdmissionTests(unittest.TestCase):
     def test_review_public_only_and_head_pin(self):
         ref="kinoko34077/devflow#17"
         meta={"private":False}
-        pr={"state":"open","head":{"sha":"a"*40}}
-        files=[{"filename":"one.py","patch":"@@ -0,0 +1 @@\n+safe"}]
+        pr={"state":"open","head":{"sha":"a"*40},"changed_files":1}
+        files=[{"filename":"one.py","patch":"@@ -0,0 +1 @@\n+safe","additions":1,"deletions":0}]
         with patch.object(gw,"request_json",side_effect=[meta,pr,files]):
             prompt,head,target=gw.review_prompt(ref,"fake-gh")
             self.assertEqual(head,"a"*40)
@@ -235,6 +235,59 @@ class DeepSeekAdmissionTests(unittest.TestCase):
             with self.assertRaises(gw.Refused):
                 gw.review_prompt(ref,"fake-gh")
 
+
+    def test_review_accepts_realistic_large_single_file_and_more_than_15_files(self):
+        files = [{"filename": f"src/{i}.py", "patch": "@@ -0,0 +1 @@\n+" + "x"*1800,
+                  "additions": 1, "deletions": 0} for i in range(16)]
+        files[0]["patch"] = "@@ -0,0 +1 @@\n+" + "x"*12000
+        pr = {"state": "open", "head": {"sha": "a"*40}, "changed_files": len(files)}
+        with patch.object(gw, "request_json", side_effect=[{"private": False}, pr, files]):
+            prompt, _, _ = gw.review_prompt("kinoko34077/devflow#17", "fake-gh")
+        self.assertGreater(len(prompt), 29047)
+        self.assertIn(files[0]["patch"], prompt)
+        self.assertIn("src/15.py", prompt)
+
+    def test_review_rejects_total_budget_or_incomplete_patch(self):
+        ref = "kinoko34077/devflow#17"
+        pr = {"state": "open", "head": {"sha": "a"*40}, "changed_files": 1}
+        base = {"filename": "one.py", "patch": "@@ -0,0 +1 @@\n+safe",
+                "additions": 1, "deletions": 0}
+        for row, reason in (
+            (dict(base, patch="@@ -0,0 +1 @@\n+" + "界"*22000), "input budget exceeded"),
+            (dict(base, additions=2), "patch incomplete"),
+            (dict(base, patch=None), "missing patch"),
+        ):
+            with self.subTest(reason=reason), patch.object(
+                    gw, "request_json", side_effect=[{"private": False}, pr, [row]]):
+                with self.assertRaisesRegex(gw.Refused, reason):
+                    gw.review_prompt(ref, "fake-gh")
+
+    def test_review_pages_shrink_at_same_offset_and_verify_coverage(self):
+        ref = "kinoko34077/devflow#17"
+        files = [{"filename": f"{i}.py", "patch": "@@ -0,0 +1 @@\n+x",
+                  "additions": 1, "deletions": 0} for i in range(151)]
+        pr = {"state": "open", "head": {"sha": "a"*40}, "changed_files": len(files)}
+        calls = []
+        def remote(url, *, token):
+            if url.endswith("/repos/kinoko34077/devflow"):
+                return {"private": False}
+            if url.endswith("/pulls/17"):
+                return pr
+            query = parse_qs(urlsplit(url).query)
+            size, page = int(query["per_page"][0]), int(query["page"][0])
+            calls.append((size, page))
+            if (size, page) == (100, 2):
+                raise gw.ResponseTooLarge("remote response too large")
+            return files[(page-1)*size:page*size]
+        with patch.object(gw, "request_json", side_effect=remote):
+            prompt, _, _ = gw.review_prompt(ref, "fake-gh")
+        self.assertEqual(calls, [(100, 1), (100, 2), (50, 3), (50, 4)])
+        for row in files:
+            self.assertEqual(prompt.count("FILE " + row["filename"] + "\n"), 1)
+        for rows in (files[:1], [files[0], files[0]]):
+            with patch.object(gw, "request_json", side_effect=[{"private": False}, pr, rows]):
+                with self.assertRaises(gw.Refused):
+                    gw.review_prompt(ref, "fake-gh")
 
     def test_daily_limit_rejects_existing_20_reservations(self):
         history=[{"id":i+1,"user":{"login":"github-actions[bot]"},"body":"### DeepSeek実行受付\\n\\nGitHub comment #"+str(i)} for i in range(20)]
