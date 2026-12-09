@@ -247,6 +247,45 @@ class DeepSeekAdmissionTests(unittest.TestCase):
         self.assertIn(files[0]["patch"], prompt)
         self.assertIn("src/15.py", prompt)
 
+    def test_review_exact_budget_includes_framing_and_separator(self):
+        ref = "kinoko34077/devflow#17"
+        pr = {"state": "open", "head": {"sha": "a"*40}, "changed_files": 2}
+        files = [{"filename": name, "patch": "@@ -0,0 +1 @@\n+x",
+                  "additions": 1, "deletions": 0} for name in ("one.py", "two.py")]
+        def build():
+            with patch.object(gw, "request_json",
+                              side_effect=[{"private": False}, pr, files]):
+                return gw.review_prompt(ref, "fake-gh")[0]
+        baseline = build()
+        remaining = 65536 - 1024 - len(baseline.encode("utf-8"))
+        self.assertGreater(remaining, 0)
+        files[1]["patch"] += "x" * remaining
+        self.assertEqual(len(build().encode("utf-8")) + 1024, 65536)
+        files[1]["patch"] += "x"
+        with self.assertRaisesRegex(gw.Refused, "input budget exceeded"):
+            build()
+
+    def test_review_rejects_independent_coverage_defects(self):
+        ref = "kinoko34077/devflow#17"
+        pr = {"state": "open", "head": {"sha": "a"*40}, "changed_files": 2}
+        row = {"filename": "one.py", "patch": "@@ -1 +1 @@\n-old\n+new",
+               "additions": 1, "deletions": 1}
+        second = dict(row, filename="two.py")
+        for count, rows, reason in (
+            (2, [row, row], "changed-file identity"),
+            (1, [row, second], "changed-file coverage"),
+            (2, [], "changed-file coverage"),
+            (True, [row], "changed-file coverage"),
+            (3001, [row], "changed-file coverage"),
+            (2, [row, dict(second, deletions=2)], "patch incomplete"),
+            (2, [row, dict(second, patch="-old\n+new")], "missing patch"),
+        ):
+            with self.subTest(count=count, reason=reason), patch.object(
+                    gw, "request_json", side_effect=[
+                        {"private": False}, dict(pr, changed_files=count), rows]):
+                with self.assertRaisesRegex(gw.Refused, reason):
+                    gw.review_prompt(ref, "fake-gh")
+
     def test_review_rejects_total_budget_or_incomplete_patch(self):
         ref = "kinoko34077/devflow#17"
         pr = {"state": "open", "head": {"sha": "a"*40}, "changed_files": 1}
