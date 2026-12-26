@@ -631,6 +631,12 @@ def execute_exact_selection(
         if payload["expected_previous_generation"] != original_generation:
             raise SelectionChanged("captured claim generation differs from original")
         capture_claim_attempt(ExactClaimAttempt.capture(binding, payload, claim_key))
+        # Retention may block on durable storage. The earlier source and
+        # freshness checks predate that boundary; never dispatch stale input.
+        if reobserve()["expected_previous_generation"] != original_generation:
+            raise SelectionChanged("original generation changed during attempt retention")
+        if not match.requirements.observed_at <= clock() <= match.requirements.fresh_until:
+            raise SelectionChanged("exact candidate evidence expired during attempt retention")
 
     session = execute_selection(
         result, live_candidates, gateway,
