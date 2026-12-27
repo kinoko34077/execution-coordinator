@@ -161,6 +161,9 @@ def run_autonomous_cycle(
     selected: CapabilityMatch | None = None
     for match in frontier.matches:
         identity = (match.candidate.task, match.candidate.role)
+        if match.candidate.initial_review_binding_sha256 is not None:
+            omissions.append(CycleOmission(task=identity[0], role=identity[1], reason="initial review Claim preflight not accepted"))
+            continue
         if identity in attempt.published:
             omissions.append(
                 CycleOmission(

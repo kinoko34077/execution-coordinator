@@ -57,12 +57,16 @@ from .portfolio_metadata import (
     PortfolioMetadataError,
     WORK_CLASSES,
     parse_repository_reviewer_requirements,
+    parse_portfolio_metadata,
     parse_repository_work_classes,
 )
 from .query import ClaimabilityReason, ClaimCandidate, StateReader, get_state, get_state_result
 from .portfolio_runtime import read_portfolio_runtime
 from .ranking import candidate_fingerprint, portable_rank_class_key
 
+# Source conformance only. Existing Host principal/retention/resource-side
+# fencing and initial-publication recovery must be accepted before activation.
+INITIAL_REVIEW_EXECUTION_ACCEPTED = False
 EVIDENCE_SCHEMA = "chat-worker-bootstrap-evidence.v1"
 EVIDENCE_TTL = timedelta(minutes=10)
 DEVFLOW = "kinoko34077/devflow"
@@ -311,6 +315,7 @@ class GatherInputs:
     control_documents: tuple[IssueDocument, ...]
     agents_md_read: bool
     published: frozenset[tuple[str, Role]] = frozenset()
+    consumer_attempt: str | None = None
 
 
 def _frontier_projection_context(
@@ -372,6 +377,7 @@ def gather_evidence(
         frontier = enumerate_managed_frontier(
             [source], issue_reader=issue_reader, state_reader=state_reader, now=now,
             worker_id=inputs.worker_id,
+            consumer_attempt=inputs.consumer_attempt,
         )
         if frontier.read is None:
             return evidence, ()
@@ -421,6 +427,22 @@ def gather_evidence(
                 if candidate.role in (Role.IMPLEMENTER, Role.REVIEWER, Role.RECOVERY)
             ],
         }
+        if any(candidate.initial_review_binding_sha256 is not None for candidate in candidates):
+            try:
+                initial_metadata = {
+                    (item.ranking.task, item.ranking.role.value): item
+                    for item in parse_portfolio_metadata(document, candidates=frontier.fresh_candidates, now=now)
+                }
+                for item in evidence["frontier"]["candidates"]:
+                    key = (item["task_ref"], item["role"])
+                    if key in initial_metadata:
+                        metadata = initial_metadata[key]
+                        item["dependency_ready"] = metadata.ranking.dependency_ready
+                        item["required_capabilities"] = sorted(metadata.requirements.required_capabilities)
+                        item["required_environment"] = sorted(metadata.requirements.required_environment)
+            except (PortfolioMetadataError, ValueError):
+                evidence["frontier"] = {"complete": False, "candidates": []}
+                return evidence, ()
         return evidence, candidates
 
     runtime = read_portfolio_runtime(
@@ -429,6 +451,7 @@ def gather_evidence(
         state_reader=state_reader,
         worker_id=inputs.worker_id,
         now=now,
+        consumer_attempt=inputs.consumer_attempt,
     )
     frontier = runtime.frontier
     if frontier.read is None:
@@ -502,6 +525,8 @@ def execute_selection(
     reject_replay: bool = False,
     expected_previous_generation: int | None = None,
     before_claim_dispatch: Callable[[dict[str, object]], None] | None = None,
+    initial_expected_candidate: ClaimCandidate | None = None,
+    initial_reobserve: Callable[[], ClaimCandidate] | None = None,
 ) -> AgentSession:
     """Claim then acknowledge the classifier's selection.  One claim only.
 
@@ -533,6 +558,23 @@ def execute_selection(
     if len(matches) != 1 or candidate_fingerprint(matches[0]) != result["claim_candidate_fingerprint"]:
         raise SelectionChanged("selected candidate changed since classification")
     candidate = matches[0]
+    if candidate.initial_review_binding_sha256 is not None or initial_expected_candidate is not None:
+        if not INITIAL_REVIEW_EXECUTION_ACCEPTED:
+            raise SelectionChanged("initial review Claim HOLD: execution authority not accepted")
+        if (not reject_replay or expected_previous_generation is None
+                or chat_source_comment_id is not None
+                or candidate != initial_expected_candidate
+                or candidate.initial_review_binding_sha256 is None
+                or not isinstance(candidate.initial_consumer_attempt, str)
+                or claim_key != f"{candidate.initial_consumer_attempt}:claim"
+                or acknowledge_key != f"{candidate.initial_consumer_attempt}:ack"
+                or base_sha != candidate.initial_head_sha
+                or base_sha is None or not callable(initial_reobserve)):
+            raise SelectionChanged("initial review Claim HOLD: exact attempt/HEAD/preflight unavailable")
+        # The original classification must survive a second independent GET-only
+        # evidence cycle; the existing serialized mutation remains Claim authority.
+        if initial_reobserve() != candidate:
+            raise SelectionChanged("initial review fresh source changed")
     session = AgentSession(
         gateway,
         task=candidate.task,
@@ -575,6 +617,8 @@ def execute_exact_selection(
     arguments nor a successful observation grant worker authority. No dispatch.
     A returned request is bounded evidence, not an atomic external fence.
     """
+    if isinstance(match, CapabilityMatch) and match.candidate.initial_review_binding_sha256 is not None:
+        raise SelectionChanged("initial review is not admitted to exact request Claim")
     binding = exact_source_binding(source_binding)
     repository = binding["repository"]
     issue = binding["issue_number"]
@@ -898,6 +942,7 @@ def run_pickup(
             control_documents=control_documents,
             agents_md_read=agents_md_read,
             published=published,
+            consumer_attempt=attempt,
         ),
         issue_reader=issue_reader,
         state_reader=state_reader,
@@ -923,6 +968,33 @@ def run_pickup(
         }
         return outcome
     if gateway_factory is not None and result["claim_required"]:
+        selected = next((candidate for candidate in candidates if candidate.task == result.get("task_ref")
+                         and candidate.role.value == result.get("role")), None)
+        initial = selected if selected and selected.initial_review_binding_sha256 is not None else None
+
+        if initial is not None and not INITIAL_REVIEW_EXECUTION_ACCEPTED:
+            raise SelectionChanged("initial review Claim HOLD: execution authority not accepted")
+
+        def reobserve_initial() -> ClaimCandidate:
+            observed_at = datetime.now(timezone.utc)
+            fresh_evidence, fresh_candidates = gather_evidence(
+                GatherInputs(target_repository=target_repository, worker_id=worker_id,
+                             control_documents=control_documents, agents_md_read=agents_md_read,
+                             published=published, consumer_attempt=attempt),
+                issue_reader=issue_reader, state_reader=state_reader, now=observed_at,
+            )
+            fresh_result = devflow_tools.chat_worker_bootstrap.classify(request, fresh_evidence)
+            devflow_tools.chat_worker_bootstrap.validate_result(fresh_result)
+            required = ("task_ref", "role", "disposition", "claim_required", "claim_candidate_fingerprint", "action")
+            if (not fresh_evidence.get("frontier", {}).get("complete")
+                    or any(fresh_result.get(k) != result.get(k) for k in required)):
+                raise SelectionChanged("initial review classification changed")
+            matches = [candidate for candidate in fresh_candidates
+                       if candidate.task == result["task_ref"] and candidate.role.value == result["role"]]
+            if len(matches) != 1:
+                raise SelectionChanged("initial review fresh frontier missing")
+            return matches[0]
+
         session = execute_selection(
             result,
             candidates,
@@ -930,6 +1002,9 @@ def run_pickup(
             claim_key=f"{attempt}:claim",
             acknowledge_key=f"{attempt}:ack",
             chat_source_comment_id=chat_source_comment_id,
+            base_sha=initial.initial_head_sha if initial else None,
+            initial_expected_candidate=initial,
+            initial_reobserve=reobserve_initial if initial else None,
         )
         outcome["claim_id"] = session.claim_id
         outcome["session"] = session

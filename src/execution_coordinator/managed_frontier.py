@@ -87,6 +87,21 @@ class _CachedIssueReader:
         self._cache[key] = document
         return document
 
+    def read_initial_control(self, repository, issue_number):
+        return self._reader.read_initial_control(repository, issue_number)
+
+    def read_initial_receipt(self, comment_id):
+        return self._reader.read_initial_receipt(comment_id)
+
+    def read_initial_repository(self, repository, branch):
+        return self._reader.read_initial_repository(repository, branch)
+
+    def read_initial_conflict_sources(self, repository, number, repository_id):
+        return self._reader.read_initial_conflict_sources(repository,number,repository_id)
+
+    def read_initial_dependency(self, repository, number):
+        return self._reader.read_initial_dependency(repository,number)
+
 
 def _source_ref(value: object) -> str:
     if isinstance(value, DurableIssueSource):
@@ -186,6 +201,7 @@ def enumerate_managed_frontier(
     state_reader: StateReader,
     now: datetime,
     worker_id: str | None = None,
+    consumer_attempt: str | None = None,
 ) -> ManagedFrontierResult:
     """Enumerate the deterministic, read-only frontier for exact Control sources.
 
@@ -210,7 +226,7 @@ def enumerate_managed_frontier(
             source_failures=identity_failures,
             read=None,
         )
-    normal = discover_claim_candidates(normalized, reader)
+    normal = discover_claim_candidates(normalized, reader, now=now, consumer_attempt=consumer_attempt)
     reconciliation = discover_reconciliation_claim_candidates(normalized, reader)
     read = compose_claimability_result(
         _merge_discovery(normal, reconciliation),

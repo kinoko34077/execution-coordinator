@@ -5,8 +5,10 @@ import json
 import re
 from dataclasses import dataclass, replace
 from typing import Iterable, Protocol
+from datetime import datetime
+from .initial_review import validate_initial_review
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit, parse_qs
 from urllib.request import Request, urlopen
 
 from .github_state import GitHubApiError
@@ -75,7 +77,7 @@ _REQUIRED_TASK_FIELDS = frozenset(
         "roles",
     }
 )
-_OPTIONAL_TASK_FIELDS = frozenset({"conflict_keys", "work_order_ref"})
+_OPTIONAL_TASK_FIELDS = frozenset({"conflict_keys", "work_order_ref", "initial_review_binding"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -185,6 +187,21 @@ class ControlSnapshotReader:
     def read_issue(self, repository: str, issue_number: int) -> IssueDocument:
         item = self._controls.get((repository, issue_number))
         return item if item is not None else self._delegate.read_issue(repository, issue_number)
+
+    def read_initial_control(self, repository, issue_number):
+        return self._delegate.read_initial_control(repository, issue_number)
+
+    def read_initial_receipt(self, comment_id):
+        return self._delegate.read_initial_receipt(comment_id)
+
+    def read_initial_repository(self, repository, branch):
+        return self._delegate.read_initial_repository(repository, branch)
+
+    def read_initial_conflict_sources(self, repository, number, repository_id):
+        return self._delegate.read_initial_conflict_sources(repository,number,repository_id)
+
+    def read_initial_dependency(self, repository, number):
+        return self._delegate.read_initial_dependency(repository,number)
 
 
 @dataclass(frozen=True, slots=True)
@@ -325,6 +342,111 @@ class GitHubIssueReader:
             author_login=author_login,
             updated_at=updated_at,
         )
+
+
+    def _initial_get(self, path: str, *, complete_list: bool = False, paged: bool = False):
+        request = Request(self._api_base_url + path, headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "execution-coordinator/0.1",
+            "X-GitHub-Api-Version": "2022-11-28",
+            **({"Authorization": f"Bearer {self._token}"} if self._token else {}),
+        }, method="GET")
+        try:
+            with self._opener(request, timeout=self._timeout_seconds) as response:
+                if not 200 <= response.status < 300:
+                    raise GitHubApiError("initial review GET failed")
+                link = response.headers.get("Link", "") if complete_list else ""
+                if complete_list and not paged and link:
+                    raise GitHubApiError("initial conflict source exceeds bound")
+                payload = json.loads(response.read().decode("utf-8"))
+        except (HTTPError, URLError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise GitHubApiError("initial review GET unavailable") from exc
+        if not isinstance(payload, list if complete_list else dict):
+            raise GitHubApiError("initial review GET invalid")
+        return (payload, link) if paged else payload
+
+    def read_initial_control(self, repository: str, issue_number: int):
+        return self.read_issue(repository, issue_number)
+
+    def read_initial_receipt(self, comment_id: int):
+        if type(comment_id) is not int or comment_id < 1:
+            raise ValueError("initial review comment id invalid")
+        return self._initial_get(f"/repos/kinoko34077/devflow/issues/comments/{comment_id}")
+
+    def read_initial_conflict_sources(self, repository: str, number: int, repository_id: int):
+        _validate_repository(repository)
+        if type(number) is not int or number < 1 or type(repository_id) is not int or repository_id < 1:
+            raise ValueError("initial owner issue/repository number invalid")
+        owner, name = repository.split("/")
+        prefix = f"/repos/{quote(owner, safe='')}/{quote(name, safe='')}"
+        comments = []
+        path = prefix + f"/issues/{number}/comments?per_page=100"
+        for page in range(1, 6):
+            payload, link = self._initial_get(path if page == 1 else path + f"&page={page}", complete_list=True, paged=True)
+            if len(payload) > 100:
+                raise GitHubApiError("initial conflict page exceeds bound")
+            comments.extend(payload)
+            # Treat unexpected Link shapes as unavailable; follow only the
+            # canonical next page of this exact endpoint, never a supplied URL.
+            relations = {}
+            if not isinstance(link, str):
+                raise GitHubApiError("initial conflict pagination malformed")
+            for part in link.split(",") if link else ():
+                relation = re.fullmatch(r'\s*<([^>]+)>;\s*rel="(next|prev|first|last)"\s*',part)
+                if relation is None or relation[2] in relations:
+                    raise GitHubApiError("initial conflict pagination unknown")
+                parsed = urlsplit(relation[1])
+                query = parse_qs(parsed.query, keep_blank_values=True)
+                target = query.get("page",[])
+                if (parsed.scheme != "https" or parsed.netloc != "api.github.com" or parsed.fragment
+                        or parsed.path not in (prefix + f"/issues/{number}/comments",
+                                               f"/repositories/{repository_id}/issues/{number}/comments")
+                        or set(query) != {"per_page","page"} or query["per_page"] != ["100"]
+                        or len(target) != 1 or not re.fullmatch(r"[1-9][0-9]*",target[0])):
+                    raise GitHubApiError("initial conflict page identity mismatch")
+                relations[relation[2]] = int(target[0])
+            if "next" not in relations:
+                if relations.get("last", page) > page:
+                    raise GitHubApiError("initial conflict next page unavailable")
+                break
+            if relations["next"] != page+1 or len(payload) != 100:
+                raise GitHubApiError("initial conflict next page identity/completeness mismatch")
+        else:
+            raise GitHubApiError("initial conflict comments exceed 500 bound")
+        return comments, self._initial_get(prefix + "/pulls?state=open&per_page=100", complete_list=True)
+
+    def read_initial_dependency(self, repository: str, number: int):
+        _validate_repository(repository)
+        owner, name = repository.split("/")
+        repo = self._initial_get(f"/repos/{quote(owner,safe='')}/{quote(name,safe='')}")
+        principal = repo.get("owner")
+        if (repo.get("full_name") != repository or repo.get("private") is not False
+                or repo.get("visibility") != "public" or not isinstance(principal,dict)
+                or principal.get("id") != 79015263 or principal.get("login") != "kinoko34077"):
+            raise ValueError("initial dependency public owner unverifiable")
+        try:
+            from tools.devflow_mcp_core import DevflowService, GitHubReader
+            service = DevflowService(GitHubReader(token=self._token))
+            if service.get_repository_control(repository).get("repository") != repository:
+                raise ValueError("dependency managed Control mismatch")
+        except Exception as exc:
+            raise ValueError("initial dependency canonical Control unavailable") from exc
+        document = self.read_issue(repository,number)
+        if document.author_id != 79015263 or document.author_login != "kinoko34077":
+            raise ValueError("initial dependency numeric owner unverifiable")
+        return document
+
+    def read_initial_repository(self, repository: str, branch: str):
+        _validate_repository(repository)
+        if not isinstance(branch, str) or not branch.strip():
+            raise ValueError("initial review branch invalid")
+        owner, name = repository.split("/")
+        prefix = f"/repos/{quote(owner, safe='')}/{quote(name, safe='')}"
+        repo = self._initial_get(prefix)
+        head = self._initial_get(prefix + "/branches/" + quote(branch, safe=""))
+        if head.get("name") != branch or not isinstance(head.get("commit"), dict):
+            raise ValueError("initial review branch identity invalid")
+        return repo, head["commit"].get("sha")
 
 
 def _validate_response_identity(
@@ -648,6 +770,7 @@ def _validate_projection(
     control: IssueDocument,
     raw_projection: object,
     reader: IssueReader,
+    *, now: datetime | None = None, consumer_attempt: str | None = None,
 ) -> tuple[ClaimCandidate, ...]:
     if not isinstance(raw_projection, dict):
         raise ValueError("candidate projection must be a JSON object")
@@ -680,17 +803,28 @@ def _validate_projection(
         envelopes.append(envelope)
 
     candidates: list[ClaimCandidate] = []
-    for envelope in envelopes:
+    for raw, envelope in zip(raw_candidates, envelopes):
         task = reader.read_issue(envelope.task_repository, envelope.task_number)
         _validate_task(envelope, task)
         _validate_work_order(envelope.work_order_ref, reader)
         _validate_role_status(envelope)
-        candidates.extend(_candidate_for_role(envelope, role) for role in envelope.roles)
+        if ("initial_review_binding" in raw and len(envelopes) != 1):
+            raise ValueError("initial review requires a single admission")
+        try:
+            proof = validate_initial_review(raw, control, task, reader, now=now, consumer_attempt=consumer_attempt)
+        except (TypeError, KeyError, AttributeError, OverflowError) as exc:
+            raise ValueError("initial review: malformed or unavailable source") from exc
+        for role in envelope.roles:
+            candidate = _candidate_for_role(envelope, role)
+            if proof is not None:
+                candidate = replace(candidate, initial_review_binding_sha256=proof,
+                                    initial_consumer_attempt=consumer_attempt, initial_head_sha=raw["initial_review_binding"]["head_sha"])
+            candidates.append(candidate)
     return tuple(candidates)
 
 
 def discover_claim_candidates(
-    sources: Iterable[DurableIssueSource], reader: IssueReader
+    sources: Iterable[DurableIssueSource], reader: IssueReader, *, now: datetime | None = None, consumer_attempt: str | None = None
 ) -> DiscoveryResult:
     """Read explicit Control projections with GET-only, fail-closed semantics.
 
@@ -703,11 +837,13 @@ def discover_claim_candidates(
     for source in sources:
         try:
             control = reader.read_issue(source.repository, source.issue_number)
+            if "DEVFLOW_EXECUTION_INITIAL_REVIEW_V1_" in control.body:
+                raise ValueError("obsolete initial review marker")
             raw_projection = _parse_json_block(control.body)
             if raw_projection is None:
                 continue
             candidates.extend(
-                _validate_projection(source, control, raw_projection, reader)
+                _validate_projection(source, control, raw_projection, reader, now=now, consumer_attempt=consumer_attempt)
             )
         except (GitHubApiError, ValueError) as exc:
             failures.append(DiscoveryFailure(source=source, reason=str(exc)))
