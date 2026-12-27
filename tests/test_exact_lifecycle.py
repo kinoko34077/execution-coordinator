@@ -286,6 +286,51 @@ class ExactLifecycleTests(unittest.TestCase):
         self.assertEqual({}, get_state(self.store).claims)
         self.checkout.assert_not_called()
 
+    def test_retention_drift_stops_before_any_gateway_mutation(self):
+        variants = (
+            {"status": "IMPLEMENTATION_CANCEL_REQUEST_OBSERVED"},
+            {"observed_head": "b" * 40},
+            {"expected_previous_generation": 1},
+            None,
+        )
+        for changed in variants:
+            with self.subTest(changed=changed):
+                self.setUp()
+                retained = []
+
+                def capture(attempt):
+                    retained.append(attempt)
+                    if changed is None:
+                        self.observe.side_effect = ValueError("source unavailable")
+                    else:
+                        self.observe.return_value = dict(self.row, **changed)
+
+                with self.assertRaises((SelectionChanged, ValueError)):
+                    self.execute(capture_claim_attempt=capture)
+                self.assertEqual(1, len(retained))
+                self.assertEqual([], self.gateway.calls)
+                self.assertEqual({}, get_state(self.store).claims)
+
+    def test_retention_expiry_stops_before_any_gateway_mutation(self):
+        now = [NOW]
+
+        def capture(_attempt):
+            now[0] += timedelta(minutes=11)
+
+        with self.assertRaisesRegex(SelectionChanged, "expired"):
+            self.execute(capture_claim_attempt=capture, clock=lambda: now[0])
+        self.assertEqual([], self.gateway.calls)
+        self.assertEqual({}, get_state(self.store).claims)
+
+    def test_retention_unchanged_allows_only_original_claim(self):
+        retained = []
+        session, request = self.execute(capture_claim_attempt=retained.append)
+        self.assertEqual(1, len(retained))
+        self.assertEqual(3, self.observe.call_count)
+        self.assertEqual([GENERATION_BOUND_CLAIM, "acknowledge"], self.gateway.calls)
+        self.assertEqual(self.HEAD, request.bootstrap.base_sha)
+        self.assertEqual(self.HEAD, get_state(self.store).claims[session.claim_id].base_sha)
+
     def test_actual_lost_dispatch_capture_and_readonly_history_recovery(self):
         from execution_coordinator.actions_gateway import MutationOutcomeUnknown
         from test_actions_gateway import _FakeActions, _gateway
