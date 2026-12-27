@@ -72,7 +72,20 @@ def main(devflow_path: str) -> None:
         reader.documents[(source.repository,source.issue_number)] = verified_control(
             replace(control,body=control.body+injected))
         assert not discover().candidates
-        print(f"{name}: exact producer/consumer binding PASS; same attempt, new comment, hidden gate HOLD; authority false")
+        # Simulate either half stripped by an incomplete writer/response.
+        import re
+        for stem,key in (("DEVFLOW_EXECUTION_CANDIDATES_V1","initial_review_binding"),
+                         ("DEVFLOW_EXECUTION_PORTFOLIO_METADATA_V1","initial_publication_id")):
+            pattern = r"(<!-- "+stem+r"_BEGIN -->\s*)(.*?)(\s*<!-- "+stem+r"_END -->)"
+            def strip_half(match):
+                projection = json.loads(match[2])
+                projection["candidates" if key=="initial_review_binding" else "entries"][0].pop(key)
+                return match[1]+json.dumps(projection)+match[3]
+            partial,nsub = re.subn(pattern,strip_half,control.body,flags=re.S)
+            assert nsub==1
+            reader.documents[(source.repository,source.issue_number)] = verified_control(replace(control,body=partial))
+            assert not discover().candidates and discover().failures
+        print(f"{name}: exact producer/consumer binding PASS; same attempt, new comment, hidden gate, either half stripped HOLD; authority false")
 
 
 if __name__ == "__main__":

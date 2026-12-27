@@ -84,6 +84,8 @@ def fixture():
                                                 "required_capabilities":["python"],"required_environment":["linux"]}),
                "head_sha":HEAD,"branch":"main","fee_boundary":"NO_ADDITIONAL_COST","risk":"LOW","fresh_until":p["fresh_until"],
                "admission_sha256":canonical_hash(e),"portfolio_sha256":canonical_hash(p)}
+    p["initial_publication_id"]=binding["publication_id"]
+    binding["portfolio_sha256"]=canonical_hash(p)
     e["initial_review_binding"]=binding
     reader = Reader({(REPO,7):task})
     reader.receipt={"id":100,"html_url":REF,"issue_url":"https://api.github.com/repos/kinoko34077/devflow/issues/209","user":OWNER,
@@ -132,11 +134,14 @@ class InitialReviewTests(unittest.TestCase):
         self.assertEqual(len(result.candidates),1)
         self.assertEqual(result.candidates[0].initial_review_binding_sha256,canonical_hash(e["initial_review_binding"]))
     def test_fail_closed_variants(self):
-        for bad in ("missing_attempt","same_attempt","same_review","edited","head","owner","portfolio","admission","receipt","partial","stale","new_comment","changed_pr","manual_gate","machine_missing"):
+        for bad in ("missing_attempt","same_attempt","same_review","edited","head","owner","portfolio","admission","receipt","partial","stale","new_comment","changed_pr","manual_gate","machine_missing","missing_binding","missing_reciprocal","wrong_reciprocal"):
             with self.subTest(bad=bad):
                 r,e,p=fixture()
                 attempt="consume-a"
                 now=NOW
+                if bad=="missing_binding": e.pop("initial_review_binding")
+                if bad=="missing_reciprocal": p.pop("initial_publication_id")
+                if bad=="wrong_reciprocal": p["initial_publication_id"]="sha256:"+"b"*64
                 if bad=="missing_attempt": attempt=None
                 if bad=="same_attempt": attempt="publish-a"
                 if bad=="same_review": attempt="review-a"
@@ -215,19 +220,23 @@ class InitialReviewTests(unittest.TestCase):
             def __enter__(self): return self
             def __exit__(self,*args): return False
             def read(self): return json.dumps(self.payload).encode()
+            def geturl(self): return self.url
         for bad in (None,"wrong_id","wrong_page","too_many"):
             calls=[]
             def opener(request,timeout):
                 calls.append(request.full_url)
                 url=urlsplit(request.full_url)
-                if url.path.endswith("/pulls"): return Response([])
+                if url.path.endswith("/pulls"):
+                    response = Response([]); response.url = request.full_url; return response
                 page=int(url.query.split("&page=")[-1]) if "&page=" in url.query else 1
                 if page==1 or bad=="too_many":
                     rid=999 if bad=="wrong_id" else 123
                     nxt=page+2 if bad=="wrong_page" else page+1
-                    return Response([{"page":page}]*100,
+                    response = Response([{"page":page}]*100,
                         f'<https://api.github.com/repositories/{rid}/issues/7/comments?per_page=100&page={nxt}>; rel="next"')
-                return Response([{"page":page}])
+                else: response = Response([{"page":page}])
+                response.url = request.full_url
+                return response
             reader=GitHubIssueReader(token="",opener=opener)
             if bad:
                 with self.assertRaises(GitHubApiError):
@@ -237,3 +246,57 @@ class InitialReviewTests(unittest.TestCase):
                 comments,prs=reader.read_initial_conflict_sources(REPO,7,123)
                 self.assertEqual(comments,[{"page":1}]*100+[{"page":2}])
                 self.assertEqual(prs,[])
+
+    def test_actual_initial_read_transport_rejects_redirect_and_redacts_errors(self):
+        from email.message import Message
+        from io import BytesIO
+        from urllib.error import URLError
+        from urllib.request import HTTPSHandler, build_opener
+        from urllib.response import addinfourl
+        from execution_coordinator.discovery import GitHubIssueReader
+        from execution_coordinator.github_state import GitHubApiError, _NoRedirectHandler
+
+        # urllib's real redirect/error dispatch, with a deterministic HTTPS
+        # fixture instead of any network or actual credential.
+        calls=[]
+        secret="fixture-secret-not-a-real-token"
+        class RedirectingHTTPS(HTTPSHandler):
+            def https_open(self, request):
+                calls.append(request.full_url)
+                headers=Message()
+                headers["Location"]="https://foreign.invalid/redirect"
+                response=addinfourl(BytesIO(b"unexpected"),headers,request.full_url,302)
+                response.msg="fixture redirect"
+                return response
+
+        def verified_builder(*handlers):
+            self.assertEqual(len(handlers),1)
+            self.assertIsInstance(handlers[0],_NoRedirectHandler)
+            return build_opener(*handlers,RedirectingHTTPS())
+        with patch("execution_coordinator.discovery.build_opener",side_effect=verified_builder):
+            reader=GitHubIssueReader(token=secret)
+            with self.assertRaises(GitHubApiError) as caught:
+                reader.read_initial_receipt(100)
+            self.assertIsNone(caught.exception.__cause__)
+            self.assertNotIn(secret,str(caught.exception))
+            self.assertEqual(calls,["https://api.github.com/repos/kinoko34077/devflow/issues/comments/100"])
+
+        # Injected transport still must report the original exact response URL.
+        class Response:
+            status=200
+            headers={}
+            def __enter__(self):return self
+            def __exit__(self,*args):return False
+            def geturl(self):return "https://foreign.invalid/redirect"
+            def read(self):raise AssertionError("foreign response must not be read")
+        with self.assertRaises(GitHubApiError):
+            GitHubIssueReader(token=secret,opener=lambda *a,**kw:Response()).read_initial_receipt(100)
+        def fail(*args,**kwargs):
+            raise URLError(secret)
+        with self.assertRaises(GitHubApiError) as caught:
+            GitHubIssueReader(token=secret,opener=fail).read_initial_receipt(100)
+        self.assertIsNone(caught.exception.__cause__)
+        self.assertNotIn(secret,str(caught.exception))
+        with self.assertRaises(GitHubApiError):
+            GitHubIssueReader(token=secret,api_base_url="https://foreign.invalid",
+                              opener=lambda *a,**kw:self.fail("must not send")).read_initial_receipt(100)

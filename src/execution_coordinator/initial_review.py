@@ -81,6 +81,35 @@ def _owner(user):
             and user["id"] == 79015263 and user.get("login") == "kinoko34077")
 
 
+def validate_initial_pairing(raw_candidates, control):
+    """Reject either half of an initial publication surviving alone.
+
+    The ordinary candidate path deliberately has no initial marker. Parse a
+    present portfolio companion even for ordinary discovery so that omission
+    of the candidate binding cannot silently elect the ordinary Claim path.
+    """
+    from .portfolio_metadata import _json_block, PORTFOLIO_MARKER_BEGIN, PORTFOLIO_MARKER_END
+    p = _json_block(control.body, PORTFOLIO_MARKER_BEGIN, PORTFOLIO_MARKER_END, "portfolio")
+    bound = [item for item in raw_candidates if "initial_review_binding" in item]
+    entries = p.get("entries") if isinstance(p, dict) else None
+    reciprocal = [entry for entry in entries if isinstance(entry, dict)
+                  and "initial_publication_id" in entry] if isinstance(entries, list) else []
+    if not bound and not reciprocal:
+        # An origin key outside the one exact entry is not ordinary metadata.
+        _require(p is None or '"initial_publication_id"' not in json.dumps(p),
+                 "initial publication origin malformed")
+        return
+    _require(len(raw_candidates) == len(bound) == len(reciprocal) == 1
+             and isinstance(entries, list) and len(entries) == 1, "initial publication pairing incomplete")
+    raw, entry = bound[0], reciprocal[0]
+    binding = raw["initial_review_binding"]
+    publication = entry["initial_publication_id"]
+    _require(isinstance(binding, dict) and isinstance(publication, str)
+             and _DIGEST.fullmatch(publication) and publication == binding.get("publication_id")
+             and entry.get("task") == raw.get("task") and entry.get("role") == "implementer",
+             "initial publication pairing mismatch")
+
+
 def validate_initial_review(raw, control, task, reader, *, now, consumer_attempt):
     """Validate live receipt, owner, repository and Head; fail closed absent a consumer attempt."""
     binding = raw.get("initial_review_binding")
@@ -189,6 +218,7 @@ def validate_initial_review(raw, control, task, reader, *, now, consumer_attempt
              and isinstance(p["entries"], list) and len(p["entries"]) == 1, "portfolio unavailable")
     e = p["entries"][0]
     _require(isinstance(e, dict) and canonical_hash(e) == binding["portfolio_sha256"]
+             and e.get("initial_publication_id") == binding["publication_id"]
              and e.get("task") == raw["task"] and e.get("role") == "implementer"
              and e.get("task_body_sha256") == binding["owner_body_sha256"]
              and e.get("fresh_until") == binding["fresh_until"]

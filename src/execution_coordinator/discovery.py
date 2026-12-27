@@ -6,12 +6,12 @@ import re
 from dataclasses import dataclass, replace
 from typing import Iterable, Protocol
 from datetime import datetime
-from .initial_review import validate_initial_review
+from .initial_review import validate_initial_review, validate_initial_pairing
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit, parse_qs
-from urllib.request import Request, urlopen
+from urllib.request import Request, build_opener
 
-from .github_state import GitHubApiError
+from .github_state import GitHubApiError, _NoRedirectHandler
 from .model import Role
 from .query import ClaimCandidate
 
@@ -251,12 +251,14 @@ class GitHubIssueReader:
         token: str,
         api_base_url: str = "https://api.github.com",
         timeout_seconds: float = 20.0,
-        opener=urlopen,
+        opener=None,
     ) -> None:
         self._token = token
         self._api_base_url = api_base_url.rstrip("/")
         self._timeout_seconds = timeout_seconds
-        self._opener = opener
+        # Canonical issue reads are also inputs to initial admission. Never
+        # forward the read credential to a transferred/redirected authority.
+        self._opener = opener if opener is not None else build_opener(_NoRedirectHandler()).open
 
     def _issue_url(self, repository: str, issue_number: int) -> str:
         _validate_repository(repository)
@@ -284,9 +286,9 @@ class GitHubIssueReader:
                 raw = response.read()
                 status = response.status
         except HTTPError as exc:
-            raise GitHubApiError(f"GitHub API GET failed with HTTP {exc.code}") from exc
+            raise GitHubApiError(f"GitHub API GET failed with HTTP {exc.code}") from None
         except URLError as exc:
-            raise GitHubApiError("GitHub API GET transport failure") from exc
+            raise GitHubApiError("GitHub API GET transport failure") from None
         if not 200 <= status < 300:
             raise GitHubApiError(f"GitHub API GET failed with HTTP {status}")
         try:
@@ -345,7 +347,10 @@ class GitHubIssueReader:
 
 
     def _initial_get(self, path: str, *, complete_list: bool = False, paged: bool = False):
-        request = Request(self._api_base_url + path, headers={
+        if self._api_base_url != "https://api.github.com" or not path.startswith("/repos/"):
+            raise GitHubApiError("initial review GET destination rejected")
+        url = self._api_base_url + path
+        request = Request(url, headers={
             "Accept": "application/vnd.github+json",
             "User-Agent": "execution-coordinator/0.1",
             "X-GitHub-Api-Version": "2022-11-28",
@@ -353,14 +358,14 @@ class GitHubIssueReader:
         }, method="GET")
         try:
             with self._opener(request, timeout=self._timeout_seconds) as response:
-                if not 200 <= response.status < 300:
-                    raise GitHubApiError("initial review GET failed")
+                if not 200 <= response.status < 300 or response.geturl() != url:
+                    raise GitHubApiError("initial review GET authority unavailable")
                 link = response.headers.get("Link", "") if complete_list else ""
                 if complete_list and not paged and link:
                     raise GitHubApiError("initial conflict source exceeds bound")
                 payload = json.loads(response.read().decode("utf-8"))
-        except (HTTPError, URLError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise GitHubApiError("initial review GET unavailable") from exc
+        except (HTTPError, URLError, UnicodeDecodeError, json.JSONDecodeError, OSError) as exc:
+            raise GitHubApiError("initial review GET unavailable") from None
         if not isinstance(payload, list if complete_list else dict):
             raise GitHubApiError("initial review GET invalid")
         return (payload, link) if paged else payload
@@ -802,6 +807,7 @@ def _validate_projection(
         seen_tasks.add(envelope.task_ref)
         envelopes.append(envelope)
 
+    validate_initial_pairing(raw_candidates, control)
     candidates: list[ClaimCandidate] = []
     for raw, envelope in zip(raw_candidates, envelopes):
         task = reader.read_issue(envelope.task_repository, envelope.task_number)
