@@ -9,10 +9,6 @@ from datetime import datetime, timedelta, timezone
 
 from scripts import deepseek_issue_gateway as gw
 
-QUEUE = re.compile(r"<!-- dsq:v1 id=(\d+) sha=([0-9a-f]{64}) -->")
-CANCEL = re.compile(r"<!-- dsc:v1 id=(\d+) -->")
-START = re.compile(r"\A### DeepSeek実行受付\s*\n\s*GitHub comment #(\d+)")
-FINISH = re.compile(r"<!-- dsd:v1 id=(\d+) -->")
 CANCEL_CMD = re.compile(r"^/deepseek cancel ([1-9]\d{0,18})$")
 MAX_QUEUED_AGE = timedelta(days=3)
 
@@ -68,17 +64,20 @@ def state(rows: list[dict], source: int) -> tuple[str, str | None]:
     for row in rows:
         if (row.get("user") or {}).get("login") != "github-actions[bot]":
             continue
-        body = row.get("body") or ""
+        body = row.get("body")
         if not isinstance(body, str):
             raise gw.Refused("invalid queue marker")
-        q, c, d, a = QUEUE.search(body), CANCEL.search(body), FINISH.search(body), START.search(body)
-        if q and int(q.group(1)) == source:
-            queued = q.group(2)
-        if c and int(c.group(1)) == source:
+        receipt = gw.receipt_envelope(body)
+        if receipt is None or receipt[1] != source:
+            continue
+        kind, _, sha = receipt
+        if kind == "queued":
+            queued = sha
+        elif kind == "cancelled":
             cancel = True
-        if d and int(d.group(1)) == source:
+        elif kind == "finished":
             finished = True
-        if a and int(a.group(1)) == source:
+        elif kind == "started":
             started = True
     if finished:
         return ("finished", queued)

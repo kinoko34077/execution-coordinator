@@ -70,7 +70,7 @@ class RepresentativeQueueTests(unittest.TestCase):
                 if page == 1:
                     effects.append("budget")
                 if budget_full:
-                    data_rows = [bot("### DeepSeek実行受付\n\nGitHub comment #"+str(i), source=900+i)
+                    data_rows = [bot("### DeepSeek実行受付\n\nGitHub comment #"+str(i+1), source=900+i)
                                  for i in range(20)]
                 else:
                     data_rows = [item for item in rows if item.get("user", {}).get("login") == "github-actions[bot]"]
