@@ -53,6 +53,8 @@ from .exact_claim_recovery import (
     ExactClaimAttempt, exact_claim_keys, exact_source_binding, exact_source_matches, exact_task,
 )
 from .initial_review import canonical_hash
+from .initial_claim_recovery import InitialManualClaimAttempt
+from .github_state import _validate_updated_at
 from .managed_frontier import ManagedFrontierResult, enumerate_managed_frontier
 from .model import ExecutionState, Role
 from .portfolio_metadata import (
@@ -624,16 +626,6 @@ def _execute_selection(
     return session
 
 
-@dataclass(frozen=True, slots=True)
-class InitialManualClaimAttempt:
-    """Immutable original input; not a receipt, retry token or execution fence."""
-
-    source_binding_json: str
-    payload_json: str
-    claim_key: str
-    acknowledge_key: str
-
-
 def _execute_initial_manual_selection(
     result: dict[str, Any], candidate: ClaimCandidate, gateway: MutationGateway,
     *,
@@ -701,6 +693,7 @@ def _execute_initial_manual_selection(
                 or (control.repository, control.number) != (source.repository, source.issue_number)
                 or not has_canonical_control_trust(control)):
             raise SelectionChanged("initial manual fresh canonical Control/reader unavailable")
+        _validate_updated_at(control.updated_at)
         readers.append(reader)
         # Only reuse this observation's verified Control; initial_review also
         # independently re-GETs Control, receipt, owner, repository/HEAD and conflicts.
@@ -738,6 +731,7 @@ def _execute_initial_manual_selection(
         end = utc_clock()
         expiry = datetime.fromisoformat(binding["fresh_until"].replace("Z", "+00:00"))
         if (end < now or updated > end or expiry <= end
+                or datetime.fromisoformat(control.updated_at.replace('Z', '+00:00')) > end
                 or (previous_updated is not None and updated < previous_updated)):
             raise SelectionChanged("initial manual source timestamp or expiry invalid")
         previous_updated = updated

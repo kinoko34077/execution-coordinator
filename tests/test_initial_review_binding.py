@@ -274,6 +274,9 @@ class InitialReviewTests(unittest.TestCase):
     def test_initial_manual_adapter_retained_preflight_and_holds(self):
         from execution_coordinator.bootstrap_pickup import _execute_initial_manual_selection, SelectionChanged
         from execution_coordinator.github_state import IssueBodyRead
+        from execution_coordinator.initial_claim_recovery import retain_initial_manual_attempt, load_initial_manual_attempt
+        from pathlib import Path
+        import tempfile
         from execution_coordinator.query import get_state
         from execution_coordinator.snapshot import render_issue_body
         from tests.test_bootstrap_pickup import _Gateway, _Store
@@ -282,9 +285,10 @@ class InitialReviewTests(unittest.TestCase):
             def load_body_with_metadata(self):
                 return IssueBodyRead(self.body,self.timestamp)
         for mode in ("gate","success","receipt","head","control","generation","future","missing",
-                     "retention_failure","stale_reader","replay"):
+                     "retention_failure","stale_reader","replay","capture_missing","attempt_identity","control_metadata_missing"):
             with self.subTest(mode=mode):
-                r,e,p=fixture();control_for(r,e,p)
+                r,e,p=fixture();control=control_for(r,e,p)
+                r.documents[(CONTROL.repository,CONTROL.issue_number)]=verified_control(replace(control,updated_at="2026-12-27T18:20:00Z"))
                 candidate=discover_claim_candidates([CONTROL],r,now=NOW,consumer_attempt="consume-a").candidates[0]
                 result={"disposition":"CLAIM_AND_WORK","claim_required":True,"task_ref":candidate.task,
                         "target_repository":REPO,"action":"IMPLEMENT","role":"implementer",
@@ -294,12 +298,15 @@ class InitialReviewTests(unittest.TestCase):
                 store=Store()
                 gateway=_Gateway(store)
                 captures=[];observations=[]
+                temporary=tempfile.TemporaryDirectory(); self.addCleanup(temporary.cleanup)
+                directory=Path(temporary.name)
                 def source():
                     reader=copy.deepcopy(r) if mode!="stale_reader" else r
                     observations.append(reader)
                     return reader.read_issue(CONTROL.repository,CONTROL.issue_number),reader
                 def capture(value):
                     captures.append(value)
+                    if mode=="success": retain_initial_manual_attempt(directory,value)
                     if mode=="receipt": r.receipt["body"]+=" changed"
                     if mode=="head": r.head="b"*40
                     if mode=="control": r.documents[(CONTROL.repository,CONTROL.issue_number)]=verified_control(replace(
@@ -313,6 +320,8 @@ class InitialReviewTests(unittest.TestCase):
                     return result
                 tools=SimpleNamespace(chat_worker_bootstrap=SimpleNamespace(classify=classify,validate_result=lambda _:None))
                 if mode=="future": store.timestamp="2026-12-27T18:31:00Z"
+                if mode=="attempt_identity": request["execution_attempt_id"]="wrong"
+                if mode=="control_metadata_missing": r.documents[(CONTROL.repository,CONTROL.issue_number)]=verified_control(replace(control,updated_at=""))
                 if mode=="missing": store.load_body_with_metadata=None
                 if mode=="replay":
                     from execution_coordinator.agent import AgentSession
@@ -323,7 +332,7 @@ class InitialReviewTests(unittest.TestCase):
                     gateway.calls.clear()
                 with patch("execution_coordinator.bootstrap_pickup.INITIAL_REVIEW_EXECUTION_ACCEPTED",mode!="gate"):
                     kwargs=dict(request=request,agents_md_read=True,source=CONTROL,fresh_source=source,state_reader=store,
-                                devflow_tools=tools,clock=lambda:NOW,capture_claim_attempt=capture)
+                                devflow_tools=tools,clock=lambda:NOW,capture_claim_attempt=None if mode=="capture_missing" else capture)
                     if mode=="success":
                         session=_execute_initial_manual_selection(result,candidate,gateway,**kwargs)
                         self.assertTrue(session.claim_id)
@@ -331,6 +340,7 @@ class InitialReviewTests(unittest.TestCase):
                         self.assertEqual(len(captures),1)
                         self.assertEqual(len(observations),3)
                         row=captures[0]
+                        self.assertEqual(load_initial_manual_attempt(directory,"consume-a")[0],row)
                         self.assertEqual(json.loads(row.source_binding_json)["initial_review_binding"]["review_ref"],REF)
                         self.assertEqual(json.loads(row.payload_json)["expected_previous_generation"],0)
                         self.assertEqual((row.claim_key,row.acknowledge_key),("consume-a:claim","consume-a:ack"))
@@ -338,6 +348,10 @@ class InitialReviewTests(unittest.TestCase):
                         with self.assertRaises((SelectionChanged,RuntimeError,OSError,ValueError)):
                             _execute_initial_manual_selection(result,candidate,gateway,**kwargs)
                         self.assertEqual(gateway.calls,[])
+
+    def test_initial_execution_gate_default_false(self):
+        from execution_coordinator.bootstrap_pickup import INITIAL_REVIEW_EXECUTION_ACCEPTED
+        self.assertIs(INITIAL_REVIEW_EXECUTION_ACCEPTED,False)
 
     def test_exact_selection_bound_match_cannot_downgrade_to_unbound_live(self):
         from execution_coordinator.bootstrap_pickup import SelectionChanged
