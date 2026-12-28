@@ -22,7 +22,7 @@ jobs:
       github.event.comment.user.login == 'kinoko34077' &&
       startsWith(github.event.comment.body, '/deepseek ')))
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    # Keep the platform job limit; provider keep-alives can continue beyond 3 minutes.
     concurrency:
       group: deepseek-issue-162-serialized
       queue: max

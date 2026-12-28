@@ -100,6 +100,23 @@ class QueueAdmissionTests(unittest.TestCase):
         self.assertEqual(model.call_count, 1)
         publisher.assert_called_once()
 
+    def test_full_long_reply_keeps_receipt_and_never_replays(self):
+        row = origin()
+        rows = [row, queued(row)]
+        answer = "長" * q.gw.MAX_OUTPUT
+        with patch.dict(os.environ, {"DEEPSEEK_ENABLED": "true"}), \
+             patch.object(q.gw, "offpeak_allowed", return_value=True), \
+             patch.object(q.gw, "admission_budget"), \
+             patch.object(q.gw, "deepseek_complete", return_value=(answer, {"completion_tokens": 8192})) as model, \
+             patch.object(q.gw, "request_json") as transport:
+            reply = q.scheduled_once("fixture", "key", rows)
+            self.assertTrue(reply.startswith("<!-- dsd:v1 id=101 -->"))
+            self.assertIn(answer, reply)
+            q.gw.publish(reply, "fixture")
+            self.assertEqual(transport.call_args.kwargs["data"]["body"], reply)
+            self.assertIsNone(q.scheduled_once("fixture", "key", rows + [bot(reply, source=801)]))
+            model.assert_called_once()
+
     def test_length_partial_is_terminal_reference_and_never_replayed(self):
         row = origin()
         rows = [row, queued(row)]

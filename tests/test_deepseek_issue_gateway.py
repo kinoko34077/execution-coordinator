@@ -94,7 +94,30 @@ class DeepSeekPolicyTests(unittest.TestCase):
             self.assertEqual(payload["model"],"deepseek-flash")
             self.assertEqual(payload["reasoning_effort"],"none")
             self.assertNotIn("tools",payload)
-            self.assertLessEqual(payload["max_tokens"],1100)
+            self.assertEqual(payload["max_tokens"],8192)
+
+    def test_long_answer_retained_ask_and_review_without_low_token_cap(self):
+        raw = ("長い回答 @" + "<!-- example -->") * 1800
+        expected = raw.replace("@", "@\u200b").replace("<!--", "&lt;!--")
+        self.assertGreater(len(expected), 18000)
+        response = {"choices": [{"finish_reason": "stop", "message": {"content": raw}}]}
+        for review in (False, True):
+            with self.subTest(review=review), patch.object(gw, "policy_check"), patch.object(gw, "request_json", return_value=response) as remote:
+                self.assertEqual(gw.deepseek_complete("test", "fixture", review=review)[0], expected)
+                self.assertEqual(remote.call_args.kwargs["data"]["max_tokens"], 8192)
+
+    def test_sanitized_length_and_publish_no_truncation(self):
+        raw = "@" * (gw.MAX_OUTPUT // 2)
+        self.assertEqual(len(gw.safe_model_text(raw)), gw.MAX_OUTPUT)
+        self.assertIsNone(gw.safe_model_text(raw + "@"))
+        body = "receipt\n" + "a" * gw.MAX_OUTPUT
+        with patch.object(gw, "request_json") as remote:
+            gw.publish(body, "fixture")
+            remote.assert_called_once_with(gw.COMMENTS_URL, token="fixture", data={"body": body})
+            remote.reset_mock()
+            with self.assertRaises(gw.Refused):
+                gw.publish("x" * (gw.COMMENT_BODY_LIMIT + 1), "fixture")
+            remote.assert_not_called()
 
     def test_nonterminal_response_is_never_passed_off_as_review(self):
         with patch.dict(os.environ, {"DEEPSEEK_ENABLED":"true"}), patch.object(gw,"offpeak_allowed",return_value=True), patch.object(gw,"request_json",return_value={"choices":[{"finish_reason":"length","message":{"content":"partial"}}]}):
@@ -429,6 +452,67 @@ class CommentHistoryTests(unittest.TestCase):
                         gw.request_json(gw.COMMENTS_URL, token="fixture")
                 else:
                     self.assertEqual(gw.request_json(gw.COMMENTS_URL, token="fixture"), [])
+
+    def test_long_transport_scoped_to_model_comment_post_and_fixed_history_page(self):
+        from io import BytesIO
+        raw = b"[]" + b" " * gw.MAX_RESPONSE
+        cases = ((gw.DEEPSEEK, {}, True),
+                 (gw.COMMENTS_URL, {}, True),
+                 (gw.COMMENTS_URL + "?per_page=20&page=1", None, True),
+                 (gw.COMMENTS_URL + "?per_page=10&page=2&since=2026-12-28T00:00:00Z", None, True),
+                 (gw.COMMENTS_URL, None, False),
+                 (gw.COMMENTS_URL + "?per_page=21&page=1", None, False),
+                 (gw.COMMENTS_URL + "?per_page=20&page=1&other=x", None, False),
+                 (gw.HUB + "/repos/kinoko34077/devflow", None, False))
+        for url, data, allowed in cases:
+            with self.subTest(url=url), patch.object(gw._HTTP, "open", return_value=BytesIO(raw)):
+                if allowed:
+                    self.assertEqual(gw.request_json(url, token="fixture", data=data), [])
+                else:
+                    with self.assertRaises(gw.ResponseTooLarge):
+                        gw.request_json(url, token="fixture", data=data)
+
+    def test_model_socket_idle_timeout_is_separate_from_metadata(self):
+        from io import BytesIO
+        for url, data, expected in (
+            (gw.DEEPSEEK, {}, 600),
+            (gw.COMMENTS_URL, {}, 35),
+            (gw.COMMENTS_URL + "?per_page=20&page=1", None, 35),
+        ):
+            with self.subTest(url=url), patch.object(gw._HTTP, "open", return_value=BytesIO(b"\n\n[]")) as remote:
+                self.assertEqual(gw.request_json(url, token="fixture", data=data), [])
+                self.assertEqual(remote.call_args.kwargs["timeout"], expected)
+
+    def test_long_response_bounds_remain_enforced(self):
+        from io import BytesIO
+        for url, data, limit in (
+            (gw.DEEPSEEK, {}, gw.LONG_RESPONSE_LIMIT),
+            (gw.COMMENTS_URL, {}, gw.LONG_RESPONSE_LIMIT),
+            (gw.COMMENTS_URL + "?per_page=5&page=1", None, 5 * gw.LONG_RESPONSE_LIMIT),
+        ):
+            for delta in (0, 1):
+                raw = b"[]" + b" " * (limit - 2 + delta)
+                with self.subTest(url=url, delta=delta), patch.object(gw._HTTP, "open", return_value=BytesIO(raw)):
+                    if delta:
+                        with self.assertRaises(gw.ResponseTooLarge):
+                            gw.request_json(url, token="fixture", data=data)
+                    else:
+                        self.assertEqual(gw.request_json(url, token="fixture", data=data), [])
+
+    def test_many_long_escaped_history_rows_do_not_collapse_pagination(self):
+        import json
+        from io import BytesIO
+        body = "😀" * gw.MAX_OUTPUT
+        rows = [{"id": i + 1, "body": body if i % 4 == 0 else "", "user": {"login": "github-actions[bot]"}} for i in range(240)]
+        calls = []
+        def remote(request, *, timeout):
+            query = parse_qs(urlsplit(request.full_url).query)
+            size, page = int(query["per_page"][0]), int(query["page"][0])
+            calls.append((size, page))
+            return BytesIO(json.dumps(rows[(page-1)*size:page*size]).encode())
+        with patch.object(gw._HTTP, "open", side_effect=remote):
+            self.assertEqual(gw.read_comment_history("fixture"), rows)
+        self.assertEqual(calls, [(20, i) for i in range(1, 14)])
 
     def test_consecutive_size_refusals_preserve_nonzero_offset(self):
         history = [{"id": i} for i in range(1, 24)]

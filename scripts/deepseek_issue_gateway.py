@@ -19,15 +19,25 @@ COMMENTS_URL = f"{HUB}/repos/{OWNER}/execution-coordinator/issues/{ISSUE_NUMBER}
 COMMAND = re.compile(r"^/deepseek (status|ask|review)(?: ([^\r\n]*))?$")
 PR_REF = re.compile(r"^(kinoko34077/[A-Za-z0-9_.-]+)#([1-9][0-9]{0,7})$")
 MAX_INPUT = 5000
-MAX_OUTPUT = 10500
+# GitHub comments allow 65,536 characters. Keep space for the fixed receipt,
+# metadata and failure context; count sanitized text, not the raw answer.
+COMMENT_BODY_LIMIT = 65536
+MAX_OUTPUT = COMMENT_BODY_LIMIT - 4096
 MAX_RESPONSE = 128000
+# Provider documents a ten-minute pre-inference wait with keep-alives.
+# This is a socket-idle timeout, not a total generation deadline.
+DEEPSEEK_SOCKET_TIMEOUT_SECONDS = 10 * 60
+# Long successful answers and their comment echoes are distinct from ordinary
+# metadata reads. A history page can carry one such bounded response per row.
+LONG_RESPONSE_LIMIT = 1024 * 1024
 # One bounded review request; UTF-8 bytes are a conservative sizing proxy,
 # not the provider's exact token count or an invoice guarantee.
 REVIEW_INPUT_BUDGET = 65536
 REVIEW_PROTOCOL_RESERVE = 1024
 REVIEW_FILE_PAGE_SIZES = (100, 50, 25, 5, 1)
 REVIEW_FILE_READ_LIMIT = 100
-REVIEW_OUTPUT_TOKENS = 1100
+# Native non-thinking default, pinned to avoid unannounced spending changes.
+MODEL_OUTPUT_TOKENS = 8192
 DAILY_LIMIT_DEFAULT = 20
 COMMENT_HISTORY_LIMIT = 1000
 COMMENT_READ_LIMIT = 100
@@ -89,12 +99,23 @@ def request_json(url: str, *, token: str = "", data: dict | None = None) -> dict
     if data is not None:
         content = json.dumps(data, ensure_ascii=False).encode("utf-8")
         headers["Content-Type"] = "application/json"
+    response_limit = MAX_RESPONSE
+    if data is not None and url in (DEEPSEEK, COMMENTS_URL):
+        response_limit = LONG_RESPONSE_LIMIT
+    elif data is None:
+        match = re.fullmatch(
+            re.escape(COMMENTS_URL) + r"\?per_page=(20|10|5|1)&page=[1-9][0-9]*(?:&since=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z)?",
+            url,
+        )
+        if match:
+            response_limit = int(match.group(1)) * LONG_RESPONSE_LIMIT
     try:
         with _HTTP.open(
-            urllib.request.Request(url, data=content, headers=headers), timeout=35
+            urllib.request.Request(url, data=content, headers=headers),
+            timeout=DEEPSEEK_SOCKET_TIMEOUT_SECONDS if data is not None and url == DEEPSEEK else 35,
         ) as resp:
-            raw = resp.read(MAX_RESPONSE + 1)
-        if len(raw) > MAX_RESPONSE:
+            raw = resp.read(response_limit + 1)
+        if len(raw) > response_limit:
             raise ResponseTooLarge("remote response too large")
         return json.loads(raw)
     except urllib.error.HTTPError as exc:
@@ -148,7 +169,8 @@ def read_comment_history(gh_token: str, *, since: str | None = None) -> list[dic
     On a byte-limit refusal, shrink the page at the same offset. Each
     smaller size divides the preceding size, so no row is skipped.
     A partial, duplicate, oversized singleton or exhausted read is refused.
-    The HTTP byte limit, total row limit and write retry policy are unchanged.
+    Only the fixed page-specific byte budget scales with the row count;
+    the total row/read limit and write retry policy are unchanged.
     """
     rows: list[dict] = []
     seen: set[int] = set()
@@ -363,9 +385,10 @@ def safe_model_usage(result: dict) -> dict:
 
 
 def safe_model_text(answer: object) -> str | None:
-    if not isinstance(answer, str) or not answer.strip() or len(answer) > MAX_OUTPUT:
+    if not isinstance(answer, str) or not answer.strip():
         return None
-    return answer.replace("@", "@\u200b").replace("<!--", "&lt;!--")
+    sanitized = answer.replace("@", "@\u200b").replace("<!--", "&lt;!--")
+    return sanitized if len(sanitized) <= MAX_OUTPUT else None
 
 
 def failure_details(exc: Refused, *, review_ref: str | None = None, head: str | None = None, gh_token: str = "") -> str:
@@ -396,7 +419,7 @@ def deepseek_complete(prompt: str, api_key: str, *, review: bool) -> tuple[str, 
     payload = {
         "model": LOW_PRICE_MODEL,
         "reasoning_effort": "none",
-        "max_tokens": REVIEW_OUTPUT_TOKENS if review else 600,
+        "max_tokens": MODEL_OUTPUT_TOKENS,
         "stream": False,
         "messages": [
             {"role": "system", "content": (
@@ -429,10 +452,12 @@ def deepseek_complete(prompt: str, api_key: str, *, review: bool) -> tuple[str, 
 
 
 def publish(body: str, gh_token: str) -> None:
+    if len(body) > COMMENT_BODY_LIMIT:
+        raise Refused("comment body exceeds GitHub transport limit; no truncation or publish")
     request_json(
         COMMENTS_URL,
         token=gh_token,
-        data={"body": body[:18000]},
+        data={"body": body},
     )
 
 
