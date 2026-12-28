@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch, Mock
 
 from execution_coordinator import initial_review
-from execution_coordinator.actions_gateway import MutationOutcomeUnknown
+from execution_coordinator.actions_gateway import (ClaimLifecycleObservation, ClaimRecoveryObservation, MutationOutcomeUnknown)
 from execution_coordinator.initial_claim_recovery import (
     InitialManualClaimAttempt, load_initial_manual_attempt,
     retain_initial_manual_attempt, observe_initial_manual_claim_recovery,
@@ -57,6 +57,38 @@ class InitialClaimRecoveryTests(unittest.TestCase):
         self.assertEqual(file.read_bytes(),before)
         self.assertEqual(len(list(self.directory.iterdir())),1)
 
+    def test_restrictive_umask_preserves_exact_private_file_mode(self):
+        for mask in (0o277,0o377):
+            with self.subTest(mask=oct(mask)), tempfile.TemporaryDirectory() as d:
+                directory=Path(d)
+                previous=os.umask(mask)
+                try:
+                    digest=retain_initial_manual_attempt(directory,self.attempt)
+                finally:
+                    os.umask(previous)
+                self.assertEqual(load_initial_manual_attempt(directory,"consume-a"),(self.attempt,digest))
+                self.assertEqual(next(directory.iterdir()).stat().st_mode & 0o777,0o600)
+
+    def test_recovery_rejects_wrong_generation_run_and_authority(self):
+        digest=retain_initial_manual_attempt(self.directory,self.attempt)
+        lifecycle=ClaimLifecycleObservation(1,"RUNNING",None,"MATCHED_RETAINED_RECORD","NOT_OBSERVED")
+        expected=ClaimRecoveryObservation("clm_x",1,101,False,lifecycle)
+        reader=Mock()
+        reader.observe_generation_bound_claim.return_value=expected
+        self.assertEqual(observe_initial_manual_claim_recovery(
+            self.directory,"consume-a",expected_digest=digest,reader=reader,run_id=101),expected)
+        for kind in ("generation","run","authority","lifecycle_authority"):
+            with self.subTest(kind=kind):
+                row=replace(expected,lifecycle=replace(lifecycle))
+                if kind=="generation": row=replace(row,record_generation=2)
+                if kind=="run": row=replace(row,observed_run_id=102)
+                if kind=="authority": object.__setattr__(row,"non_authorizing",False)
+                if kind=="lifecycle_authority": object.__setattr__(row.lifecycle,"non_authorizing",False)
+                reader.observe_generation_bound_claim.return_value=row
+                with self.assertRaises(ValueError):
+                    observe_initial_manual_claim_recovery(self.directory,"consume-a",
+                        expected_digest=digest,reader=reader,run_id=101)
+
     def test_missing_corrupt_and_wrong_identity_hold(self):
         reader=Mock()
         with self.assertRaises(FileNotFoundError):
@@ -74,7 +106,7 @@ class InitialClaimRecoveryTests(unittest.TestCase):
         reader.observe_generation_bound_claim.assert_not_called()
 
     def test_noncanonical_and_conflicting_source_never_published(self):
-        for change in ("receipt","head","attempt","duplicate","payload"):
+        for change in ("receipt","head","attempt","publisher_same","claim_key","duplicate","payload"):
             with self.subTest(change=change):
                 source=json.loads(self.attempt.source_binding_json)
                 payload=json.loads(self.attempt.payload_json)
@@ -82,10 +114,14 @@ class InitialClaimRecoveryTests(unittest.TestCase):
                 if change=="receipt":
                     source["initial_review_binding"]["review_ref"]="https://github.com/kinoko34077/devflow/issues/208#issuecomment-100"
                     source["initial_review_binding_sha256"]=canonical_hash(source["initial_review_binding"])
+                if change=="publisher_same":
+                    source["initial_review_binding"]["publisher_execution_attempt_id"]=source["consumer_attempt"]
+                    source["initial_review_binding_sha256"]=canonical_hash(source["initial_review_binding"])
                 if change=="head": payload["base_sha"]="b"*40
                 if change=="attempt": source["consumer_attempt"]="other"
                 if change=="payload": payload["conflict_keys"]=[]
                 attempt=replace(attempt,source_binding_json=canonical(source),payload_json=canonical(payload))
+                if change=="claim_key": attempt=replace(attempt,claim_key="other:claim")
                 if change=="duplicate": attempt=replace(attempt,payload_json=attempt.payload_json[:-1]+',"task":"bad"}')
                 with self.assertRaises(ValueError):
                     retain_initial_manual_attempt(self.directory,attempt)

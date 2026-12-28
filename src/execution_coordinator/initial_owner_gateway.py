@@ -79,6 +79,8 @@ def build_initial_owner_gateway(*, credential_provider: Callable[[], str], enabl
     The same local in-memory credential proves identity and drives existing
     gateway/state-reader calls. No environment, CLI or storage is consulted.
     A protected caller must not retain or export this object outside its attempt.
+    Direct HTTPS only: environment/system proxy configuration is deliberately
+    ignored. A host that requires a proxy is not admitted by this transport.
     """
     if enabled is not True:
         raise ValueError("initial owner transport is disabled")
