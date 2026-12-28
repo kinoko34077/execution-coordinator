@@ -137,6 +137,25 @@ class AutonomousCycleTests(unittest.TestCase):
         self.assertEqual(["claim", "acknowledge", "release"], [item[0] for item in gateway.calls])
         self.assertEqual([("work", result.claim_id)], observed)
 
+    def test_initial_review_candidate_is_omitted_without_runtime_effect(self) -> None:
+        candidate = replace(
+            _candidate(1),
+            initial_review_binding_sha256="sha256:" + "a" * 64,
+            initial_consumer_attempt="consume-a",
+            initial_head_sha="b" * 40,
+        )
+        gateway = _Gateway()
+        result = run_autonomous_cycle(
+            _frontier(_match(candidate)), gateway, keys=KEYS, attempt=ATTEMPT,
+            work=lambda _session: self.fail("initial candidate must not run"),
+        )
+        self.assertEqual(CycleStatus.NO_CANDIDATE, result.status)
+        self.assertEqual(0, result.claim_attempts)
+        self.assertEqual([], gateway.calls)
+        self.assertEqual(1, len(result.omissions))
+        self.assertEqual(candidate.task, result.omissions[0].task)
+        self.assertEqual("initial review Claim preflight not accepted", result.omissions[0].reason)
+
     def test_rejected_claim_ends_cycle_without_retrying_second_match(self) -> None:
         first = _match(_candidate(1))
         second = _match(_candidate(2))
