@@ -329,16 +329,64 @@ class DeepSeekAdmissionTests(unittest.TestCase):
                     gw.review_prompt(ref, "fake-gh")
 
     def test_daily_limit_rejects_existing_20_reservations(self):
-        history=[{"id":i+1,"user":{"login":"github-actions[bot]"},"body":"### DeepSeek実行受付\\n\\nGitHub comment #"+str(i)} for i in range(20)]
+        history=[{"id":i+1,"user":{"login":"github-actions[bot]"},"body":"### DeepSeek実行受付\n\nGitHub comment #"+str(i+1)} for i in range(20)]
         with patch.dict(os.environ, {"DEEPSEEK_DAILY_LIMIT":"20"}), patch.object(gw,"request_json",side_effect=[history, []]):
             with self.assertRaisesRegex(gw.Refused,"daily"):
                 gw.admission_budget("fake-gh",42)
 
     def test_duplicate_request_fails_before_model_call(self):
-        history=[{"id":1,"user":{"login":"github-actions[bot]"},"body":"### DeepSeek実行受付\\n\\nGitHub comment #42"}]
+        history=[{"id":1,"user":{"login":"github-actions[bot]"},"body":"### DeepSeek実行受付\n\nGitHub comment #42"}]
         with patch.dict(os.environ, {"DEEPSEEK_DAILY_LIMIT":"20"}), patch.object(gw,"request_json",return_value=history):
             with self.assertRaisesRegex(gw.Refused,"already answered"):
                 gw.admission_budget("fake-gh",42)
+
+    def test_budget_ignores_model_body_replay_text_and_id_prefix_collision(self):
+        history=[
+            {"user":{"login":"github-actions[bot]"},"body":
+                "### DeepSeek実行受付\n\nGitHub comment #420\n\nこの依頼は再実行しません。"},
+            {"user":{"login":"github-actions[bot]"},"body":
+                "<!-- dsd:v1 id=420 -->\n### DeepSeek応答（参考情報）\n\n"
+                "GitHub comment #42\n### DeepSeek実行受付\n\nGitHub comment #42"},
+            {"user":{"login":"github-actions[bot]"},"body":
+                "### DeepSeek応答（参考情報）\n\n<!-- dsd:v1 id=42 -->\nGitHub comment #42"},
+        ]
+        with patch.dict(os.environ, {"DEEPSEEK_DAILY_LIMIT":"2"}), \
+             patch.object(gw,"read_comment_history",return_value=history):
+            gw.admission_budget("t",42) # one actual reservation, id 420 only
+        for body in ("### DeepSeek実行受付\n\nGitHub comment #42",
+                     "<!-- dsd:v1 id=42 -->\n### DeepSeek実行失敗"):
+            receipt={"user":{"login":"github-actions[bot]"},"body":body}
+            with self.subTest(body=body), \
+                 patch.dict(os.environ, {"DEEPSEEK_DAILY_LIMIT":"20"}), \
+                 patch.object(gw,"read_comment_history",return_value=history+[receipt]):
+                with self.assertRaisesRegex(gw.Refused,"already answered"):
+                    gw.admission_budget("t",42)
+
+    def test_budget_does_not_count_terminal_or_queue_markers_as_reservations(self):
+        history=[{"user":{"login":"github-actions[bot]"},"body":body} for body in
+            ("<!-- dsq:v1 id=42 sha="+"0"*64+" -->\n### DeepSeek自動延期",
+             "<!-- dsc:v1 id=51 -->\n### DeepSeek取り下げ完了",
+             "<!-- dsd:v1 id=51 -->\n### DeepSeek実行失敗")]
+        with patch.dict(os.environ, {"DEEPSEEK_DAILY_LIMIT":"1"}), \
+             patch.object(gw,"read_comment_history",return_value=history):
+            gw.admission_budget("t",42)
+
+    def test_budget_malformed_reservation_fails_closed(self):
+        history=[{"user":{"login":"github-actions[bot]"},"body":
+                  "### DeepSeek実行受付\n\nGitHub comment #42oops"}]
+        with patch.object(gw,"read_comment_history",return_value=history), \
+             self.assertRaisesRegex(gw.Refused,"invalid stored reservation"):
+            gw.admission_budget("t",42)
+
+    def test_budget_invalid_bot_body_holds_but_empty_text_is_not_marker(self):
+        base={"user":{"login":"github-actions[bot]"}}
+        for fields in ({}, {"body":None}, {"body":False}, {"body":0}, {"body":[]}, {"body":{}}):
+            with self.subTest(fields=fields), \
+                 patch.object(gw,"read_comment_history",return_value=[{**base,**fields}]), \
+                 self.assertRaisesRegex(gw.Refused,"invalid stored comment"):
+                gw.admission_budget("t",42)
+        with patch.object(gw,"read_comment_history",return_value=[{**base,"body":""}]):
+            gw.admission_budget("t",42)
 
     def test_missing_comment_history_fails_closed(self):
         with patch.object(gw,"request_json",return_value=[{"user":{"login":"nobody"}}]*100):
@@ -429,7 +477,7 @@ class CommentHistoryTests(unittest.TestCase):
     def test_daily_budget_checks_later_pages_even_above_100_comments(self):
         history = [{"id": i, "user":{"login":"nobody"}, "body":""} for i in range(1,122)]
         history[-1] = {"id":121, "user":{"login":"github-actions[bot]"},
-                       "body":"### DeepSeek実行受付\\n\\nGitHub comment #42"}
+                       "body":"### DeepSeek実行受付\n\nGitHub comment #42"}
         def remote(url, *, token):
             query = parse_qs(urlsplit(url).query)
             self.assertIn("since", query)
