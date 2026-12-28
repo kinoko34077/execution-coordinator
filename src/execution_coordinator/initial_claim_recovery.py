@@ -189,6 +189,9 @@ def retain_initial_manual_attempt(directory: Path, attempt: InitialManualClaimAt
                      0o600, dir_fd=parent)
         try:
             with os.fdopen(fd, "wb") as stream:
+                # Restrictive caller umask must not leave a published unreadable
+                # record. The exclusively-created temporary inode is private.
+                os.fchmod(stream.fileno(), 0o600)
                 stream.write(raw)
                 stream.flush()
                 os.fsync(stream.fileno())

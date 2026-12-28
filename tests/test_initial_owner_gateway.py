@@ -3,6 +3,7 @@ import json
 import unittest
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
+from urllib.request import Request
 
 from execution_coordinator.actions_gateway import MutationOutcomeUnknown
 from execution_coordinator.github_state import StateStoreError, _NoRedirectHandler
@@ -68,6 +69,22 @@ class OwnerTransportTests(unittest.TestCase):
                     self.build()
         self.assertTrue(all(m == "GET" for m, _ in self.requests))
 
+    def test_user_numeric_identity_and_checked_target_allowlist(self):
+        self.user={"id":str(OWNER_ID),"login":OWNER}
+        self.repo["owner"]={"id":OWNER_ID,"login":OWNER}
+        with self.assertRaisesRegex(StateStoreError,"admission failed"):
+            self.build()
+        self.user={"id":OWNER_ID,"login":OWNER}
+        gateway=self.build()
+        before=list(self.requests)
+        for method,url in (("GET",f"{API}/repos/{OWNER}/other/issues/3"),
+                           ("GET",f"{REPO_URL}/issues/4"),
+                           ("POST",f"{REPO_URL}/issues/3"),
+                           ("POST",f"{REPO_URL}/actions/workflows/other.yml/dispatches")):
+            with self.subTest(method=method,url=url), self.assertRaises(StateStoreError):
+                gateway._gateway._opener(Request(url,method=method),timeout=20)
+        self.assertEqual(self.requests,before)
+
     def test_only_one_post_on_redirect_or_ambiguous_failure(self):
         for operation, payload in (
             (GENERATION_BOUND_CLAIM, {"task": f"{OWNER}/example#1", "role": "implementer", "worker_id": "manual",
@@ -97,13 +114,18 @@ class OwnerTransportTests(unittest.TestCase):
         payload = {"task": f"{OWNER}/example#1", "role": "implementer", "worker_id": "manual",
                    "base_sha": "a" * 40, "expected_previous_generation": 0}
         original_open = self.open
+        state_reads=[]
+        wrong_state_url=False
         def mock_transport(request, timeout):
             url = request.full_url
             if url in (f"{API}/user", REPO_URL):
                 return original_open(request, timeout)
             if url == f"{REPO_URL}/issues/3":
+                state_reads.append(request.get_method())
+                self.assertEqual(request.get_header("Authorization"),"Bearer test-only-not-a-credential")
                 return Response({"body": fake.store.body, "number": 3,
-                    "html_url": f"https://github.com/{REPOSITORY}/issues/3", "repository_url": REPO_URL}, url)
+                    "html_url": f"https://github.com/{REPOSITORY}/issues/3", "repository_url": REPO_URL},
+                    f"{REPO_URL}/issues/4" if wrong_state_url else url)
             raw = fake(request, timeout).read()
             return Response(json.loads(raw), url)
         self.open = mock_transport
@@ -116,4 +138,9 @@ class OwnerTransportTests(unittest.TestCase):
             self.assertTrue(recovery.non_authorizing)
             self.assertEqual(recovery.record_claim_id, result.claim_id)
             self.assertFalse(recovery.run_replayed)
+            self.assertEqual(sum(m == "POST" for m, _, _ in fake.requests), 1)
+            self.assertTrue(state_reads and all(method=="GET" for method in state_reads))
+            wrong_state_url=True
+            with self.assertRaisesRegex(MutationOutcomeUnknown,"recovery observation unknown"):
+                gateway.observe_generation_bound_claim(payload=payload,idempotency_key="claim")
             self.assertEqual(sum(m == "POST" for m, _, _ in fake.requests), 1)
