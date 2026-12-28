@@ -249,7 +249,8 @@ class InitialReviewTests(unittest.TestCase):
         gateway=_Gateway(_Store())
         args=dict(claim_key="consume-a:claim",acknowledge_key="consume-a:ack",
                   base_sha=HEAD,reject_replay=True,expected_previous_generation=0,
-                  initial_expected_candidate=candidate,initial_reobserve=lambda:candidate)
+                  initial_expected_candidate=candidate,initial_reobserve=lambda:candidate,
+                  before_claim_dispatch=lambda payload: None)
         with self.assertRaises(SelectionChanged):
             execute_selection(result,[candidate],gateway,**args)
         self.assertEqual(gateway.calls,[])
@@ -263,10 +264,80 @@ class InitialReviewTests(unittest.TestCase):
                 with self.assertRaises(SelectionChanged):
                     execute_selection(result,[live],gateway,**{**args,"initial_expected_candidate":expected,"initial_reobserve":callback})
             self.assertEqual(gateway.calls,[])
-            session=execute_selection(result,[candidate],gateway,**args)
-            self.assertIsNotNone(session.claim_id)
-            self.assertEqual(gateway.calls,["claim_generation_bound","acknowledge"])
-            self.assertEqual(get_state(gateway.store).claims[session.claim_id].base_sha,HEAD)
+            with self.assertRaises(SelectionChanged):
+                execute_selection(result,[candidate],gateway,**args)
+            self.assertEqual(gateway.calls,[])
+            with self.assertRaises(SelectionChanged):
+                execute_selection(result,[candidate],gateway,claim_key="consume-a:claim",acknowledge_key="consume-a:ack")
+            self.assertEqual(gateway.calls,[])
+
+    def test_initial_manual_adapter_retained_preflight_and_holds(self):
+        from execution_coordinator.bootstrap_pickup import _execute_initial_manual_selection, SelectionChanged
+        from execution_coordinator.github_state import IssueBodyRead
+        from execution_coordinator.query import get_state
+        from execution_coordinator.snapshot import render_issue_body
+        from tests.test_bootstrap_pickup import _Gateway, _Store
+        class Store(_Store):
+            timestamp = "2026-12-27T18:25:00Z"
+            def load_body_with_metadata(self):
+                return IssueBodyRead(self.body,self.timestamp)
+        for mode in ("gate","success","receipt","head","control","generation","future","missing",
+                     "retention_failure","stale_reader","replay"):
+            with self.subTest(mode=mode):
+                r,e,p=fixture();control_for(r,e,p)
+                candidate=discover_claim_candidates([CONTROL],r,now=NOW,consumer_attempt="consume-a").candidates[0]
+                result={"disposition":"CLAIM_AND_WORK","claim_required":True,"task_ref":candidate.task,
+                        "target_repository":REPO,"action":"IMPLEMENT","role":"implementer",
+                        "claim_candidate_fingerprint":candidate_fingerprint(candidate),"coordinator_worker_id":"claude:s1"}
+                request={"worker_system":"claude","worker_session_id":"s1","execution_attempt_id":"consume-a",
+                         "target_repository":REPO}
+                store=Store()
+                gateway=_Gateway(store)
+                captures=[];observations=[]
+                def source():
+                    reader=copy.deepcopy(r) if mode!="stale_reader" else r
+                    observations.append(reader)
+                    return reader.read_issue(CONTROL.repository,CONTROL.issue_number),reader
+                def capture(value):
+                    captures.append(value)
+                    if mode=="receipt": r.receipt["body"]+=" changed"
+                    if mode=="head": r.head="b"*40
+                    if mode=="control": r.documents[(CONTROL.repository,CONTROL.issue_number)]=verified_control(replace(
+                        r.documents[(CONTROL.repository,CONTROL.issue_number)],updated_at="2026-12-27T18:29:00Z"))
+                    if mode=="generation":
+                        state=get_state(store)
+                        store.body=render_issue_body(store.body,state.with_maps(generations={candidate.task+"|implementer":1}))
+                    if mode=="retention_failure": raise OSError("retention failed")
+                def classify(_request,evidence):
+                    self.assertTrue(evidence["agents_md_read"])
+                    return result
+                tools=SimpleNamespace(chat_worker_bootstrap=SimpleNamespace(classify=classify,validate_result=lambda _:None))
+                if mode=="future": store.timestamp="2026-12-27T18:31:00Z"
+                if mode=="missing": store.load_body_with_metadata=None
+                if mode=="replay":
+                    from execution_coordinator.agent import AgentSession
+                    existing=AgentSession(gateway,task=candidate.task,role=candidate.role,worker_id="claude:s1",
+                                          conflict_keys=candidate.conflict_keys,base_sha=HEAD,expected_previous_generation=0)
+                    existing.claim(idempotency_key="consume-a:claim");existing.acknowledge(idempotency_key="consume-a:ack")
+                    existing.release(idempotency_key="other:release")
+                    gateway.calls.clear()
+                with patch("execution_coordinator.bootstrap_pickup.INITIAL_REVIEW_EXECUTION_ACCEPTED",mode!="gate"):
+                    kwargs=dict(request=request,agents_md_read=True,source=CONTROL,fresh_source=source,state_reader=store,
+                                devflow_tools=tools,clock=lambda:NOW,capture_claim_attempt=capture)
+                    if mode=="success":
+                        session=_execute_initial_manual_selection(result,candidate,gateway,**kwargs)
+                        self.assertTrue(session.claim_id)
+                        self.assertEqual(gateway.calls,["claim_generation_bound","acknowledge"])
+                        self.assertEqual(len(captures),1)
+                        self.assertEqual(len(observations),3)
+                        row=captures[0]
+                        self.assertEqual(json.loads(row.source_binding_json)["initial_review_binding"]["review_ref"],REF)
+                        self.assertEqual(json.loads(row.payload_json)["expected_previous_generation"],0)
+                        self.assertEqual((row.claim_key,row.acknowledge_key),("consume-a:claim","consume-a:ack"))
+                    else:
+                        with self.assertRaises((SelectionChanged,RuntimeError,OSError,ValueError)):
+                            _execute_initial_manual_selection(result,candidate,gateway,**kwargs)
+                        self.assertEqual(gateway.calls,[])
 
     def test_exact_selection_bound_match_cannot_downgrade_to_unbound_live(self):
         from execution_coordinator.bootstrap_pickup import SelectionChanged

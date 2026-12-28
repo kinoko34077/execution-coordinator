@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import hashlib
 import json
 import os
 import platform
@@ -45,11 +46,13 @@ from .discovery import (
     _attach_control_trust_evidence,
     has_canonical_control_trust,
     _sections,
+    _parse_json_block,
     _strip_code_value,
 )
 from .exact_claim_recovery import (
     ExactClaimAttempt, exact_claim_keys, exact_source_binding, exact_source_matches, exact_task,
 )
+from .initial_review import canonical_hash
 from .managed_frontier import ManagedFrontierResult, enumerate_managed_frontier
 from .model import ExecutionState, Role
 from .portfolio_metadata import (
@@ -60,7 +63,7 @@ from .portfolio_metadata import (
     parse_portfolio_metadata,
     parse_repository_work_classes,
 )
-from .query import ClaimabilityReason, ClaimCandidate, StateReader, get_state, get_state_result
+from .query import ClaimabilityProjection, ClaimabilityReason, ClaimCandidate, StateReader, get_state, get_state_result, project_claimability
 from .portfolio_runtime import read_portfolio_runtime
 from .ranking import candidate_fingerprint, portable_rank_class_key
 
@@ -528,6 +531,32 @@ def execute_selection(
     initial_expected_candidate: ClaimCandidate | None = None,
     initial_reobserve: Callable[[], ClaimCandidate] | None = None,
 ) -> AgentSession:
+    """Ordinary/exact Claim path; initial manual admission is separate."""
+    if initial_expected_candidate is not None or initial_reobserve is not None:
+        raise SelectionChanged("initial review Claim HOLD: dedicated internal manual adapter required")
+    return _execute_selection(
+        result, live_candidates, gateway, claim_key=claim_key, acknowledge_key=acknowledge_key,
+        chat_source_comment_id=chat_source_comment_id, base_sha=base_sha, reject_replay=reject_replay,
+        expected_previous_generation=expected_previous_generation,
+        before_claim_dispatch=before_claim_dispatch,
+    )
+
+
+def _execute_selection(
+    result: dict[str, Any],
+    live_candidates: Iterable[ClaimCandidate],
+    gateway: MutationGateway,
+    *,
+    claim_key: str,
+    acknowledge_key: str,
+    chat_source_comment_id: int | None = None,
+    base_sha: str | None = None,
+    reject_replay: bool = False,
+    expected_previous_generation: int | None = None,
+    before_claim_dispatch: Callable[[dict[str, object]], None] | None = None,
+    initial_expected_candidate: ClaimCandidate | None = None,
+    initial_reobserve: Callable[[], ClaimCandidate] | None = None,
+) -> AgentSession:
     """Claim then acknowledge the classifier's selection.  One claim only.
 
     Raises ``SelectionChanged`` without mutating when the re-observed
@@ -569,7 +598,8 @@ def execute_selection(
                 or claim_key != f"{candidate.initial_consumer_attempt}:claim"
                 or acknowledge_key != f"{candidate.initial_consumer_attempt}:ack"
                 or base_sha != candidate.initial_head_sha
-                or base_sha is None or not callable(initial_reobserve)):
+                or base_sha is None or not callable(initial_reobserve)
+                or not callable(before_claim_dispatch)):
             raise SelectionChanged("initial review Claim HOLD: exact attempt/HEAD/preflight unavailable")
         # The original classification must survive a second independent GET-only
         # evidence cycle; the existing serialized mutation remains Claim authority.
@@ -592,6 +622,159 @@ def execute_selection(
     if reject_replay and acknowledged.replayed:
         raise SelectionChanged("acknowledge replay requires reconciliation; no new execution")
     return session
+
+
+@dataclass(frozen=True, slots=True)
+class InitialManualClaimAttempt:
+    """Immutable original input; not a receipt, retry token or execution fence."""
+
+    source_binding_json: str
+    payload_json: str
+    claim_key: str
+    acknowledge_key: str
+
+
+def _execute_initial_manual_selection(
+    result: dict[str, Any], candidate: ClaimCandidate, gateway: MutationGateway,
+    *,
+    request: dict[str, Any],
+    agents_md_read: bool,
+    source: DurableIssueSource,
+    fresh_source: Callable[[], tuple[IssueDocument, IssueReader]],
+    state_reader: StateReader,
+    devflow_tools: Any,
+    clock: Callable[[], datetime],
+    capture_claim_attempt: Callable[[InitialManualClaimAttempt], None],
+) -> AgentSession:
+    """Source-only internal manual adapter; no CLI/auto caller or activation.
+
+    A separately accepted host must supply live canonical Control verification,
+    a new uncached Issue reader per observation, authenticated runtime reader and
+    durable original-input retention. This adapter does not establish any of
+    those principals, retention durability, dispatch permission or fencing.
+    No expiry sweep or retry; ambiguous Claim/ACK requires reconciliation.
+    """
+    if not INITIAL_REVIEW_EXECUTION_ACCEPTED:
+        raise SelectionChanged("initial review Claim HOLD: execution authority not accepted")
+    if agents_md_read is not True or not callable(capture_claim_attempt) or not callable(fresh_source):
+        raise SelectionChanged("initial manual host evidence or retention unavailable")
+    # Do not let callbacks mutate the original selection/request.
+    result = json.loads(json.dumps(result))
+    request_json = json.dumps(request, sort_keys=True, separators=(",", ":"))
+    request = json.loads(request_json)
+    attempt = candidate.initial_consumer_attempt
+    head = candidate.initial_head_sha
+    worker = result.get("coordinator_worker_id")
+    repository = candidate.task.rsplit("#", 1)[0]
+    if (candidate.role is not Role.IMPLEMENTER
+            or not candidate.initial_review_binding_sha256
+            or type(attempt) is not str or not attempt
+            or type(head) is not str or re.fullmatch(r"[0-9a-f]{40}", head) is None
+            or type(worker) is not str or not worker.strip()
+            or request.get("execution_attempt_id") != attempt
+            or worker != f"{request.get('worker_system')}:{request.get('worker_session_id')}"
+            or request.get("target_repository") != repository
+            or result.get("target_repository") != repository
+            or result.get("task_ref") != candidate.task
+            or result.get("role") != "implementer"
+            or result.get("action") != "IMPLEMENT"
+            or result.get("disposition") != "CLAIM_AND_WORK"
+            or result.get("claim_required") is not True
+            or result.get("claim_candidate_fingerprint") != candidate_fingerprint(candidate)
+            or source.repository != DEVFLOW):
+        raise SelectionChanged("initial manual selection identity mismatch")
+    keys = (f"{attempt}:claim", f"{attempt}:ack")
+    readers: list[IssueReader] = []
+    previous_updated: datetime | None = None
+
+    def utc_clock() -> datetime:
+        present = clock()
+        if not isinstance(present, datetime) or present.utcoffset() != timedelta(0):
+            raise SelectionChanged("initial manual current UTC unavailable")
+        return present
+
+    def reobserve() -> tuple[str, int]:
+        nonlocal previous_updated
+        now = utc_clock()
+        control, reader = fresh_source()
+        if (any(reader is old for old in readers)
+                or (control.repository, control.number) != (source.repository, source.issue_number)
+                or not has_canonical_control_trust(control)):
+            raise SelectionChanged("initial manual fresh canonical Control/reader unavailable")
+        readers.append(reader)
+        # Only reuse this observation's verified Control; initial_review also
+        # independently re-GETs Control, receipt, owner, repository/HEAD and conflicts.
+        fresh_evidence, candidates = gather_evidence(
+            GatherInputs(target_repository=repository, worker_id=worker,
+                         control_documents=(control,), agents_md_read=agents_md_read,
+                         consumer_attempt=attempt),
+            issue_reader=ControlSnapshotReader((control,), reader),
+            state_reader=state_reader, now=now,
+        )
+        fresh_result = devflow_tools.chat_worker_bootstrap.classify(json.loads(request_json), fresh_evidence)
+        devflow_tools.chat_worker_bootstrap.validate_result(fresh_result)
+        fields = ("target_repository", "task_ref", "role", "disposition", "claim_required",
+                  "claim_candidate_fingerprint", "action", "coordinator_worker_id")
+        selected = [item for item in candidates if item.task == candidate.task and item.role is candidate.role]
+        if (not fresh_evidence.get("frontier", {}).get("complete")
+                or any(fresh_result.get(k) != result.get(k) for k in fields)
+                or selected != [candidate]):
+            raise SelectionChanged("initial manual fresh classification or binding changed")
+        projection = _parse_json_block(control.body)
+        binding = projection["candidates"][0]["initial_review_binding"]
+        if canonical_hash(binding) != candidate.initial_review_binding_sha256:
+            raise SelectionChanged("initial manual receipt binding changed")
+        captured_binding = json.dumps({
+            "control_ref": f"{source.repository}#{source.issue_number}",
+            "control_body_sha256": hashlib.sha256(control.body.encode()).hexdigest(),
+            "control_updated_at": control.updated_at,
+            "candidate_fingerprint": candidate_fingerprint(candidate),
+            "consumer_attempt": attempt,
+            "initial_review_binding_sha256": candidate.initial_review_binding_sha256,
+            "initial_review_binding": binding,
+        }, sort_keys=True, separators=(",", ":"))
+        persisted = get_state_result(state_reader, require_persisted_snapshot=True)
+        updated = datetime.fromisoformat(persisted.source_updated_at.replace("Z", "+00:00"))
+        end = utc_clock()
+        expiry = datetime.fromisoformat(binding["fresh_until"].replace("Z", "+00:00"))
+        if (end < now or updated > end or expiry <= end
+                or (previous_updated is not None and updated < previous_updated)):
+            raise SelectionChanged("initial manual source timestamp or expiry invalid")
+        previous_updated = updated
+        generation = persisted.state.generations.get(f"{candidate.task}|{candidate.role.value}", 0)
+        if (type(generation) is not int or generation < 0
+                or keys[0] in persisted.state.idempotency or keys[1] in persisted.state.idempotency
+                or project_claimability((candidate,), persisted.state, now=end, worker_id=worker)
+                != (ClaimabilityProjection(candidate, ClaimabilityReason.CLAIMABLE),)):
+            raise SelectionChanged("initial manual persisted generation or claimability changed")
+        return captured_binding, generation
+
+    source_binding, generation = reobserve()
+
+    def reobserve_same() -> ClaimCandidate:
+        if reobserve() != (source_binding, generation):
+            raise SelectionChanged("initial manual binding/generation changed")
+        return candidate
+
+    def capture(payload: dict[str, object]) -> None:
+        expected = {"task": candidate.task, "role": "implementer", "worker_id": worker,
+                    "conflict_keys": list(candidate.conflict_keys), "base_sha": head,
+                    "branch": None, "expected_previous_generation": generation}
+        if payload != expected:
+            raise SelectionChanged("initial manual original payload differs")
+        capture_claim_attempt(InitialManualClaimAttempt(
+            source_binding, json.dumps(payload, sort_keys=True, separators=(",", ":")), *keys,
+        ))
+        # Durable retention may block; re-read all canonical evidence and
+        # persisted generation immediately before the existing serialized Claim.
+        reobserve_same()
+
+    return _execute_selection(
+        result, (candidate,), gateway, claim_key=keys[0], acknowledge_key=keys[1],
+        base_sha=head, reject_replay=True, expected_previous_generation=generation,
+        before_claim_dispatch=capture, initial_expected_candidate=candidate,
+        initial_reobserve=reobserve_same,
+    )
 
 
 def execute_exact_selection(
@@ -972,39 +1155,13 @@ def run_pickup(
                          and candidate.role.value == result.get("role")), None)
         initial = selected if selected and selected.initial_review_binding_sha256 is not None else None
 
-        if initial is not None and not INITIAL_REVIEW_EXECUTION_ACCEPTED:
-            raise SelectionChanged("initial review Claim HOLD: execution authority not accepted")
-
-        def reobserve_initial() -> ClaimCandidate:
-            observed_at = datetime.now(timezone.utc)
-            fresh_evidence, fresh_candidates = gather_evidence(
-                GatherInputs(target_repository=target_repository, worker_id=worker_id,
-                             control_documents=control_documents, agents_md_read=agents_md_read,
-                             published=published, consumer_attempt=attempt),
-                issue_reader=issue_reader, state_reader=state_reader, now=observed_at,
-            )
-            fresh_result = devflow_tools.chat_worker_bootstrap.classify(request, fresh_evidence)
-            devflow_tools.chat_worker_bootstrap.validate_result(fresh_result)
-            required = ("task_ref", "role", "disposition", "claim_required", "claim_candidate_fingerprint", "action")
-            if (not fresh_evidence.get("frontier", {}).get("complete")
-                    or any(fresh_result.get(k) != result.get(k) for k in required)):
-                raise SelectionChanged("initial review classification changed")
-            matches = [candidate for candidate in fresh_candidates
-                       if candidate.task == result["task_ref"] and candidate.role.value == result["role"]]
-            if len(matches) != 1:
-                raise SelectionChanged("initial review fresh frontier missing")
-            return matches[0]
+        if initial is not None:
+            raise SelectionChanged("initial review Claim HOLD: ordinary pickup not admitted")
 
         session = execute_selection(
-            result,
-            candidates,
-            gateway_factory(),
-            claim_key=f"{attempt}:claim",
-            acknowledge_key=f"{attempt}:ack",
+            result, candidates, gateway_factory(),
+            claim_key=f"{attempt}:claim", acknowledge_key=f"{attempt}:ack",
             chat_source_comment_id=chat_source_comment_id,
-            base_sha=initial.initial_head_sha if initial else None,
-            initial_expected_candidate=initial,
-            initial_reobserve=reobserve_initial if initial else None,
         )
         outcome["claim_id"] = session.claim_id
         outcome["session"] = session
