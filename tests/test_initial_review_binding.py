@@ -166,6 +166,76 @@ class InitialReviewTests(unittest.TestCase):
                 self.assertEqual(result.candidates,())
                 self.assertTrue(result.failures)
 
+    def test_initial_receipt_and_live_source_checks_fail_at_their_own_boundary(self):
+        # Recompute the receipt digest for intentional semantic changes so a
+        # negative case cannot pass merely due to an unrelated hash mismatch.
+        marker = "<!-- devflow-initial-supply-review:v1 -->\n"
+        def update_receipt(reader, envelope, **changes):
+            receipt = json.loads(reader.receipt["body"][len(marker):])
+            receipt.update(changes)
+            reader.receipt["body"] = marker + json.dumps(receipt)
+            envelope["initial_review_binding"]["review_body_sha256"] = _digest(reader.receipt["body"])
+
+        for case, reason in (
+            ("receipt_actor", "receipt identity or edit"),
+            ("control_second_read", "Control changed"),
+            ("wrong_branch", "repository/HEAD changed"),
+            ("conflict_scope", "conflict scope mismatch"),
+            ("receipt_window", "receipt freshness"),
+            ("legacy_on_machine", "legacy fallback forbidden for machine TASK"),
+            ("legacy_self_approval", "legacy provenance unavailable"),
+            ("dependency_changed", "dependency source changed"),
+        ):
+            with self.subTest(case=case):
+                r,e,p=fixture()
+                if case == "receipt_actor":
+                    r.receipt["user"] = {"id": 5, "login": "kinoko34077"}
+                elif case == "wrong_branch":
+                    r.repo["default_branch"] = "other"
+                elif case == "conflict_scope":
+                    update_receipt(r,e,conflict_keys=["repo:kinoko34077/other"])
+                elif case == "receipt_window":
+                    r.receipt["created_at"] = r.receipt["updated_at"] = "2026-12-27T18:06:00Z"
+                elif case == "legacy_on_machine":
+                    update_receipt(r,e,admission_basis="LEGACY_REVIEWED")
+                elif case == "legacy_self_approval":
+                    task=replace(r.documents[(REPO,7)],body="bounded legacy task")
+                    r.documents[(REPO,7)] = task
+                    digest=_digest(task.body)
+                    binding=e["initial_review_binding"]
+                    e["task_body_sha256"]=p["task_body_sha256"]=binding["owner_body_sha256"]=digest
+                    admission={k:v for k,v in e.items() if k!="initial_review_binding"}
+                    binding["admission_sha256"]=canonical_hash(admission)
+                    binding["publication_id"]=canonical_hash({"repository":REPO,
+                        "control_ref":"kinoko34077/devflow#107","admission":admission,
+                        "work_class":"implementation","required_capabilities":["python"],
+                        "required_environment":["linux"]})
+                    p["initial_publication_id"]=binding["publication_id"]
+                    binding["portfolio_sha256"]=canonical_hash(p)
+                    update_receipt(r,e,owner_body_sha256=digest,admission_basis="LEGACY_REVIEWED",
+                                   owner_approval_ref=REF,owner_approval_body_sha256="sha256:"+"a"*64)
+                elif case == "dependency_changed":
+                    dep = replace(_doc(REPO,8,"approved dependency",state="closed"),
+                                  author_id=OWNER["id"],author_login=OWNER["login"])
+                    r.documents[(REPO,8)] = dep
+                    receipt = json.loads(r.receipt["body"][len(marker):])
+                    evidence = copy.deepcopy(receipt["source_evidence"])
+                    evidence["dependencies"] = [{"repository":REPO,"number":8,
+                        "body_sha256":_digest(dep.body),"state":"closed"}]
+                    update_receipt(r,e,source_evidence=evidence)
+                    control_for(r,e,p)
+                    accepted=discover_claim_candidates([CONTROL],r,now=NOW,consumer_attempt="consume-a")
+                    self.assertEqual((), accepted.failures)
+                    self.assertEqual(1,len(accepted.candidates))
+                    r.documents[(REPO,8)] = replace(dep,state="open")
+                control=control_for(r,e,p)
+                if case == "control_second_read":
+                    r.read_initial_control = lambda *_: replace(control,updated_at="2026-12-27T18:02:00Z")
+                result=discover_claim_candidates([CONTROL],r,now=NOW,consumer_attempt="consume-a")
+                self.assertEqual((),result.candidates)
+                self.assertEqual(1,len(result.failures))
+                self.assertIn(reason,result.failures[0].reason)
+
     def test_actual_entry_hold_and_mock_only_generation_bound_claim(self):
         from unittest.mock import patch
         from execution_coordinator.bootstrap_pickup import execute_selection, SelectionChanged

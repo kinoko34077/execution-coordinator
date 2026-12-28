@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+from dataclasses import replace
 from datetime import timedelta
 
 from execution_coordinator.auto_launch import (
@@ -45,6 +46,23 @@ class AutoLaunchTests(unittest.TestCase):
         self.assertEqual(["claim"], [call[0] for call in gateway.calls])
         self.assertEqual(context.claim_id, request.authority.claim_id)
         self.assertEqual(context.generation, request.authority.generation)
+
+    def test_initial_review_candidate_is_rejected_before_auto_claim(self) -> None:
+        match = _match()
+        bound = replace(
+            match.candidate,
+            initial_review_binding_sha256="sha256:" + "a" * 64,
+            initial_consumer_attempt="consume-a",
+            initial_head_sha="b" * 40,
+        )
+        gateway = _Gateway(now=NOW)
+        with self.assertRaisesRegex(ValueError, "initial review is not admitted"):
+            claim_for_auto_launch(
+                replace(match, candidate=bound), gateway, _bootstrap(),
+                request_id="req-bound", keys=_keys(), now=NOW,
+            )
+        self.assertEqual([], gateway.calls)
+        self.assertEqual({}, parse_issue_body(gateway.store.body).claims)
 
     def test_accepted_launch_acknowledges_only_after_provider_context(self) -> None:
         gateway = _Gateway(now=NOW)
