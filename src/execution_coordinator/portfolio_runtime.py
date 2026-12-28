@@ -66,6 +66,7 @@ def read_portfolio_runtime(
     state_reader: StateReader,
     worker_id: str,
     now: datetime,
+    consumer_attempt: str | None = None,
 ) -> PortfolioRuntimeRead:
     """Compose one read-only managed portfolio snapshot for controller use."""
 
@@ -112,6 +113,7 @@ def read_portfolio_runtime(
         state_reader=state_reader,
         now=now,
         worker_id=worker_id,
+        consumer_attempt=consumer_attempt,
     )
     if frontier.read is None:
         return PortfolioRuntimeRead(

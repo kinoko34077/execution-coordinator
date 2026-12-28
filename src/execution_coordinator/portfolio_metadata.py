@@ -53,7 +53,7 @@ _ENTRY_REQUIRED_FIELDS = frozenset(
         "fresh_until",
     }
 )
-_ENTRY_FIELDS = _ENTRY_REQUIRED_FIELDS | {"work_class", "different_reviewer_requirement"}
+_ENTRY_FIELDS = _ENTRY_REQUIRED_FIELDS | {"work_class", "different_reviewer_requirement", "initial_publication_id"}
 
 
 class PortfolioMetadataError(ValueError):
@@ -288,6 +288,12 @@ def parse_portfolio_metadata(
         candidate = candidate_by_key.get(key)
         if candidate is None or key not in relevant:
             raise PortfolioMetadataError("portfolio metadata references an unknown ordinary v1 candidate")
+        initial_origin = "initial_publication_id" in entry
+        if initial_origin != (candidate.initial_review_binding_sha256 is not None):
+            raise PortfolioMetadataError("initial publication pairing incomplete")
+        if initial_origin and (not isinstance(entry["initial_publication_id"], str)
+                               or _DIGEST.fullmatch(entry["initial_publication_id"]) is None):
+            raise PortfolioMetadataError("initial publication id malformed")
         digest = entry["task_body_sha256"]
         if digest != relevant[key]:
             raise PortfolioMetadataError("portfolio metadata task_body_sha256 does not match the v1 candidate")

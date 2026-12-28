@@ -96,6 +96,8 @@ def claim_for_auto_launch(
         raise ValueError("candidate evidence is stale or from the future")
 
     candidate = match.candidate
+    if candidate.initial_review_binding_sha256 is not None:
+        raise ValueError("initial review is not admitted to auto launch")
     session = AgentSession(
         gateway,
         task=candidate.task,

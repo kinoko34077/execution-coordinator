@@ -53,6 +53,9 @@ class ClaimCandidate:
     requires_user_confirmation: bool = False
     review_pr_number: int | None = None
     review_pr_head_sha: str | None = None
+    initial_review_binding_sha256: str | None = None
+    initial_consumer_attempt: str | None = None
+    initial_head_sha: str | None = None
 
     def __post_init__(self) -> None:
         has_number = self.review_pr_number is not None
