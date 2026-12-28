@@ -136,11 +136,23 @@ class DeepSeekAdmissionTests(unittest.TestCase):
         self.assertEqual(gw.admission(via_connector,gw.BOT),("status",""))
 
     def test_reject_untrusted_and_invalid_scope(self):
-        for text in ("bad", "/deepseek status extra","/deepseek ask","/deepseek review other/repo#1","/deepseek review kinoko34077/devflow#0","/deepseek ask abc\nmalicious"):
+        for text in ("bad", "/deepseek status extra","/deepseek ask","/deepseek review other/repo#1","/deepseek review kinoko34077/devflow#0","/deepseek ask abc\n/deepseek status"):
             with self.subTest(text=text):
                 self.assertIsNone(gw.admission(event(text), "kinoko34077"))
         self.assertIsNone(gw.admission(event(actor="attacker"), "attacker"))
         self.assertIsNone(gw.admission(event(actor="kinoko34077"), "attacker"))
+
+    def test_multiline_ask_and_existing_bounds(self):
+        for prompt in ("one\n\ntwo", "分析\r\n確認🙂", "x\n" + "界" * (gw.MAX_INPUT - 2)):
+            with self.subTest(length=len(prompt)):
+                self.assertEqual(gw.admission(event("/deepseek ask " + prompt), gw.OWNER), ("ask", prompt))
+        for command in ("/deepseek ask x\n" + "界" * (gw.MAX_INPUT - 1),
+                        "/deepseek ask x\n  /deepseek cancel 123",
+                        "/deepseek ask \n/deepseek review kinoko34077/devflow#12",
+                        "/deepseek review kinoko34077/devflow#12\nextra",
+                        "/deepseek review \nkinoko34077/devflow#12",
+                        "/deepseek status\nextra"):
+            self.assertIsNone(gw.admission(event(command), gw.OWNER))
 
     def test_no_key_status_reports_no_api_call(self):
         from kinotch_time_policy.deepseek_pricing import DeepSeekPricingDecision

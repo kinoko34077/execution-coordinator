@@ -17,6 +17,7 @@ BOT = "chatgpt-codex-connector[bot]"
 ISSUE_NUMBER = 162
 COMMENTS_URL = f"{HUB}/repos/{OWNER}/execution-coordinator/issues/{ISSUE_NUMBER}/comments"
 COMMAND = re.compile(r"^/deepseek (status|ask|review)(?: ([^\r\n]*))?$")
+MULTILINE_ASK = re.compile(r"^/deepseek (ask) (.*)$", re.DOTALL)
 PR_REF = re.compile(r"^(kinoko34077/[A-Za-z0-9_.-]+)#([1-9][0-9]{0,7})$")
 MAX_INPUT = 5000
 MAX_OUTPUT = 10500
@@ -126,17 +127,27 @@ def admission(event: dict, actor: str) -> tuple[str, str] | None:
         return None
     if actor not in {sender.get("login"), author.get("login")}:
         return None
-    body = comment.get("body")
+    return parse_command(comment.get("body"))
+
+
+def parse_command(body: object) -> tuple[str, str] | None:
+    """One exact command; only ask may carry a multiline data payload."""
     if not isinstance(body, str) or len(body) > MAX_INPUT + 100:
         return None
-    match = COMMAND.fullmatch(body.strip())
+    match = COMMAND.fullmatch(body.strip()) or MULTILINE_ASK.fullmatch(body.strip())
     if not match:
         return None
     mode, arg = match.group(1), (match.group(2) or "").strip()
     if mode == "status" and arg:
         return None
-    if mode == "ask" and (not arg or len(arg) > MAX_INPUT):
-        return None
+    if mode == "ask":
+        if not arg or len(arg) > MAX_INPUT:
+            return None
+        # Reject a second standalone command, including a cancellation.
+        # Inline mentions of commands remain ordinary prompt content.
+        if any(re.match(r"^\s*/deepseek(?:\s|$)", line)
+               for line in (match.group(2) or "").splitlines()[1:]):
+            return None
     if mode == "review" and not PR_REF.fullmatch(arg):
         return None
     return mode, arg

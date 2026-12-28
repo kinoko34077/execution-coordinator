@@ -359,5 +359,21 @@ class QueueAdmissionTests(unittest.TestCase):
         self.assertFalse(q.fresh_request(row))
 
 
+class DeepSeekSharedCommandParserTests(unittest.TestCase):
+    def test_multiline_queue_parser_agrees_and_no_implicit_queue(self):
+        prompt = "調査\n\n根拠🙂"
+        row = origin(body="/deepseek ask " + prompt)
+        self.assertEqual(q.parsed(row), ("ask", prompt))
+        self.assertEqual(q.state([row], row["id"]), ("new", None))
+        with patch.object(q.gw, "offpeak_allowed") as time_gate, patch.object(q, "run_one") as run_one:
+            self.assertIsNone(q.scheduled_once("fake", "fake", [row]))
+            time_gate.assert_not_called()
+            run_one.assert_not_called()
+        self.assertIsNone(q.parsed(origin(body="/deepseek ask x\n/deepseek cancel 123")))
+        self.assertIsNone(q.parsed(origin(body="/deepseek review kinoko34077/devflow#1\nextra")))
+        self.assertIsNone(q.parsed(origin(body="/deepseek status")))
+        self.assertIsNone(q.parsed(origin(body="/deepseek ask x\n" + "界" * (q.gw.MAX_INPUT - 1))))
+
+
 if __name__ == "__main__":
     unittest.main()

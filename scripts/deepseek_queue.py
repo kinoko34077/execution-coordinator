@@ -25,18 +25,8 @@ def parsed(row: dict) -> tuple[str, str] | None:
     user = row.get("user") or {}
     if user.get("login") != gw.OWNER or user.get("id") != 79015263:
         return None
-    body = row.get("body")
-    if not isinstance(body, str) or len(body) > gw.MAX_INPUT + 100:
-        return None
-    m = gw.COMMAND.fullmatch(body.strip())
-    if not m:
-        return None
-    mode, arg = m.group(1), (m.group(2) or "").strip()
-    if mode == "ask" and 0 < len(arg) <= gw.MAX_INPUT:
-        return (mode, arg)
-    if mode == "review" and gw.PR_REF.fullmatch(arg):
-        return (mode, arg)
-    return None
+    command = gw.parse_command(row.get("body"))
+    return command if command and command[0] in ("ask", "review") else None
 
 
 def fresh_request(row: dict, now: datetime | None = None) -> bool:
