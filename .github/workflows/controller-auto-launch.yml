@@ -40,7 +40,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: kinoko34077/devflow
-          ref: 9e719159dedcde22b94067b79883c6283edbb21e
+          ref: e11c977d099235f777d655c6c7d64e8515c459fe
           path: devflow
           persist-credentials: false
 
