@@ -165,6 +165,43 @@ class DeepSeekAdmissionTests(unittest.TestCase):
         self.assertIsNone(gw.admission(event(actor="attacker"), "attacker"))
         self.assertIsNone(gw.admission(event(actor="kinoko34077"), "attacker"))
 
+    def test_multiline_cutover_is_only_for_new_syntax(self):
+        cutoff = "2026-12-28T14:00:00Z"
+        old = "2026-12-28T13:59:59Z"
+        new = "2026-12-28T14:00:01Z"
+        text = "/deepseek ask x\ny"
+        for setting in ("", "not-a-time", "2026-02-30T14:00:00Z", cutoff):
+            with self.subTest(setting=setting), patch.dict(os.environ, {"DEEPSEEK_MULTILINE_ASK_AFTER": setting}):
+                for stamp in (None, "", old, cutoff, "2026-12-28T14:00:01+00:00", "2026-12-32T14:00:01Z"):
+                    self.assertIsNone(gw.parse_command(text, stamp))
+                self.assertEqual(gw.parse_command(text, new), ("ask", "x\ny") if setting == cutoff else None)
+                for body, value in (("  /deepseek status \n", ("status", "")),
+                                    ("/deepseek review kinoko34077/devflow#1", ("review", "kinoko34077/devflow#1")),
+                                    ("/deepseek ask /deepseek status", ("ask", "/deepseek status")),
+                                    ("/deepseek ask x\u2028/deepseek status", ("ask", "x\u2028/deepseek status"))):
+                    self.assertEqual(gw.parse_command(body, old), value)
+
+    def test_multiline_payload_and_no_expansion_of_existing_caps(self):
+        cutoff, new = "2026-12-28T14:00:00Z", "2026-12-28T14:00:01Z"
+        with patch.dict(os.environ, {"DEEPSEEK_MULTILINE_ASK_AFTER": cutoff}):
+            for prompt in ("one\n\ntwo", "分析\r\n確認🙂", "x\ry",
+                           "x\ny\u2028z", "/deepseek status\nliteral text",
+                           " \nfirst nonempty payload", "x\n" + "界" * (gw.MAX_INPUT - 2)):
+                with self.subTest(prompt_length=len(prompt)):
+                    self.assertEqual(gw.parse_command("/deepseek ask " + prompt, new), ("ask", prompt.strip()))
+            for body in ("/deepseek ask\nno ASCII space", "/deepseek ask \n ",
+                         "/deepseek ask x\n" + "界" * (gw.MAX_INPUT - 1),
+                         "/deepseek ask x\n/deepseek status",
+                         "/deepseek ask x\r  /deepseek cancel 123",
+                         "/deepseek ask x\ny\u2028/deepseek status",
+                         "/deepseek ask \n/deepseek review kinoko34077/devflow#1",
+                         "/deepseek status\nextra", "/deepseek review \nkinoko34077/devflow#1"):
+                self.assertIsNone(gw.parse_command(body, new))
+            body = "/deepseek ask x\ny"
+            padded = body + " " * (gw.MAX_INPUT + 100 - len(body))
+            self.assertEqual(gw.parse_command(padded, new), ("ask", "x\ny"))
+            self.assertIsNone(gw.parse_command(padded + " ", new))
+
     def test_no_key_status_reports_no_api_call(self):
         from kinotch_time_policy.deepseek_pricing import DeepSeekPricingDecision
         decision = DeepSeekPricingDecision(False, "deepseek_peak_pricing_blocked",
