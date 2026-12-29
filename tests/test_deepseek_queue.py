@@ -29,6 +29,65 @@ def webhook(row, actor="kinoko34077"):
 
 
 class QueueAdmissionTests(unittest.TestCase):
+    def test_new_multiline_eligibility_prevents_delayed_replay(self):
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        stamp = lambda dt: dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        cutoff = now - timedelta(minutes=10)
+        body = "/deepseek ask 調査\n根拠🙂"
+        old = {**origin(body=body), "created_at": stamp(cutoff - timedelta(seconds=1))}
+        equal = {**origin(body=body), "created_at": stamp(cutoff)}
+        new = {**origin(source=102, body=body), "created_at": stamp(cutoff + timedelta(seconds=1))}
+        # All would be fresh, owner-authenticated under the proposed broad parser.
+        self.assertTrue(all(q.fresh_request(row, now) for row in (old, equal, new)))
+        with patch.dict(os.environ, {"DEEPSEEK_MULTILINE_ASK_AFTER": stamp(cutoff), "DEEPSEEK_ENABLED": "true"}), \
+             patch.object(q, "records") as read, patch.object(q.gw, "offpeak_allowed") as offpeak, \
+             patch.object(q.gw, "deepseek_complete") as model:
+            for row in (old, equal):
+                self.assertIsNone(q.gw.admission(webhook(row), q.gw.OWNER))
+                self.assertIsNone(q.parsed(row))
+                self.assertIsNone(q.issue_event(webhook(row), q.gw.OWNER, "fixture", "key"))
+                # A stale matching receipt (or forged marker) must not resurrect it.
+                self.assertIsNone(q.scheduled_once("fixture", "key", [row, queued(row)]))
+            # Even with an eligible new ask, schedule alone cannot start a new origin.
+            self.assertEqual(q.parsed(new), ("ask", "調査\n根拠🙂"))
+            self.assertIsNone(q.scheduled_once("fixture", "key", [new]))
+            read.assert_not_called()
+            offpeak.assert_not_called()
+            model.assert_not_called()
+
+    def test_new_multiline_event_queue_and_drain_exactly_once(self):
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        stamp = lambda dt: dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        row = {**origin(body="/deepseek ask 調査\r\n確認"), "created_at": stamp(now - timedelta(minutes=1))}
+        cutoff = stamp(now - timedelta(minutes=2))
+        with patch.dict(os.environ, {"DEEPSEEK_MULTILINE_ASK_AFTER": cutoff, "DEEPSEEK_ENABLED": "true"}), \
+             patch.object(q, "records", return_value=[row]), \
+             patch.object(q.gw, "offpeak_allowed", return_value=False), \
+             patch.object(q.gw, "deepseek_complete") as model:
+            receipt = q.issue_event(webhook(row), q.gw.OWNER, "fixture", "key")
+            self.assertTrue(receipt.startswith("<!-- dsq:v1 id=101 sha="))
+            model.assert_not_called()
+        with patch.dict(os.environ, {"DEEPSEEK_MULTILINE_ASK_AFTER": cutoff, "DEEPSEEK_ENABLED": "true"}), \
+             patch.object(q.gw, "offpeak_allowed", return_value=True), \
+             patch.object(q.gw, "admission_budget"), patch.object(q.gw, "publish") as publisher, \
+             patch.object(q.gw, "deepseek_complete", return_value=("mock reply", {})) as model:
+            rows = [row, bot(receipt)]
+            # Normalized body includes exact inner CR/LF, not rewritten text.
+            reply = q.scheduled_once("fixture", "key", rows)
+            model.assert_called_once_with("調査\r\n確認", "key", review=False)
+            publisher.assert_called_once()
+            self.assertTrue(reply.startswith("<!-- dsd:v1 id=101 -->"))
+            self.assertIsNone(q.scheduled_once("fixture", "key", rows + [bot(reply, source=801)]))
+            model.assert_called_once()
+
+    def test_legacy_queue_reservation_survives_unset_and_invalid_cutover(self):
+        row = origin(body="/deepseek ask hello")
+        for setting in ("", "invalid"):
+            with patch.dict(os.environ, {"DEEPSEEK_MULTILINE_ASK_AFTER": setting, "DEEPSEEK_ENABLED": "true"}), \
+                 patch.object(q.gw, "offpeak_allowed", return_value=True), patch.object(q, "run_one") as run_one:
+                q.scheduled_once("fixture", "key", [row, queued(row)])
+                run_one.assert_called_once()
+
     def test_queue_on_peak(self):
         row = origin()
         with patch.object(q.gw, "offpeak_allowed", return_value=False), patch.object(q, "records", return_value=[row]):

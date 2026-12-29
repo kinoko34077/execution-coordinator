@@ -17,6 +17,7 @@ BOT = "chatgpt-codex-connector[bot]"
 ISSUE_NUMBER = 162
 COMMENTS_URL = f"{HUB}/repos/{OWNER}/execution-coordinator/issues/{ISSUE_NUMBER}/comments"
 COMMAND = re.compile(r"^/deepseek (status|ask|review)(?: ([^\r\n]*))?$")
+MULTILINE_ASK = re.compile(r"^/deepseek (ask) (.*)$", re.DOTALL)
 PR_REF = re.compile(r"^(kinoko34077/[A-Za-z0-9_.-]+)#([1-9][0-9]{0,7})$")
 MAX_INPUT = 5000
 # GitHub comments allow 65,536 characters. Keep space for the fixed receipt,
@@ -147,12 +148,38 @@ def admission(event: dict, actor: str) -> tuple[str, str] | None:
         return None
     if actor not in {sender.get("login"), author.get("login")}:
         return None
-    body = comment.get("body")
+    return parse_command(comment.get("body"), comment.get("created_at"))
+
+
+def _multiline_after_cutover(created_at: object) -> bool:
+    """Only new syntax requires a separately adopted, forward-only UTC epoch."""
+    cutoff = os.environ.get("DEEPSEEK_MULTILINE_ASK_AFTER", "")
+    # GitHub issue comments have second-precision UTC timestamps. Equality is
+    # refused too: creation and activation within the same second are ambiguous.
+    pattern = r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z"
+    if not isinstance(created_at, str) or not re.fullmatch(pattern, created_at) or not re.fullmatch(pattern, cutoff):
+        return False
+    try:
+        return datetime.fromisoformat(created_at.replace("Z", "+00:00")) > datetime.fromisoformat(cutoff.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+
+
+def parse_command(body: object, created_at: object = None) -> tuple[str, str] | None:
+    """Preserve all previously valid command syntax; gate newly valid multi-line asks."""
     if not isinstance(body, str) or len(body) > MAX_INPUT + 100:
         return None
-    match = COMMAND.fullmatch(body.strip())
-    if not match:
-        return None
+    normalized = body.strip()
+    match = COMMAND.fullmatch(normalized)
+    if match is None:
+        match = MULTILINE_ASK.fullmatch(normalized)
+        if match is None or not _multiline_after_cutover(created_at):
+            return None
+        # The first payload line follows the sole command prefix, and may
+        # quote commands as before. Reject standalone commands on later lines.
+        if any(re.match(r"^\s*/deepseek(?:\s|$)", line)
+               for line in (match.group(2) or "").splitlines()[1:]):
+            return None
     mode, arg = match.group(1), (match.group(2) or "").strip()
     if mode == "status" and arg:
         return None
