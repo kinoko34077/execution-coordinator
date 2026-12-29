@@ -1,5 +1,7 @@
 """Mock-only regression tests for the DeepSeek deferred queue."""
+import json
 import os
+import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
@@ -26,6 +28,118 @@ def webhook(row, actor="kinoko34077"):
         "sender": {"login": actor},
         "comment": row,
     }
+
+
+class TargetedWakeTests(unittest.TestCase):
+    def event(self):
+        return {"ref": "main", "sender": {"login": "kinoko34077", "id": 79015263},
+                "repository": {"full_name": "kinoko34077/execution-coordinator",
+                               "private": False, "default_branch": "main",
+                               "owner": {"id": 79015263}},
+                "inputs": {"source_comment_id": "101"}}
+
+    def env(self):
+        return dict(actor="kinoko34077", actor_id="79015263",
+                    triggering_actor="kinoko34077", ref="refs/heads/main", run_attempt="1")
+
+    def test_exact_manual_event_only(self):
+        self.assertEqual(q.dispatch_source(self.event(), **self.env()), 101)
+        for k, v in (("actor", "bot"), ("actor_id", "99"), ("triggering_actor", "other"),
+                     ("ref", "refs/heads/other"), ("run_attempt", "2")):
+            self.assertIsNone(q.dispatch_source(self.event(), **{**self.env(), k: v}))
+        for k, v in (("sender", {"login": "kinoko34077", "id": 99}),
+                     ("ref", "other"), ("inputs", {"source_comment_id": "101", "prompt": "x"}),
+                     ("inputs", {"source_comment_id": 101}), ("inputs", {"source_comment_id": "0"}),
+                     ("repository", {**self.event()["repository"], "private": True}),
+                     ("repository", {**self.event()["repository"], "full_name": "other/repo"})):
+            self.assertIsNone(q.dispatch_source({**self.event(), k: v}, **self.env()))
+
+    def test_main_dispatch_exact_existing_source_or_no_read(self):
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8") as event:
+            json.dump(self.event(), event); event.flush()
+            env = {"GITHUB_TOKEN": "fixture", "DEEPSEEK_API_KEY": "fixture",
+                   "DEEPSEEK_ENABLED": "true", "GITHUB_EVENT_NAME": "workflow_dispatch",
+                   "GITHUB_EVENT_PATH": event.name, "GITHUB_ACTOR": "kinoko34077",
+                   "GITHUB_ACTOR_ID": "79015263", "GITHUB_TRIGGERING_ACTOR": "kinoko34077",
+                   "GITHUB_REF": "refs/heads/main", "GITHUB_RUN_ATTEMPT": "1"}
+            with patch.dict(os.environ, env), patch.object(q, "records", return_value=[]) as read, \
+                 patch.object(q, "scheduled_once", return_value=None) as wake, \
+                 patch.object(q.gw, "publish") as publish, patch.object(q.gw, "deepseek_complete") as model:
+                self.assertEqual(q.main(), 0)
+                read.assert_called_once_with("fixture")
+                wake.assert_called_once_with("fixture", "fixture", [], expected_source=101)
+                with patch.dict(os.environ, {"GITHUB_RUN_ATTEMPT": "2"}):
+                    self.assertEqual(q.main(), 0)
+                read.assert_called_once(); wake.assert_called_once()
+                publish.assert_not_called(); model.assert_not_called()
+
+    def test_targeted_wake_never_consumes_other_origin(self):
+        row, other = origin(), origin(102)
+        with patch.dict(os.environ, {"DEEPSEEK_ENABLED": "true"}), \
+             patch.object(q.gw, "offpeak_allowed", return_value=True), \
+             patch.object(q, "run_one", return_value="reply") as run:
+            self.assertIsNone(q.scheduled_once("t", "k", [row], expected_source=101))
+            self.assertIsNone(q.scheduled_once("t", "k", [other, queued(other)], expected_source=101))
+            self.assertIsNone(q.scheduled_once("t", "k", [row, queued(row), other, queued(other)], expected_source=102))
+            run.assert_not_called()
+            self.assertEqual(q.scheduled_once("t", "k", [row, queued(row), other, queued(other)], expected_source=101), "reply")
+            run.assert_called_once()
+
+    def test_targeted_cancelled_started_finished_expired_never_fallback(self):
+        row, other = origin(), origin(102)
+        stale = {**row, "created_at": (datetime.now(timezone.utc)-q.MAX_QUEUED_AGE-timedelta(seconds=1)).isoformat()}
+        with patch.dict(os.environ, {"DEEPSEEK_ENABLED": "true"}), \
+             patch.object(q.gw, "offpeak_allowed", return_value=True), patch.object(q, "run_one") as run:
+            for receipt in ("<!-- dsc:v1 id=101 -->", "### DeepSeek実行受付\n\nGitHub comment #101", "<!-- dsd:v1 id=101 -->"):
+                rows = [row, queued(row), bot(receipt), other, queued(other)]
+                self.assertIsNone(q.scheduled_once("t", "k", rows, expected_source=101))
+            self.assertIsNone(q.scheduled_once("t", "k", [stale, queued(stale), other, queued(other)], expected_source=101))
+            run.assert_not_called()
+
+    def test_targeted_wake_holds_current_owner_raw_cancel_before_receipt(self):
+        row, other = origin(), origin(102)
+        pending = [row, queued(row), other, queued(other)]
+        cancel = origin(202, "/deepseek cancel 101")
+        with patch.dict(os.environ, {"DEEPSEEK_ENABLED": "true"}), \
+             patch.object(q.gw, "offpeak_allowed", return_value=True) as offpeak, \
+             patch.object(q, "run_one", return_value="reply") as run:
+            # The existing issue_comment event still owns the actual cancel receipt.
+            self.assertIsNone(q.scheduled_once("t", "k", pending + [cancel], expected_source=101))
+            run.assert_not_called(); offpeak.assert_not_called()
+            self.assertEqual(q.state(pending + [cancel], 101)[0], "queued")
+            # IDs need not be chronological. A same/later observed timestamp is enough.
+            self.assertIsNone(q.scheduled_once("t", "k", pending + [{**cancel, "id": 100}], expected_source=101))
+            self.assertIsNone(q.scheduled_once("t", "k", pending + [{**cancel, "created_at": row["created_at"]}], expected_source=101))
+            run.assert_not_called(); offpeak.assert_not_called()
+            for unrelated in ({**cancel, "user": {"login": "kinoko34077", "id": 99}},
+                              {**cancel, "body": "/deepseek cancel 102"},
+                              {**cancel, "body": "edited away"},
+                              {**cancel, "created_at": (datetime.fromisoformat(row["created_at"])-timedelta(seconds=1)).isoformat()},
+                              {**cancel, "created_at": (datetime.now(timezone.utc)-q.MAX_QUEUED_AGE-timedelta(seconds=1)).isoformat()},
+                              {**cancel, "created_at": (datetime.now(timezone.utc)+timedelta(days=1)).isoformat()}):
+                self.assertEqual(q.scheduled_once("t", "k", pending + [unrelated], expected_source=101), "reply")
+            # No raw comment (deleted or never present) confers no cancellation proof.
+            self.assertEqual(q.scheduled_once("t", "k", pending, expected_source=101), "reply")
+            self.assertEqual(run.call_count, 7)
+
+    def test_targeted_edited_pending_does_not_send(self):
+        row = origin()
+        edited = {**row, "body": "/deepseek ask different"}
+        with patch.dict(os.environ, {"DEEPSEEK_ENABLED": "true"}), \
+             patch.object(q.gw, "offpeak_allowed", return_value=True), \
+             patch.object(q.gw, "deepseek_complete") as model, patch.object(q.gw, "admission_budget") as budget:
+            reply = q.scheduled_once("t", "k", [edited, queued(row)], expected_source=101)
+            self.assertIn("依頼無効", reply)
+            model.assert_not_called(); budget.assert_not_called()
+
+    def test_targeted_peak_off_missing_key_never_runs(self):
+        row = origin(); rows = [row, queued(row)]
+        with patch.object(q, "run_one") as run, patch.object(q.gw, "offpeak_allowed", return_value=False):
+            self.assertIsNone(q.scheduled_once("t", "k", rows, expected_source=101))
+            self.assertIsNone(q.scheduled_once("t", "", rows, expected_source=101))
+            with patch.dict(os.environ, {"DEEPSEEK_ENABLED": "false"}):
+                self.assertIsNone(q.scheduled_once("t", "k", rows, expected_source=101))
+            run.assert_not_called()
 
 
 class QueueAdmissionTests(unittest.TestCase):

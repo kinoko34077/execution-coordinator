@@ -1,7 +1,7 @@
 # DeepSeek GitHub Issue gateway — cloud-only, off-peak
 
 Owner: [Issue #162](https://github.com/kinoko34077/execution-coordinator/issues/162).
-This gateway invokes the DeepSeek API from **GitHub-hosted Actions**, never from the local `dev_agent` or Windows computer. Only owner-authored requests on the fixed Issue are accepted. A scheduled cloud-only job drains already queued requests; no automatic new task discovery, auto-merge, model shell tools, or repository mutation by DeepSeek.
+This gateway invokes the DeepSeek API from **GitHub-hosted Actions**, never from the local `dev_agent` or Windows computer. Only owner-authored requests on the fixed Issue are accepted. A scheduled cloud-only job drains already queued requests, with an owner-only targeted wake to recover a delayed schedule; no automatic new task discovery, auto-merge, model shell tools, or repository mutation by DeepSeek.
 
 ## Current operating authorization (2026-12-06)
 
@@ -26,7 +26,7 @@ Post a new single-line Issue comment:
 - `/deepseek cancel 1234567890`: cancels an unstarted queued request using its original GitHub comment ID. The queue receipt includes the exact command. An API request already started cannot be withdrawn.
 - `/deepseek review kinoko34077/execution-coordinator#163`: retrieves a **public** same-owner PR and its complete text patch within one bounded input budget, pins its head SHA, checks that the repository is public and the PR open/current immediately before model submission, obtains an advisory review, rechecks those conditions before publication (including partial review output), then posts the result in Issue #162. This is **not** a native GitHub Formal Review, required review approval, code change, CI result, or merge permission.
 
-Only exact commands are accepted. Pending tasks are resumed by scheduled GitHub Actions after the blocked window, without requiring a second user message. The ChatGPT GitHub connection can submit such comments on the user's behalf when authorized.
+Only exact commands are accepted. Pending tasks are normally resumed by scheduled GitHub Actions after the blocked window, without requiring a second user message. If schedule delivery is delayed, the owner may invoke the existing hosted gateway using workflow_dispatch with only the original deferred source_comment_id; no new command or prompt is created. See the targeted wake contract in the [queue specification](DEEPSEEK_QUEUE_SPEC.md#owner限定の既存予約wake). The ChatGPT GitHub connection can submit such comments on the user's behalf when authorized.
 
 ## Mandatory peak block
 
