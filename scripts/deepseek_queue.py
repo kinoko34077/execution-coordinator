@@ -188,7 +188,27 @@ def run_one(original: dict, token: str, key: str, rows: list[dict]) -> str | Non
                 f"依頼 #{source}: {gw.failure_details(exc, review_ref=arg if head is not None else None, head=head, gh_token=token)}。自動再試行はしません。")
 
 
-def scheduled_once(token: str, key: str, rows: list[dict]) -> str | None:
+def observed_cancel_intent(rows: list[dict], origin: dict) -> bool:
+    """Hold a targeted wake if a current owner cancel command awaits its event."""
+    source = origin["id"]
+    submitted = datetime.fromisoformat(origin["created_at"].replace("Z", "+00:00"))
+    for row in rows:
+        actor = row.get("user") or {}
+        body = row.get("body")
+        cancel_id = row.get("id")
+        if (actor.get("login") != gw.OWNER or type(actor.get("id")) is not int
+                or actor["id"] != 79015263 or type(cancel_id) is not int or cancel_id <= 0
+                or not isinstance(body, str) or not fresh_request(row)):
+            continue
+        if datetime.fromisoformat(row["created_at"].replace("Z", "+00:00")) < submitted:
+            continue
+        match = CANCEL_CMD.fullmatch(body.strip())
+        if match and int(match.group(1)) == source:
+            return True
+    return False
+
+
+def scheduled_once(token: str, key: str, rows: list[dict], *, expected_source: int | None = None) -> str | None:
     if not key or not gw.gate_enabled(os.environ.get("DEEPSEEK_ENABLED", "true")):
         return None
     candidates = sorted(
@@ -197,10 +217,37 @@ def scheduled_once(token: str, key: str, rows: list[dict]) -> str | None:
     )
     for row in candidates:
         if state(rows, row["id"])[0] == "queued":
+            # A targeted wake cannot skip a predecessor or consume a different request.
+            if expected_source is not None:
+                if row["id"] != expected_source or observed_cancel_intent(rows, row):
+                    return None
             if not gw.offpeak_allowed():
                 return None
             return run_one(row, token, key, rows)
     return None
+
+
+def dispatch_source(event: dict, *, actor: str, actor_id: str, triggering_actor: str,
+                    ref: str, run_attempt: str) -> int | None:
+    """Owner-only targeted wake of the same hosted queue, not a fresh command."""
+    if (actor != gw.OWNER or actor_id != "79015263" or triggering_actor != gw.OWNER
+            or ref != "refs/heads/main" or run_attempt != "1"
+            or event.get("ref") not in ("main", "refs/heads/main")):
+        return None
+    sender = event.get("sender") or {}
+    repo = event.get("repository") or {}
+    if (sender.get("login") != gw.OWNER or type(sender.get("id")) is not int
+            or sender["id"] != 79015263 or repo.get("full_name") != "kinoko34077/execution-coordinator"
+            or repo.get("private") is not False or repo.get("default_branch") != "main"
+            or (repo.get("owner") or {}).get("id") != 79015263):
+        return None
+    inputs = event.get("inputs")
+    if not isinstance(inputs, dict) or set(inputs) != {"source_comment_id"}:
+        return None
+    raw = inputs["source_comment_id"]
+    if not isinstance(raw, str) or not re.fullmatch(r"[1-9][0-9]{0,18}", raw):
+        return None
+    return int(raw)
 
 
 def issue_event(event: dict, actor: str, token: str, key: str) -> str | None:
@@ -248,10 +295,23 @@ def main() -> int:
                 return 0
             # Only an existing, live pending request needs a pricing decision.
             reply = scheduled_once(token, key, records(token))
-        else:
+        elif os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
+            with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as stream:
+                event = json.load(stream)
+            source = dispatch_source(event, actor=os.environ.get("GITHUB_ACTOR", ""),
+                                     actor_id=os.environ.get("GITHUB_ACTOR_ID", ""),
+                                     triggering_actor=os.environ.get("GITHUB_TRIGGERING_ACTOR", ""),
+                                     ref=os.environ.get("GITHUB_REF", ""),
+                                     run_attempt=os.environ.get("GITHUB_RUN_ATTEMPT", ""))
+            if source is None or not key or not gw.gate_enabled(os.environ.get("DEEPSEEK_ENABLED", "true")):
+                return 0
+            reply = scheduled_once(token, key, records(token), expected_source=source)
+        elif os.environ.get("GITHUB_EVENT_NAME") == "issue_comment":
             with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as stream:
                 event = json.load(stream)
             reply = issue_event(event, os.environ.get("GITHUB_ACTOR", ""), token, key)
+        else:
+            return 0
         if reply is not None:
             gw.publish(reply, token)
         print("DeepSeek queue cycle complete; no private content logged.")
