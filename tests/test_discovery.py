@@ -3,7 +3,7 @@ from __future__ import annotations
 import io
 import json
 import unittest
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 
 from execution_coordinator.discovery import DurableIssueSource, GitHubIssueReader
 from execution_coordinator.github_state import GitHubApiError
@@ -199,6 +199,41 @@ class DiscoveryTransportTests(unittest.TestCase):
 
         self.assertIn("HTTP 403", str(ctx.exception))
         self.assertNotIn("secret-token", str(ctx.exception))
+
+
+    def test_exact_native_issue_read_reason_codes_preserve_status_and_no_raw_data(self):
+        for status, headers, expected in [
+            (401, {}, "GITHUB_HTTP_401"),
+            (403, {}, "GITHUB_HTTP_403"),
+            (403, {"X-RateLimit-Remaining": "0"}, "GITHUB_HTTP_403_RATE_LIMIT"),
+            (404, {}, "GITHUB_HTTP_404"),
+            (429, {}, "GITHUB_HTTP_429"),
+            (302, {"Location": "https://other.invalid/secret"}, "GITHUB_REDIRECTED_READ"),
+            (503, {}, "GITHUB_HTTP_OTHER"),
+        ]:
+            with self.subTest(status=status, expected=expected):
+                def opener(request, timeout):
+                    raise HTTPError(request.full_url, status, "secret", headers, io.BytesIO(b"secret"))
+                reader = GitHubIssueReader(token="secret-token", opener=opener)
+                with self.assertRaises(GitHubApiError) as ctx:
+                    reader.read_issue("owner/repo", 7)
+                self.assertIs(type(ctx.exception), GitHubApiError)
+                self.assertEqual(expected, ctx.exception.issue_read_reason)
+                self.assertIn(f"HTTP {status}", str(ctx.exception))
+                self.assertNotIn("secret", str(ctx.exception))
+        def network_failure(request, timeout):
+            raise URLError("secret")
+        with self.assertRaises(GitHubApiError) as ctx:
+            GitHubIssueReader(token="secret", opener=network_failure).read_issue("owner/repo", 7)
+        self.assertEqual("GITHUB_NETWORK_UNAVAILABLE", ctx.exception.issue_read_reason)
+        self.assertNotIn("secret", str(ctx.exception))
+        for payload, reason in [
+            ({"number": 7, "state": "open", "html_url": "https://github.com/other/repo/issues/7"}, "GITHUB_RESPONSE_IDENTITY_MISMATCH"),
+            ({"number": "7", "state": "open", "html_url": "https://github.com/owner/repo/issues/7"}, "GITHUB_RESPONSE_MALFORMED"),
+        ]:
+            with self.assertRaises(GitHubApiError) as ctx:
+                self._reader_returning(payload).read_issue("owner/repo", 7)
+            self.assertEqual(reason, ctx.exception.issue_read_reason)
 
 
 if __name__ == "__main__":

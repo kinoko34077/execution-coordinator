@@ -253,6 +253,117 @@ class ExactControlDocumentTests(unittest.TestCase):
         reader.read_issue.assert_not_called()
 
 
+class ExactControlDiagnosticTests(unittest.TestCase):
+    def setUp(self):
+        self.document = _doc("kinoko34077/devflow", 15, "body", title="[REPO] dev_agent")
+        self.sections = {"Repository": "kinoko34077/dev_agent"}
+        self.service = unittest.mock.Mock()
+        self.control = {"issue_number": 15, "repository": "kinoko34077/dev_agent",
+                        "title": self.document.title, "url": self.document.html_url,
+                        "sections": self.sections}
+        self.service.get_repository_control.return_value = self.control
+        self.service.is_repository_control_trusted.return_value = True
+        self.core = types.SimpleNamespace(
+            DevflowService=unittest.mock.Mock(return_value=self.service),
+            parse_sections=unittest.mock.Mock(return_value=self.sections),
+            normalize_repository=lambda value: value if "/" in value else "kinoko34077/"+value,
+            WORKFLOW_CONTRACT=types.SimpleNamespace(validate_repository_control_sections=lambda _: None),
+        )
+        self.reader = unittest.mock.Mock()
+        self.reader.read_issue.return_value = self.document
+        self.github = unittest.mock.Mock()
+
+    def failure(self, phase, step, reason, classifier=None):
+        from execution_coordinator.bootstrap_pickup import list_exact_control_document, ControlListingError
+        with self.assertRaises(ControlListingError) as ctx:
+            list_exact_control_document("kinoko34077/dev_agent", self.reader, core=self.core,
+                github_reader=self.github, read_failure_code=classifier)
+        self.assertEqual(str(ctx.exception), "exact Control could not be resolved and verified")
+        fields = ctx.exception.diagnostic.public_fields()
+        self.assertEqual((fields["control_failure_phase"], fields["control_failure_step"],
+                          fields["control_failure_reason"]), (phase, step, reason))
+        self.assertNotIn("secret", str(fields))
+
+    def test_resolution_distinguishes_canonical_and_read_steps(self):
+        class SourceError(RuntimeError):
+            pass
+        classify = lambda x: "GITHUB_HTTP_403_RATE_LIMIT" if isinstance(x, SourceError) else "UNKNOWN"
+        for method, step in (
+            ("list_issues", "CONTROL_LIST"), ("get_issue", "BOOTSTRAP_REQUEST"),
+            ("get_file", "TARGET_PROVENANCE"), ("list_issue_comments", "BOOTSTRAP_COMPLETION"),
+        ):
+            with self.subTest(method=method):
+                self.github.reset_mock(side_effect=True)
+                getattr(self.github, method).side_effect = SourceError("secret")
+                self.service.get_repository_control.side_effect = (
+                    lambda _repo, meth=method: getattr(self.core.DevflowService.call_args.args[0], meth)("ignored"))
+                self.failure("RESOLUTION", step, "GITHUB_HTTP_403_RATE_LIMIT", classify)
+                self.reader.read_issue.assert_not_called()
+        self.service.get_repository_control.side_effect = SourceError("secret")
+        self.failure("RESOLUTION", "CANONICAL_RESOLVER", "GITHUB_HTTP_403_RATE_LIMIT", classify)
+
+    def test_exact_detail_failure_and_malformed_resolve(self):
+        from execution_coordinator.github_state import GitHubApiError
+        self.reader.read_issue.return_value = None
+        self.failure("EXACT_DETAIL", "NATIVE_DETAIL", "UNKNOWN")
+        self.reader.read_issue.side_effect = GitHubApiError("secret", issue_read_reason="GITHUB_HTTP_404")
+        self.failure("EXACT_DETAIL", "NATIVE_DETAIL", "GITHUB_HTTP_404")
+        self.reader.read_issue.side_effect = None
+        self.reader.reset_mock()
+        self.service.get_repository_control.return_value = {"issue_number": 15}
+        self.failure("RESOLVED_IDENTITY", "IDENTITY", "RESOLVED_CONTROL_MALFORMED")
+        self.reader.read_issue.assert_not_called()
+
+    def test_detail_schema_change_and_lost_trust(self):
+        from dataclasses import replace
+        self.core.parse_sections.side_effect = ValueError("secret")
+        self.failure("DETAIL_SCHEMA", "SCHEMA", "CONTROL_SCHEMA_INVALID")
+        # The pinned canonical parse_sections raises an untyped DevflowMCPError
+        # on duplicate headings; its shared classifier gives this generic code.
+        self.failure("DETAIL_SCHEMA", "SCHEMA", "CONTROL_SCHEMA_INVALID",
+                     lambda _: "DEVFLOW_READ_UNAVAILABLE")
+        self.core.parse_sections.side_effect = None
+        self.reader.read_issue.return_value = replace(self.document, state="closed")
+        self.core.parse_sections.reset_mock()
+        self.failure("DETAIL_CHANGED", "IDENTITY", "CONTROL_CHANGED")
+        self.core.parse_sections.assert_not_called()
+        self.reader.read_issue.return_value = self.document
+        self.core.parse_sections.return_value = {"Repository": "different/repo"}
+        self.failure("DETAIL_CHANGED", "SCHEMA", "CONTROL_CHANGED")
+        self.core.parse_sections.return_value = self.sections
+        self.service.is_repository_control_trusted.return_value = False
+        self.failure("TRUST_RECHECK", "CANONICAL_TRUST", "CONTROL_TRUST_NOT_VERIFIED")
+
+    def test_recheck_provenance_phase_separate_from_resolution(self):
+        class SourceError(RuntimeError):
+            pass
+        classify = lambda x: "GITHUB_HTTP_429" if isinstance(x, SourceError) else "UNKNOWN"
+        self.github.get_file.side_effect = [dict(content="original"), SourceError("secret")]
+        def resolved(_):
+            self.core.DevflowService.call_args.args[0].get_file("ignored")
+            return self.control
+        self.service.get_repository_control.side_effect = resolved
+        self.service.is_repository_control_trusted.side_effect = (
+            lambda *_: self.core.DevflowService.call_args.args[0].get_file("ignored"))
+        self.failure("TRUST_RECHECK", "TARGET_PROVENANCE", "GITHUB_HTTP_429", classify)
+        self.assertEqual(2, self.github.get_file.call_count)
+
+    def test_forged_reason_is_not_exposed(self):
+        from execution_coordinator.bootstrap_pickup import canonical_read_classifier
+        class SourceError(RuntimeError):
+            pass
+        tools = types.SimpleNamespace(
+            devflow_mcp_core=types.SimpleNamespace(DevflowMCPError=SourceError),
+            devflow_read_errors=types.SimpleNamespace(failure_reason_code=lambda _: "secret"))
+        self.service.get_repository_control.side_effect = SourceError("private data")
+        self.failure("RESOLUTION", "CANONICAL_RESOLVER", "UNKNOWN", canonical_read_classifier(tools))
+        fake = RuntimeError("secret")
+        fake.reason_code = "GITHUB_HTTP_429"
+        tools.devflow_read_errors.failure_reason_code = lambda _: "GITHUB_HTTP_429"
+        self.service.get_repository_control.side_effect = fake
+        self.failure("RESOLUTION", "CANONICAL_RESOLVER", "UNKNOWN", canonical_read_classifier(tools))
+
+
 class CanonicalControlTrustTests(unittest.TestCase):
     def _core(self, service):
         sections = {
@@ -1026,7 +1137,8 @@ class CommandTests(unittest.TestCase):
         core = types.SimpleNamespace(GitHubReader=Mock(return_value=reader))
         tools = types.SimpleNamespace(chat_worker_profile=types.SimpleNamespace(OBSERVATION_SCHEMA="v1"),
                                      chat_worker_bootstrap=types.SimpleNamespace(ContractError=ValueError),
-                                     devflow_mcp_core=core)
+                                     devflow_mcp_core=core,
+                                     devflow_read_errors=types.SimpleNamespace(failure_reason_code=lambda _: "UNKNOWN"))
 
         def pickup(**kwargs):
             self.assertEqual("owner/repo", kwargs["target_repository"])

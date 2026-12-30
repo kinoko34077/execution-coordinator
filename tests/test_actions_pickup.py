@@ -54,6 +54,42 @@ def event(body, association="OWNER", actor_id=79015263):
     return {"comment": {"id": 12345, "body": body, "author_association": association, "user": {"id": actor_id, "login": "kinoko34077"}}, "issue": {"number": 1}}
 
 
+class ControlDiagnosticTransportTests(unittest.TestCase):
+    def test_exact_diagnostic_reply_preserves_status_and_suppresses_exception_text(self):
+        from execution_coordinator.bootstrap_pickup import (
+            ControlDiagnostic, ControlListingError, ControlPhase, ControlReadStep,
+        )
+        from unittest.mock import Mock
+        release = Mock()
+        pickup = Mock(side_effect=ControlListingError(
+            "secret private source",
+            ControlDiagnostic(ControlPhase.TRUST_RECHECK, ControlReadStep.TARGET_PROVENANCE,
+                              "GITHUB_HTTP_403_RATE_LIMIT")))
+        reply = handle(event(PICKUP), now=NOW, devflow_tools=TOOLS,
+                       run_pickup_fn=pickup, release_fn=release)
+        self.assertEqual(("FAILED", "ControlListingError"),
+                         (reply["status"], reply["reason_code"]))
+        self.assertEqual(reply["control_failure_phase"], "TRUST_RECHECK")
+        self.assertEqual(reply["control_failure_step"], "TARGET_PROVENANCE")
+        self.assertEqual(reply["control_failure_reason"], "GITHUB_HTTP_403_RATE_LIMIT")
+        self.assertEqual(reply["next_action"], "WAIT_RATE_LIMIT_THEN_REOBSERVE_CONTROL_SOURCE")
+        self.assertNotIn("secret", format_reply(reply))
+        self.assertNotIn("claim_id", reply)
+        release.assert_not_called()
+
+    def test_unknown_forged_diagnostic_reason_is_not_serialized(self):
+        from execution_coordinator.bootstrap_pickup import (
+            ControlDiagnostic, ControlListingError, ControlPhase, ControlReadStep,
+        )
+        from unittest.mock import Mock
+        pickup = Mock(side_effect=ControlListingError("secret",
+            ControlDiagnostic(ControlPhase.RESOLUTION, ControlReadStep.CONTROL_LIST, "secret")))
+        reply = handle(event(PICKUP), now=NOW, devflow_tools=TOOLS,
+                       run_pickup_fn=pickup, release_fn=Mock())
+        self.assertEqual(reply["control_failure_reason"], "UNKNOWN")
+        self.assertNotIn("secret", format_reply(reply))
+
+
 class ParserTests(unittest.TestCase):
     def test_non_command_is_ignored(self):
         self.assertIsNone(parse_command("hello /pickup"))

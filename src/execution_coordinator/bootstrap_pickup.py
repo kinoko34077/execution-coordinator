@@ -29,6 +29,7 @@ import types
 import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -54,7 +55,7 @@ from .exact_claim_recovery import (
 )
 from .initial_review import canonical_hash
 from .initial_claim_recovery import InitialManualClaimAttempt
-from .github_state import _validate_updated_at
+from .github_state import GitHubApiError, _validate_updated_at
 from .managed_frontier import ManagedFrontierResult, enumerate_managed_frontier
 from .model import ExecutionState, Role
 from .portfolio_metadata import (
@@ -168,12 +169,84 @@ def control_summary(document: IssueDocument) -> dict[str, Any]:
     }
 
 
+class ControlPhase(str, Enum):
+    RESOLUTION = "RESOLUTION"
+    RESOLVED_IDENTITY = "RESOLVED_IDENTITY"
+    EXACT_DETAIL = "EXACT_DETAIL"
+    DETAIL_SCHEMA = "DETAIL_SCHEMA"
+    DETAIL_CHANGED = "DETAIL_CHANGED"
+    TRUST_RECHECK = "TRUST_RECHECK"
+
+
+class ControlReadStep(str, Enum):
+    CANONICAL_RESOLVER = "CANONICAL_RESOLVER"
+    CONTROL_LIST = "CONTROL_LIST"
+    BOOTSTRAP_REQUEST = "BOOTSTRAP_REQUEST"
+    TARGET_PROVENANCE = "TARGET_PROVENANCE"
+    BOOTSTRAP_COMPLETION = "BOOTSTRAP_COMPLETION"
+    NATIVE_DETAIL = "NATIVE_DETAIL"
+    IDENTITY = "IDENTITY"
+    SCHEMA = "SCHEMA"
+    CANONICAL_TRUST = "CANONICAL_TRUST"
+
+
+# Finite output vocabulary, not a second trust decision. Canonical Devflow
+# reason classification comes from its existing read-errors implementation.
+_CONTROL_READ_REASONS = frozenset({
+    "UNKNOWN", "DEVFLOW_READ_UNAVAILABLE", "GITHUB_HTTP_401", "GITHUB_HTTP_403",
+    "GITHUB_HTTP_403_RATE_LIMIT", "GITHUB_HTTP_404", "GITHUB_HTTP_429",
+    "GITHUB_HTTP_OTHER", "GITHUB_NETWORK_UNAVAILABLE", "GITHUB_INVALID_JSON",
+    "GITHUB_REDIRECTED_READ", "CONTROL_NOT_FOUND_OR_UNTRUSTED",
+    "CONTROL_AMBIGUOUS", "CONTROL_SCHEMA_INVALID", "CONTROL_REPOSITORY_MISMATCH",
+    "RESOLVED_CONTROL_MALFORMED", "CONTROL_CHANGED", "CONTROL_TRUST_NOT_VERIFIED",
+    "GITHUB_RESPONSE_IDENTITY_MISMATCH", "GITHUB_RESPONSE_MALFORMED",
+})
+_RATE_LIMIT_REASONS = frozenset({"GITHUB_HTTP_403_RATE_LIMIT", "GITHUB_HTTP_429"})
+
+
+def _finite_control_reason(value: object) -> str:
+    return value if type(value) is str and value in _CONTROL_READ_REASONS else "UNKNOWN"
+
+
+@dataclass(frozen=True)
+class ControlDiagnostic:
+    phase: ControlPhase
+    step: ControlReadStep
+    reason: str
+
+    def public_fields(self) -> dict[str, str]:
+        reason = _finite_control_reason(self.reason)
+        return {
+            "control_failure_phase": self.phase.value if type(self.phase) is ControlPhase else "UNKNOWN",
+            "control_failure_step": self.step.value if type(self.step) is ControlReadStep else "UNKNOWN",
+            "control_failure_reason": reason,
+            "next_action": ("WAIT_RATE_LIMIT_THEN_REOBSERVE_CONTROL_SOURCE"
+                            if reason in _RATE_LIMIT_REASONS else
+                            "REOBSERVE_CONTROL_SOURCE_BEFORE_RETRY"),
+        }
+
+
 class ControlListingError(RuntimeError):
     """The complete open Repository Control listing could not be verified."""
+
+    def __init__(self, message: str, diagnostic: ControlDiagnostic | None = None):
+        super().__init__(message)
+        self.diagnostic = diagnostic
 
 
 class ControlTrustReadError(ControlListingError):
     """The shared Control verifier could not complete its source observation."""
+
+
+def _canonical_read_reason(error: Exception, classifier: Callable[[Exception], str] | None) -> str:
+    if isinstance(error, GitHubApiError):
+        return _finite_control_reason(error.issue_read_reason)
+    if classifier is None:
+        return "UNKNOWN"
+    try:
+        return _finite_control_reason(classifier(error))
+    except Exception:
+        return "UNKNOWN"
 
 
 class _ControlProvenanceReader:
@@ -184,17 +257,34 @@ class _ControlProvenanceReader:
     mistaken for a conclusive rejection when composing a portfolio.
     """
 
-    def __init__(self, delegate: Any) -> None:
+    _STEPS = {
+        "list_issues": ControlReadStep.CONTROL_LIST,
+        "get_issue": ControlReadStep.BOOTSTRAP_REQUEST,
+        "get_file": ControlReadStep.TARGET_PROVENANCE,
+        "list_issue_comments": ControlReadStep.BOOTSTRAP_COMPLETION,
+    }
+
+    def __init__(self, delegate: Any, *, phase: ControlPhase | None = None,
+                 classifier: Callable[[Exception], str] | None = None) -> None:
         self.delegate = delegate
+        self.phase = phase
+        self.classifier = classifier
 
     def _read(self, method: str, *args: Any, **kwargs: Any) -> Any:
         try:
             result = getattr(self.delegate, method)(*args, **kwargs)
         except Exception as exc:
-            raise ControlTrustReadError("canonical Control source unavailable") from exc
+            raise ControlTrustReadError(
+                "canonical Control source unavailable",
+                ControlDiagnostic(self.phase, self._STEPS[method],
+                                  _canonical_read_reason(exc, self.classifier)) if self.phase is not None else None,
+            ) from exc
         if result is None:
             # Contents API 404 may mean unavailable access, not absence.
-            raise ControlTrustReadError("canonical Control source unavailable")
+            raise ControlTrustReadError(
+                "canonical Control source unavailable",
+                ControlDiagnostic(self.phase, self._STEPS[method], "UNKNOWN") if self.phase is not None else None,
+            )
         return result
 
     def list_issues(self, *args: Any, **kwargs: Any) -> Any:
@@ -260,6 +350,12 @@ def _verify_control_document(
         recorded_repository = sections.get("Repository", "").strip()
         if recorded_repository != repository or title != f"[REPO] {repository.split('/', 1)[-1]}":
             raise ControlTrustReadError("trusted Control identity/schema mismatch")
+    except ControlTrustReadError as exc:
+        if exc.diagnostic is not None:
+            raise
+        raise ControlTrustReadError(
+            f"canonical trust verification failed for {DEVFLOW}#{document.number}"
+        ) from exc
     except Exception as exc:
         raise ControlTrustReadError(
             f"canonical trust verification failed for {DEVFLOW}#{document.number}"
@@ -970,21 +1066,38 @@ def list_control_documents(
     return verified
 
 
-def list_exact_control_document(repository: str, reader: IssueReader, *, core: Any, github_reader: Any) -> tuple[IssueDocument, ...]:
+def list_exact_control_document(repository: str, reader: IssueReader, *, core: Any,
+                                github_reader: Any,
+                                read_failure_code: Callable[[Exception], str] | None = None) -> tuple[IssueDocument, ...]:
     """Resolve one Control through devflow's canonical read-only service.
 
     Do not fall back to portfolio discovery when the canonical resolution or
     exact detail read fails. Resolution and detail are separate observations;
     require matching identity and sections before composing the frontier.
     """
+    phase, step = ControlPhase.RESOLUTION, ControlReadStep.CANONICAL_RESOLVER
+    fallback = "UNKNOWN"
     try:
-        service = core.DevflowService(_ControlProvenanceReader(github_reader))
+        provenance = _ControlProvenanceReader(github_reader, phase=phase, classifier=read_failure_code)
+        service = core.DevflowService(provenance)
         control = service.get_repository_control(repository)
+        phase, step = ControlPhase.RESOLVED_IDENTITY, ControlReadStep.IDENTITY
+        fallback = "RESOLVED_CONTROL_MALFORMED"
         number = control["issue_number"]
         if type(number) is not int or number < 1 or control["repository"] != repository:
             raise ValueError("invalid resolved Control identity")
+        # Validate required resolved identity fields before the separate GET.
+        if (control["title"] != f"[REPO] {repository.split('/', 1)[-1]}"
+                or control["url"] != f"https://github.com/{DEVFLOW}/issues/{number}"
+                or not isinstance(control["sections"], dict)):
+            raise ValueError("invalid resolved Control fields")
+        phase, step = ControlPhase.EXACT_DETAIL, ControlReadStep.NATIVE_DETAIL
+        fallback = "UNKNOWN"
         document = reader.read_issue(DEVFLOW, number)
-        sections = core.parse_sections(document.body, reject_duplicates=True)
+        if not isinstance(document, IssueDocument):
+            raise ValueError("missing exact Control detail")
+        phase, step = ControlPhase.DETAIL_CHANGED, ControlReadStep.IDENTITY
+        fallback = "CONTROL_CHANGED"
         if (
             document.repository != DEVFLOW
             or document.number != number
@@ -992,9 +1105,18 @@ def list_exact_control_document(repository: str, reader: IssueReader, *, core: A
             or document.is_pull_request
             or document.title != control["title"]
             or document.html_url != control["url"]
-            or sections != control["sections"]
         ):
             raise ValueError("resolved Control changed before exact detail read")
+        phase, step = ControlPhase.DETAIL_SCHEMA, ControlReadStep.SCHEMA
+        fallback = "CONTROL_SCHEMA_INVALID"
+        sections = core.parse_sections(document.body, reject_duplicates=True)
+        phase, step = ControlPhase.DETAIL_CHANGED, ControlReadStep.SCHEMA
+        fallback = "CONTROL_CHANGED"
+        if sections != control["sections"]:
+            raise ValueError("resolved Control sections changed before exact detail read")
+        phase, step = ControlPhase.TRUST_RECHECK, ControlReadStep.CANONICAL_TRUST
+        fallback = "CONTROL_TRUST_NOT_VERIFIED"
+        provenance.phase = phase
         verified = _verify_control_document(
             document, core=core, service=service, parsed_sections=sections
         )
@@ -1002,7 +1124,30 @@ def list_exact_control_document(repository: str, reader: IssueReader, *, core: A
             raise ValueError("exact Control lost canonical trust before detail read")
         return (verified,)
     except Exception as exc:
-        raise ControlListingError("exact Control could not be resolved and verified") from exc
+        if isinstance(exc, ControlTrustReadError) and exc.diagnostic is not None:
+            diagnostic = exc.diagnostic
+        else:
+            reason = _canonical_read_reason(exc, read_failure_code)
+            # At a known local validation boundary the canonical parser may
+            # raise a DevflowMCPError without a typed code. Its generic read
+            # unavailable classification must not erase the known stage cause.
+            if reason == "UNKNOWN" or (reason == "DEVFLOW_READ_UNAVAILABLE" and fallback != "UNKNOWN"):
+                reason = fallback
+            diagnostic = ControlDiagnostic(phase, step, reason)
+        raise ControlListingError("exact Control could not be resolved and verified", diagnostic) from exc
+
+
+def canonical_read_classifier(tools: Any) -> Callable[[Exception], str]:
+    """Use the existing pinned devflow finite diagnostic contract only."""
+    core = tools.devflow_mcp_core
+    failure_code = getattr(getattr(tools, "devflow_read_errors", None), "failure_reason_code", None)
+
+    def classify(error: Exception) -> str:
+        # Values from an arbitrary exception's reason_code are not trusted.
+        if failure_code is not None and isinstance(error, core.DevflowMCPError):
+            return failure_code(error)
+        return "UNKNOWN"
+    return classify
 
 
 def _expire_stale_before_pickup(
@@ -1246,11 +1391,20 @@ def load_devflow_tools(devflow_path: str) -> Any:
     root = str(Path(devflow_path).resolve())
     if root not in sys.path:
         sys.path.insert(0, root)
+    try:
+        read_errors = importlib.import_module("tools.devflow_read_errors")
+    except ModuleNotFoundError as exc:
+        # Older local Devflow checkouts lacked the additive diagnostic helper.
+        # Preserve their existing read path; only the reason remains UNKNOWN.
+        if exc.name != "tools.devflow_read_errors":
+            raise
+        read_errors = None
     return types.SimpleNamespace(
         chat_worker_profile=importlib.import_module("tools.chat_worker_profile"),
         chat_worker_bootstrap=importlib.import_module("tools.chat_worker_bootstrap"),
         github_issue_trust=importlib.import_module("tools.github_issue_trust"),
         devflow_mcp_core=importlib.import_module("tools.devflow_mcp_core"),
+        devflow_read_errors=read_errors,
     )
 
 
@@ -1340,7 +1494,8 @@ def main(argv: list[str] | None = None) -> int:
             control_documents = ()
         elif args.target is not None:
             control_documents = list_exact_control_document(
-                args.target, reader, core=core, github_reader=head_reader
+                args.target, reader, core=core, github_reader=head_reader,
+                read_failure_code=canonical_read_classifier(tools),
             )
         else:
             control_documents = list_control_documents(
@@ -1363,6 +1518,8 @@ def main(argv: list[str] | None = None) -> int:
             **exact_options,
         )
     except ControlListingError as exc:
+        if exc.diagnostic is not None:
+            parser.error(str(exc) + " " + json.dumps(exc.diagnostic.public_fields(), sort_keys=True))
         parser.error(str(exc))
     except tools.chat_worker_bootstrap.ContractError as exc:
         detail = getattr(exc, "detail", str(exc))
