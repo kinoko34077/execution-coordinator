@@ -17,6 +17,13 @@ DEVFLOW_CORE_SHA = "e11c977d099235f777d655c6c7d64e8515c459fe"
 
 
 class WorkflowContractTests(unittest.TestCase):
+    def test_deepseek_hosted_fallback_uses_one_five_minute_schedule(self) -> None:
+        text = (ROOT / ".github" / "workflows" / "deepseek-transport-preflight.yml").read_text(encoding="utf-8")
+        # GitHub's shortest supported schedule retains every prior 15-minute
+        # slot, without changing the separate 15-minute pricing cutoff.
+        self.assertEqual([line.strip() for line in text.splitlines() if "cron:" in line],
+                         ["- cron: '2-57/5 * * * *'"])
+
     def test_mutation_workflow_exists_and_uses_one_queued_global_lane(self) -> None:
         text = MUTATION_WORKFLOW.read_text(encoding="utf-8")
         self.assertIn("group: execution-coordinator-state-mutation", text)
