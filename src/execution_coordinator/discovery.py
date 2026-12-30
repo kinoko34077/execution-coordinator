@@ -242,6 +242,20 @@ class IssueReader(Protocol):
     def read_issue(self, repository: str, issue_number: int) -> IssueDocument: ...
 
 
+def _issue_http_reason(status: object, headers=None) -> str:
+    if type(status) is not int:
+        return "UNKNOWN"
+    if status == 403 and headers is not None:
+        remaining = headers.get("X-RateLimit-Remaining")
+        if isinstance(remaining, str) and remaining.strip() == "0":
+            return "GITHUB_HTTP_403_RATE_LIMIT"
+    if status in {401, 403, 404, 429}:
+        return f"GITHUB_HTTP_{status}"
+    if 300 <= status < 400:
+        return "GITHUB_REDIRECTED_READ"
+    return "GITHUB_HTTP_OTHER"
+
+
 class GitHubIssueReader:
     """Read exact GitHub Issue objects without mutation."""
 
@@ -286,17 +300,18 @@ class GitHubIssueReader:
                 raw = response.read()
                 status = response.status
         except HTTPError as exc:
-            raise GitHubApiError(f"GitHub API GET failed with HTTP {exc.code}") from None
+            raise GitHubApiError(f"GitHub API GET failed with HTTP {exc.code}",
+                                       issue_read_reason=_issue_http_reason(exc.code, exc.headers)) from None
         except URLError as exc:
-            raise GitHubApiError("GitHub API GET transport failure") from None
+            raise GitHubApiError("GitHub API GET transport failure", issue_read_reason="GITHUB_NETWORK_UNAVAILABLE") from None
         if not 200 <= status < 300:
-            raise GitHubApiError(f"GitHub API GET failed with HTTP {status}")
+            raise GitHubApiError(f"GitHub API GET failed with HTTP {status}", issue_read_reason=_issue_http_reason(status))
         try:
             payload = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise GitHubApiError("GitHub API returned invalid JSON") from exc
+            raise GitHubApiError("GitHub API returned invalid JSON", issue_read_reason="GITHUB_INVALID_JSON") from exc
         if not isinstance(payload, dict):
-            raise GitHubApiError("GitHub issue response was not an object")
+            raise GitHubApiError("GitHub issue response was not an object", issue_read_reason="GITHUB_RESPONSE_MALFORMED")
 
         number = payload.get("number")
         state = payload.get("state")
@@ -309,15 +324,15 @@ class GitHubIssueReader:
         author_login = author.get("login") if isinstance(author, dict) else None
         updated_at = payload.get("updated_at", "")
         if not isinstance(number, int):
-            raise GitHubApiError("GitHub issue response did not contain an integer number")
+            raise GitHubApiError("GitHub issue response did not contain an integer number", issue_read_reason="GITHUB_RESPONSE_MALFORMED")
         if not isinstance(state, str):
-            raise GitHubApiError("GitHub issue response did not contain a string state")
+            raise GitHubApiError("GitHub issue response did not contain a string state", issue_read_reason="GITHUB_RESPONSE_MALFORMED")
         if body is None:
             body = ""
         if not isinstance(body, str):
-            raise GitHubApiError("GitHub issue response did not contain a string body")
+            raise GitHubApiError("GitHub issue response did not contain a string body", issue_read_reason="GITHUB_RESPONSE_MALFORMED")
         if not isinstance(html_url, str):
-            raise GitHubApiError("GitHub issue response did not contain a string html_url")
+            raise GitHubApiError("GitHub issue response did not contain a string html_url", issue_read_reason="GITHUB_RESPONSE_MALFORMED")
         if not isinstance(title, str):
             title = ""
         if not isinstance(author_association, str):
@@ -467,17 +482,17 @@ def _validate_response_identity(
     redirect (e.g. a transferred Issue) can return another repository's Issue.
     """
     if payload.get("number") != issue_number:
-        raise GitHubApiError("GitHub issue response did not match the requested issue number")
+        raise GitHubApiError("GitHub issue response did not match the requested issue number", issue_read_reason="GITHUB_RESPONSE_IDENTITY_MISMATCH")
     match = _RESPONSE_HTML_URL.fullmatch(html_url)
     if match is None:
-        raise GitHubApiError("GitHub issue response html_url is not a canonical Issue URL")
+        raise GitHubApiError("GitHub issue response html_url is not a canonical Issue URL", issue_read_reason="GITHUB_RESPONSE_IDENTITY_MISMATCH")
     if match.group(1) != repository:
-        raise GitHubApiError("GitHub issue response repository identity did not match")
+        raise GitHubApiError("GitHub issue response repository identity did not match", issue_read_reason="GITHUB_RESPONSE_IDENTITY_MISMATCH")
     if int(match.group(2)) != issue_number:
-        raise GitHubApiError("GitHub issue response did not match the requested issue number")
+        raise GitHubApiError("GitHub issue response did not match the requested issue number", issue_read_reason="GITHUB_RESPONSE_IDENTITY_MISMATCH")
     repository_url = payload.get("repository_url")
     if repository_url is not None and repository_url != f"{api_base_url}/repos/{repository}":
-        raise GitHubApiError("GitHub issue response repository identity did not match")
+        raise GitHubApiError("GitHub issue response repository identity did not match", issue_read_reason="GITHUB_RESPONSE_IDENTITY_MISMATCH")
 
 
 def _validate_repository(repository: str) -> None:

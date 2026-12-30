@@ -11,6 +11,12 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 class GitHubApiError(RuntimeError):
     """GitHub API request failed without exposing credentials."""
 
+    def __init__(self, *args, issue_read_reason: str | None = None):
+        # Additive finite observation for native Issue GET; preserve the
+        # exception class/name and ordinary RuntimeError message semantics.
+        super().__init__(*args)
+        self.issue_read_reason = issue_read_reason
+
 
 class StateStoreError(GitHubApiError):
     """Runtime state authority identity could not be proven safely."""

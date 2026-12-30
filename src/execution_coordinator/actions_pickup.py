@@ -37,6 +37,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable
 
 from .actions_gateway import MutationOutcomeUnknown
+from .bootstrap_pickup import ControlListingError, canonical_read_classifier
 
 PICKUP_KEYS = frozenset({
     "target",
@@ -227,6 +228,14 @@ def handle(
             accepted_work_classes=_accepted_work_classes(fields),
             chat_source_comment_id=source_comment_id,
         )
+    except ControlListingError as error:
+        # The legacy status/reason_code remains stable. Only fixed diagnostic
+        # fields cross the transport; exception chains and raw source text do not.
+        if error.diagnostic is None:
+            raise
+        return {"status": "FAILED", "reason_code": "ControlListingError",
+                "detail": "exact Control could not be resolved and verified",
+                **error.diagnostic.public_fields()}
     except MutationOutcomeUnknown as error:
         return {
             "status": "OUTCOME_UNKNOWN",
@@ -296,6 +305,7 @@ def main() -> int:  # pragma: no cover - exercised by the workflow
                 reader,
                 core=core,
                 github_reader=github_reader,
+                read_failure_code=canonical_read_classifier(tools),
             )
         return run_pickup(
             devflow_tools=tools,
