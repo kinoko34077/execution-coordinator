@@ -243,11 +243,14 @@ _RECEIPT_FINISH = re.compile(r"<!-- dsd:v1 id=([1-9][0-9]{0,18}) -->")
 _RECEIPT_START = re.compile(r"\A### DeepSeek実行受付\n\nGitHub comment #([1-9][0-9]{0,18})(?:\n|\Z)")
 
 
-def receipt_envelope(body: str) -> tuple[str, int, str | None] | None:
+def receipt_envelope(body: str, *, source_scope: int | None = None) -> tuple[str, int, str | None] | None:
     """Read only the generated first-line marker or fixed reservation header.
 
     The remaining body may contain arbitrary model text. A malformed header
     that looks like one of our own receipts is ambiguous and holds admission.
+    Only a source-scoped read-only observation may ignore a malformed receipt
+    whose fixed source field unambiguously identifies a different request.
+    Unknown source and ordinary admission remain strict.
     """
     if not isinstance(body, str):
         raise Refused("invalid stored comment")
@@ -259,10 +262,16 @@ def receipt_envelope(body: str) -> tuple[str, int, str | None] | None:
         if m:
             return kind, int(m.group(1)), m.group(2) if kind == "queued" else None
     if first.startswith(("<!-- dsq:v1", "<!-- dsc:v1", "<!-- dsd:v1")):
+        scoped = re.match(r"<!-- ds[qcd]:v1 id=([1-9][0-9]{0,18})(?= |$)", first)
+        if source_scope is not None and scoped and int(scoped.group(1)) != source_scope:
+            return None
         raise Refused("invalid stored receipt header")
     if first.startswith("### DeepSeek実行受付"):
         m = _RECEIPT_START.match(body)
         if m is None:
+            scoped = re.match(r"\A### DeepSeek実行受付\n\nGitHub comment #([1-9][0-9]{0,18})(?= |\n|\Z)", body)
+            if source_scope is not None and scoped and int(scoped.group(1)) != source_scope:
+                return None
             raise Refused("invalid stored reservation header")
         return "started", int(m.group(1)), None
     return None
