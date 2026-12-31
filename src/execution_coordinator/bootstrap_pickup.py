@@ -27,7 +27,7 @@ import subprocess
 import sys
 import types
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
@@ -42,6 +42,7 @@ from .execution_request import (
 from .discovery import (
     ControlSnapshotReader,
     DurableIssueSource,
+    GitHubIssueReader,
     IssueDocument,
     IssueReader,
     _attach_control_trust_evidence,
@@ -1013,15 +1014,26 @@ def list_control_documents(
         raise ValueError("core and github_reader must be supplied together")
 
     control_numbers: set[int] = set()
+    # Only the concrete native reader can bind a full listed Issue with the
+    # same transport, credential and identity parser as a detail GET. Other
+    # IssueReader implementations retain their existing exact detail path.
+    native = reader if type(reader) is GitHubIssueReader else None
+    snapshots: dict[int, IssueDocument] = {}
+    noncontrol_numbers: set[int] = set()
     for page in range(1, CONTROL_MAX_PAGES + 1):
-        request = urllib.request.Request(
-            f"https://api.github.com/repos/{DEVFLOW}/issues"
-            f"?state=all&per_page={CONTROL_PAGE_SIZE}&page={page}&sort=created&direction=asc",
-            headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
-        )
         try:
-            with urllib.request.urlopen(request, timeout=20) as response:
-                issues = json.load(response)
+            if native is not None:
+                issues = native.read_stable_issue_page(
+                    DEVFLOW, page=page, per_page=CONTROL_PAGE_SIZE, listing_token=token,
+                )
+            else:
+                request = urllib.request.Request(
+                    f"https://api.github.com/repos/{DEVFLOW}/issues"
+                    f"?state=all&per_page={CONTROL_PAGE_SIZE}&page={page}&sort=created&direction=asc",
+                    headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+                )
+                with urllib.request.urlopen(request, timeout=20) as response:
+                    issues = json.load(response)
         except Exception as error:
             raise ControlListingError(f"control listing page {page} could not be read") from error
 
@@ -1041,7 +1053,26 @@ def list_control_documents(
                 or state not in {"open", "closed"}
             ):
                 raise ControlListingError(f"control listing page {page} contained an invalid issue identity")
-            if state == "open" and title.startswith("[REPO] ") and "pull_request" not in issue:
+            is_control = state == "open" and title.startswith("[REPO] ") and "pull_request" not in issue
+            if native is not None:
+                # A Control closing/opening or changing role between repeated
+                # rows makes this listing ambiguous in either input order.
+                # Unrelated closed/non-Control bodies need no further parsing.
+                if is_control:
+                    if number in noncontrol_numbers:
+                        raise ControlListingError("conflicting duplicate Control listing rows")
+                    try:
+                        observed = native.document_from_payload(DEVFLOW, number, issue)
+                    except Exception:
+                        raise ControlListingError(f"control listing page {page} contained an invalid Control identity") from None
+                    if number in snapshots and snapshots[number] != observed:
+                        raise ControlListingError("conflicting duplicate Control listing rows")
+                    snapshots[number] = observed
+                else:
+                    if number in snapshots:
+                        raise ControlListingError("conflicting duplicate Control listing rows")
+                    noncontrol_numbers.add(number)
+            if is_control:
                 control_numbers.add(number)
 
         if len(issues) < CONTROL_PAGE_SIZE:
@@ -1049,7 +1080,10 @@ def list_control_documents(
     else:
         raise ControlListingError(f"control listing exceeded the {CONTROL_MAX_PAGES}-page safety limit")
 
-    documents = tuple(reader.read_issue(DEVFLOW, number) for number in sorted(control_numbers))
+    documents = tuple(
+        snapshots[number] if native is not None else reader.read_issue(DEVFLOW, number)
+        for number in sorted(control_numbers)
+    )
     if core is None or github_reader is None:
         return documents
     service = core.DevflowService(_ControlProvenanceReader(github_reader))
@@ -1178,6 +1212,41 @@ def _expire_stale_before_pickup(
     )
     return True
 
+def _recheck_selected_portfolio_control(
+    result: dict[str, Any], controls: tuple[IssueDocument, ...], reader: IssueReader,
+) -> None:
+    """Reobserve only the chosen Control before Claim, never the entire list."""
+    task = result.get("task_ref")
+    refs = result.get("source_refs")
+    if not isinstance(task, str) or "#" not in task or not isinstance(refs, list):
+        raise SelectionChanged("selected Repository Control identity unavailable")
+    repository = task.rsplit("#", 1)[0]
+    matches = [
+        control for control in controls
+        if f"{control.repository}#{control.number}" in refs
+        and control_summary(control)["managed_repository"].casefold() == repository.casefold()
+        and has_canonical_control_trust(control)
+    ]
+    if len(matches) != 1:
+        raise SelectionChanged("selected Repository Control identity unavailable")
+    original = matches[0]
+    try:
+        fresh = (
+            reader.read_fresh_issue(original.repository, original.number)
+            if isinstance(reader, ControlSnapshotReader)
+            else reader.read_issue(original.repository, original.number)
+        )
+    except Exception:
+        raise SelectionChanged("selected Repository Control unavailable before claim") from None
+    if not isinstance(fresh, IssueDocument):
+        raise SelectionChanged("selected Repository Control unavailable before claim")
+    # The initial trust proof is exact-source-bound. Reuse it only if every
+    # observed field of the fresh, canonical detail matches that source.
+    current = replace(fresh, control_trust=original.control_trust)
+    if current != original or not has_canonical_control_trust(current):
+        raise SelectionChanged("selected Repository Control changed before claim")
+
+
 def run_pickup(
     *,
     target_repository: str | None,
@@ -1296,6 +1365,8 @@ def run_pickup(
 
         if initial is not None:
             raise SelectionChanged("initial review Claim HOLD: ordinary pickup not admitted")
+        if target_repository is None:
+            _recheck_selected_portfolio_control(result, control_documents, issue_reader)
 
         session = execute_selection(
             result, candidates, gateway_factory(),

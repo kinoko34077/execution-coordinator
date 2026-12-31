@@ -188,6 +188,10 @@ class ControlSnapshotReader:
         item = self._controls.get((repository, issue_number))
         return item if item is not None else self._delegate.read_issue(repository, issue_number)
 
+    def read_fresh_issue(self, repository: str, issue_number: int) -> IssueDocument:
+        """Reobserve the selected source at an actual effect boundary."""
+        return self._delegate.read_issue(repository, issue_number)
+
     def read_initial_control(self, repository, issue_number):
         return self._delegate.read_initial_control(repository, issue_number)
 
@@ -310,6 +314,10 @@ class GitHubIssueReader:
             payload = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise GitHubApiError("GitHub API returned invalid JSON", issue_read_reason="GITHUB_INVALID_JSON") from exc
+        return self.document_from_payload(repository, issue_number, payload)
+
+    def document_from_payload(self, repository: str, issue_number: int, payload: object) -> IssueDocument:
+        """Validate one exact Issue object, from detail or the same native list."""
         if not isinstance(payload, dict):
             raise GitHubApiError("GitHub issue response was not an object", issue_read_reason="GITHUB_RESPONSE_MALFORMED")
 
@@ -360,6 +368,25 @@ class GitHubIssueReader:
             updated_at=updated_at,
         )
 
+
+    def read_stable_issue_page(self, repository: str, *, page: int, per_page: int,
+                               listing_token: str) -> list[dict[str, object]]:
+        """Read a stable all-state page with this reader's existing credential.
+
+        Open/close transitions must not shift page offsets. The caller still
+        checks completeness and selects only open Controls.
+        """
+        _validate_repository(repository)
+        if (listing_token != self._token or type(page) is not int or page < 1
+                or type(per_page) is not int or not 1 <= per_page <= 100):
+            raise GitHubApiError("canonical Issue listing parameters rejected")
+        owner, name = repository.split("/", 1)
+        path = (
+            f"/repos/{quote(owner, safe='')}/{quote(name, safe='')}/issues"
+            f"?state=all&per_page={per_page}&page={page}&sort=created&direction=asc"
+        )
+        payload, _ = self._initial_get(path, complete_list=True, paged=True)
+        return payload
 
     def _initial_get(self, path: str, *, complete_list: bool = False, paged: bool = False):
         if self._api_base_url != "https://api.github.com" or not path.startswith("/repos/"):

@@ -17,7 +17,7 @@ from execution_coordinator.bootstrap_pickup import (
     list_control_documents,
     run_pickup,
 )
-from execution_coordinator.discovery import IssueDocument, has_canonical_control_trust
+from execution_coordinator.discovery import (ControlSnapshotReader, GitHubIssueReader, IssueDocument, has_canonical_control_trust)
 from tests.control_trust_fixtures import verified_control
 from execution_coordinator.engine import CoordinationError
 from execution_coordinator.model import CoordinatorState, MutationResult, Role
@@ -137,6 +137,77 @@ class ListControlDocumentsTests(unittest.TestCase):
         self.assertEqual((("kinoko34077/devflow", 15),), result)
         self.assertIn("state=all", urlopen.call_args_list[0].args[0].full_url)
         reader.read_issue.assert_called_once_with("kinoko34077/devflow", 15)
+
+    @classmethod
+    def _native_issue(cls, number, *, body="body", state="open", repository="kinoko34077/devflow"):
+        return {
+            **cls._issue(number, f"[REPO] repo-{number}", state),
+            "body": body, "html_url": f"https://github.com/{repository}/issues/{number}",
+            "repository_url": f"https://api.github.com/repos/{repository}",
+            "user": {"id": 79015263, "login": "kinoko34077"},
+            "author_association": "OWNER", "updated_at": "2026-09-28T15:00:00Z",
+        }
+
+    def _native_reader(self, rows, details=None):
+        calls = []
+        details = details or {row["number"]: row for row in rows}
+
+        class Response(io.BytesIO):
+            status = 200
+            headers = {}
+
+            def __init__(self, data, url):
+                super().__init__(json.dumps(data).encode())
+                self.url = url
+
+            def geturl(self):
+                return self.url
+
+        def opener(request, *, timeout):
+            calls.append(request.full_url)
+            data = rows if "?" in request.full_url else details[int(request.full_url.rsplit("/", 1)[1])]
+            return Response(data, request.full_url)
+
+        return GitHubIssueReader(token="test-token", opener=opener), calls
+
+    def test_native_control_listing_reuses_exact_complete_rows(self):
+        # Closed history is outside this source's accepted Control set.
+        # Its detail identity must not become a new portfolio-wide prerequisite.
+        rows = [self._native_issue(12), self._native_issue(15),
+                self._native_issue(16, state="closed", repository="other/repo")]
+        reader, calls = self._native_reader(rows)
+        with patch("execution_coordinator.bootstrap_pickup.urllib.request.urlopen",
+                   return_value=self._response(rows)) as legacy:
+            result = list_control_documents("test-token", reader)
+        self.assertEqual([12, 15], [row.number for row in result])
+        self.assertEqual([79015263, 79015263], [row.author_id for row in result])
+        self.assertEqual(1, len(calls))
+        self.assertIn("state=all", calls[0])
+        legacy.assert_not_called()
+
+    def test_native_control_listing_rejects_mismatched_row_identity(self):
+        row = self._native_issue(12)
+        bad = dict(row, repository_url="https://api.github.com/repos/other/repo")
+        reader, calls = self._native_reader([bad], {12: row})
+        with patch("execution_coordinator.bootstrap_pickup.urllib.request.urlopen",
+                   return_value=self._response([bad])):
+            with self.assertRaises(RuntimeError):
+                list_control_documents("test-token", reader)
+        self.assertTrue(all("?" in call for call in calls))
+
+    def test_native_control_listing_rejects_conflicting_duplicate_rows(self):
+        row = self._native_issue(12)
+        for other in (dict(row, body="different source"),
+                      dict(row, state="closed"),
+                      dict(row, title="unrelated discussion")):
+            for rows in ([row, other], [other, row]):
+                with self.subTest(state=other["state"], title=other["title"], reversed=rows[0] is other):
+                    reader, calls = self._native_reader(rows, {12: row})
+                    with patch("execution_coordinator.bootstrap_pickup.urllib.request.urlopen",
+                               return_value=self._response(rows)):
+                        with self.assertRaisesRegex(RuntimeError, "changed|conflicting"):
+                            list_control_documents("test-token", reader)
+                    self.assertEqual(1, len(calls))
 
     def test_second_page_failure_does_not_return_partial_controls(self):
         first_page = [self._issue(number, f"Discussion {number}") for number in range(1, 101)]
@@ -1072,6 +1143,60 @@ class PortfolioRunPickupWiringTests(unittest.TestCase):
         self.assertIsNone(outcome["claim_id"])
         self.assertTrue(seen["evidence"]["frontier"]["complete"])
         self.assertEqual(2, len(seen["evidence"]["frontier"]["candidates"]))
+
+    def _portfolio_claim_case(self, *, changed=False, unavailable=False):
+        from dataclasses import replace
+
+        ca, ta, _ = _portfolio_control("owner/a", 201, 8, priority="P1")
+        cb, tb, _ = _portfolio_control("owner/b", 202, 9, priority="P2")
+        selected = replace(ca, body=ca.body + "\nchanged") if changed else ca
+        actual = _Reader(cb, ta, tb) if unavailable else _Reader(selected, cb, ta, tb)
+        fresh_reads = unittest.mock.Mock(side_effect=actual.read_issue)
+        actual.read_issue = fresh_reads
+        tools = types.SimpleNamespace(
+            chat_worker_profile=types.SimpleNamespace(
+                build_request=lambda *a, **k: {
+                    "worker_system": "chatgpt", "worker_session_id": "s1",
+                    "execution_attempt_id": "s1:c1", "target_repository": None,
+                }),
+            chat_worker_bootstrap=types.SimpleNamespace(
+                classify=lambda *a: {
+                    "claim_required": True, "disposition": "CLAIM_AND_WORK",
+                    "task_ref": "owner/a#8", "role": "implementer",
+                    "source_refs": ["kinoko34077/devflow#201", "owner/a#8"],
+                },
+                validate_result=lambda result: None),
+        )
+        gateway = unittest.mock.Mock()
+        arguments = dict(
+            target_repository=None, observation={}, work_intent="genuine portfolio",
+            devflow_tools=tools, issue_reader=ControlSnapshotReader((ca, cb), actual),
+            state_reader=_Store(), control_documents=(ca, cb),
+            agents_md_read=True, now=NOW, gateway_factory=gateway,
+        )
+        return arguments, fresh_reads, gateway
+
+    def test_portfolio_claim_rechecks_only_selected_control(self):
+        arguments, fresh_reads, gateway = self._portfolio_claim_case()
+        with patch("execution_coordinator.bootstrap_pickup.execute_selection",
+                   return_value=types.SimpleNamespace(claim_id="claim-fixture")) as execute:
+            outcome = run_pickup(**arguments)
+        self.assertEqual("claim-fixture", outcome["claim_id"])
+        controls = [call for call in fresh_reads.call_args_list
+                    if call.args[0] == "kinoko34077/devflow"]
+        self.assertEqual([unittest.mock.call("kinoko34077/devflow", 201)], controls)
+        gateway.assert_called_once()
+        execute.assert_called_once()
+
+    def test_portfolio_claim_rejects_changed_or_unavailable_selected_control(self):
+        for changes in (dict(changed=True), dict(unavailable=True)):
+            with self.subTest(changes=changes):
+                arguments, _, gateway = self._portfolio_claim_case(**changes)
+                with patch("execution_coordinator.bootstrap_pickup.execute_selection") as execute:
+                    with self.assertRaises(SelectionChanged):
+                        run_pickup(**arguments)
+                gateway.assert_not_called()
+                execute.assert_not_called()
 
     def test_cli_pickup_target_is_optional_for_portfolio_scope(self):
         import inspect
