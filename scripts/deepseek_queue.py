@@ -35,9 +35,9 @@ def digest(row: dict) -> str:
     return hashlib.sha256(row["body"].strip().encode("utf-8")).hexdigest()
 
 
-def state(rows: list[dict], source: int) -> tuple[str, str | None]:
-    queued = None
-    cancel = started = finished = False
+def _queue_states(rows: list[dict]) -> dict[int, tuple[str, str | None]]:
+    states: dict[int, tuple[str, str | None]] = {}
+    priority = {"new": 0, "queued": 1, "cancelled": 2, "started": 3, "finished": 4}
     for row in rows:
         if (row.get("user") or {}).get("login") != "github-actions[bot]":
             continue
@@ -45,26 +45,18 @@ def state(rows: list[dict], source: int) -> tuple[str, str | None]:
         if not isinstance(body, str):
             raise gw.Refused("invalid queue marker")
         receipt = gw.receipt_envelope(body)
-        if receipt is None or receipt[1] != source:
+        if receipt is None:
             continue
-        kind, _, sha = receipt
+        kind, source, sha = receipt
+        previous, queued = states.get(source, ("new", None))
         if kind == "queued":
             queued = sha
-        elif kind == "cancelled":
-            cancel = True
-        elif kind == "finished":
-            finished = True
-        elif kind == "started":
-            started = True
-    if finished:
-        return ("finished", queued)
-    if started:
-        return ("started", queued)
-    if cancel:
-        return ("cancelled", queued)
-    if queued:
-        return ("queued", queued)
-    return ("new", None)
+        states[source] = (kind if priority[kind] > priority[previous] else previous, queued)
+    return states
+
+
+def state(rows: list[dict], source: int) -> tuple[str, str | None]:
+    return _queue_states(rows).get(source, ("new", None))
 
 
 _SUCCESS_HEADER = re.compile(r"<!-- dsd-completion:v1 result=success sha=([0-9a-f]{64}) -->")
@@ -276,8 +268,9 @@ def scheduled_once(token: str, key: str, rows: list[dict], *, expected_source: i
         (r for r in rows if type(r.get("id")) is int and parsed(r) and fresh_request(r)),
         key=lambda r: r["id"],
     )
+    states = _queue_states(rows) if candidates else {}
     for row in candidates:
-        if state(rows, row["id"])[0] == "queued":
+        if states.get(row["id"], ("new", None))[0] == "queued":
             # A targeted wake cannot skip a predecessor or consume a different request.
             if expected_source is not None:
                 if row["id"] != expected_source or observed_cancel_intent(rows, row):
