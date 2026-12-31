@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from scripts import deepseek_issue_gateway as gw
 
 CANCEL_CMD = re.compile(r"^/deepseek cancel ([1-9]\d{0,18})$")
-MAX_QUEUED_AGE = timedelta(days=3)
+MAX_QUEUED_AGE = gw.MAX_REQUEST_AGE
 
 
 def records(token: str) -> list[dict]:
@@ -29,20 +29,7 @@ def parsed(row: dict) -> tuple[str, str] | None:
     return command if command and command[0] in ("ask", "review") else None
 
 
-def fresh_request(row: dict, now: datetime | None = None) -> bool:
-    stamp = row.get("created_at")
-    if not isinstance(stamp, str):
-        return False
-    try:
-        submitted = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-    except ValueError:
-        return False
-    if submitted.tzinfo is None:
-        return False
-    present = now or datetime.now(timezone.utc)
-    age = present.astimezone(timezone.utc) - submitted.astimezone(timezone.utc)
-    return timedelta(0) <= age <= MAX_QUEUED_AGE
-
+fresh_request = gw.fresh_request
 
 def digest(row: dict) -> str:
     return hashlib.sha256(row["body"].strip().encode("utf-8")).hexdigest()
@@ -157,7 +144,7 @@ def run_one(original: dict, token: str, key: str, rows: list[dict]) -> str | Non
             return (f"<!-- dsd:v1 id={source} -->\n### DeepSeekレビュー不可\n\n{exc}")
     else:
         prompt, head, label = arg, None, None
-    gw.admission_budget(token, source)
+    gw.admission_replay(token, source, history=rows)
     # The preparation and budget read can themselves cross the expiry.
     if not fresh_request(original):
         return (f"<!-- dsd:v1 id={source} -->\n### DeepSeek依頼期限切れ\n\n"

@@ -28,6 +28,8 @@ from .bundled_data import _NOTICE_LOCATORS
 
 _PRICE_EN = "https://api-docs.deepseek.com/quick_start/pricing/"
 _PRICE_CN = "https://api-docs.deepseek.com/zh-cn/quick_start/pricing/"
+# Same official pricing resource; actual English alternate for USD balance.
+_PRICE_EN_ALT = _PRICE_EN + "?hl=en-GB"
 _GOV_URL = re.compile(
     r"https://www\.gov\.cn/zhengce/(?:zhengceku|content)/\d{6}/content_\d+\.htm"
 )
@@ -82,7 +84,7 @@ def _visible(html: str) -> str:
 def fetch_official_page(url: str) -> OfficialPage:
     """Fixed official HTTPS GET; no redirects, credentials or unbounded body."""
     if not isinstance(url, str) or (
-        url not in {_PRICE_EN, _PRICE_CN} and _GOV_URL.fullmatch(url) is None
+        url not in {_PRICE_EN, _PRICE_CN, _PRICE_EN_ALT} and _GOV_URL.fullmatch(url) is None
         and not any(url in mirrors for mirrors in _CN_NOTICE_MIRRORS.values())
     ):
         raise ValueError("unsupported official notice/pricing URL")
@@ -461,13 +463,20 @@ def load_official_pricing(
     now: Callable[[], datetime] | None = None,
     on_accepted: Callable[[OfficialPage], None] | None = None,
     require_lowest_flash: bool = False,
+    cost_currency: str | None = None,
 ) -> DeepSeekPricingCalendar | None:
     """First supported verified pricing observation; known price reversal is not a fallback."""
     if type(require_lowest_flash) is not bool:
         raise ValueError("explicit model comparison requirement expected")
     if not isinstance(lifetime, timedelta) or not timedelta(0) < lifetime <= MAX_PRICING_EVIDENCE_AGE:
         raise ValueError("official pricing lifetime outside bounded policy")
-    for url in (_PRICE_EN, _PRICE_CN):
+    if cost_currency not in (None, "USD", "CNY"):
+        raise ValueError("unsupported price currency")
+    # The main timing observation already tried its canonical language.
+    # Only an actual prepaid-balance mismatch can request a second exact
+    # currency, not an idle/status fetch or a repeated identical failure.
+    urls = (_PRICE_EN, _PRICE_CN) if cost_currency is None else ((_PRICE_EN_ALT,) if cost_currency=="USD" else (_PRICE_CN,))
+    for url in urls:
         try:
             page = fetch(url)
             if page.url != url or not page.source_verified:
@@ -480,6 +489,9 @@ def load_official_pricing(
                 page.text, source_url=url, observed_at=observed,
                 expires_at=observed + lifetime)
             if require_lowest_flash and calendar.flash_lower_priced is None:
+                continue
+            if cost_currency is not None and (calendar.flash_cost_terms is None
+                    or calendar.flash_cost_terms[0] != cost_currency):
                 continue
             verified = _attach(calendar, "pricing-terms", calendar._evidence_key())
             if on_accepted is not None:
@@ -517,6 +529,7 @@ class PricingEvidenceCache:
         self._now = now or (lambda: datetime.now(timezone.utc))
         self._fetch = fetch
         self._evidence: DeepSeekPricingCalendar | None = None
+        self._cost_evidence: dict[str, DeepSeekPricingCalendar] = {}
         self._retry_at: datetime | None = None
         self._refreshing = False
         self._lock = Lock()
@@ -535,6 +548,31 @@ class PricingEvidenceCache:
             return None
         with self._lock:
             return self._current_locked(at)
+
+    def current_cost_terms(self, currency: str | None = None, *, acquire: bool = False):
+        """Reuse current primary/targeted exact-currency terms, with no idle I/O."""
+        primary = self.current()
+        if primary is None or not primary.flash_lower_priced:
+            return None
+        terms = primary.flash_cost_terms
+        if terms is not None and currency in (None, terms[0]):
+            return terms
+        if currency not in ("USD", "CNY"):
+            return None
+        with self._lock:
+            price = self._cost_evidence.get(currency)
+            if price is not None and price.source_verified and price.is_current(_utc(self._now())):
+                return price.flash_cost_terms if price.flash_lower_priced else None
+        if not acquire or (currency == "CNY" and primary.source_url == _PRICE_CN):
+            return None
+        # Called only for a genuine serialized paid-start currency mismatch.
+        price = load_official_pricing(lifetime=self._lifetime, fetch=self._fetch, now=self._now,
+                                      require_lowest_flash=True, cost_currency=currency)
+        if price is None or not price.source_verified or not price.is_current(_utc(self._now())):
+            return None
+        with self._lock:
+            self._cost_evidence[currency] = price
+        return price.flash_cost_terms if price.flash_lower_priced else None
 
     def refresh(self) -> bool:
         """Refresh missing/expired evidence, without parallel duplicate I/O."""

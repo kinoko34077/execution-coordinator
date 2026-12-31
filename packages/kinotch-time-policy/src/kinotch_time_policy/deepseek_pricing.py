@@ -55,22 +55,24 @@ _PEAK_WINDOWS_UTC: tuple[tuple[time, time], ...] = (
 LOW_PRICE_MODEL = "deepseek-flash"
 
 
-def _flash_lower_priced(text: str) -> bool | None:
-    """True: strictly cheaper; False: known non-cheaper; None: unsupported table."""
+def _flash_price_table(text: str) -> tuple[str, tuple[Decimal, ...], int | None] | None:
+    """One exact existing comparison table, with optional provider context bound."""
     normalized = re.sub(r"\s+", " ", text)
     foot = r"(?:\s*\(\s*\d+\s*\))?"
     number = r"([0-9]{1,8}(?:\.[0-9]{1,8})?)"
-    for candidate, header, pricing, rows, off, peak, money, end in (
+    for candidate, header, pricing, rows, off, peak, money, end, currency, context in (
         (normalized,
          rf"(?<![\w-])MODEL\s+{LOW_PRICE_MODEL}{foot}\s+deepseek-v4-pro{foot}\s+BASE URL",
          rf"(?<!\w)PRICING{foot}\s+",
          (r"1M INPUT TOKENS\s+\(\s*CACHE HIT\s*\)", r"1M INPUT TOKENS\s+\(\s*CACHE MISS\s*\)", r"1M OUTPUT TOKENS"),
-         r"OFF-PEAK", r"PEAK", rf"\$\s*{number}", r"Concurrency Limit"),
+         r"OFF-PEAK", r"PEAK", rf"\$\s*{number}", r"Concurrency Limit", "USD",
+         r"CONTEXT LENGTH\s+([1-9][0-9]{0,2})([KM])\s+MAX OUTPUT"),
         (re.sub(r"\s+", "", text),
          rf"模型{LOW_PRICE_MODEL}{foot}deepseek-v4-pro{foot}BASEURL",
          rf"价格{foot}",
          (r"百万tokens输入（缓存命中）", r"百万tokens输入（缓存未命中）", r"百万tokens输出"),
-         r"空闲时段", r"高峰时段", rf"{number}元", r"并发限制"),
+         r"空闲时段", r"高峰时段", rf"{number}元", r"并发限制", "CNY",
+         r"上下文长度([1-9][0-9]{0,2})([KM])输出长度"),
     ):
         if len(re.findall(header, candidate, flags=re.IGNORECASE)) != 1:
             continue
@@ -87,8 +89,24 @@ def _flash_lower_priced(text: str) -> bool | None:
             continue
         values = tuple(Decimal(value) for value in tables[0])
         if len(values) == 12 and all(value > 0 for value in values):
-            return all(values[index] < values[index + 1] for index in (0, 4, 8))
+            # The one-row provider context appears inside this exact model
+            # table before pricing. K/M are conservatively interpreted
+            # with binary multipliers (no smaller than decimal units).
+            start = re.search(header, candidate, flags=re.IGNORECASE).end()
+            price_start = re.search(pricing, candidate[start:], flags=re.IGNORECASE)
+            limits = re.findall(context, candidate[start:start + price_start.start()], flags=re.IGNORECASE) if price_start else []
+            bound = int(limits[0][0]) * (1024 if limits[0][1].upper()=="K" else 1024**2) if len(limits)==1 else None
+            return currency, values, bound
     return None
+
+
+def _flash_lower_priced(text: str) -> bool | None:
+    """True: strictly cheaper; False: known non-cheaper; None: unsupported table."""
+    table = _flash_price_table(text)
+    if table is None:
+        return None
+    _, values, _ = table
+    return all(values[index] < values[index + 1] for index in (0, 4, 8))
 
 
 def _finite_positive(value: object) -> bool:
@@ -129,11 +147,13 @@ class DeepSeekPricingCalendar:
     peak_windows_utc: tuple[tuple[time, time], ...] = _PEAK_WINDOWS_UTC
     holiday_terms_matched: bool = False
     flash_lower_priced: bool | None = None
+    # Current source currency, worst input/output prices per 1M, context bound.
+    flash_cost_terms: tuple[str, Decimal, Decimal, int] | None = None
     _proof: object = field(default=None, init=False, compare=False, repr=False)
 
     def _evidence_key(self) -> tuple:
         return (self.source_url, self.observed_at, self.expires_at,
-                self.peak_windows_utc, self.holiday_terms_matched, self.flash_lower_priced)
+                self.peak_windows_utc, self.holiday_terms_matched, self.flash_lower_priced, self.flash_cost_terms)
 
     @property
     def source_verified(self) -> bool:
@@ -159,6 +179,12 @@ class DeepSeekPricingCalendar:
             raise ValueError("model price comparison must be explicit")
         if type(self.holiday_terms_matched) is not bool:
             raise ValueError("holiday exemption evidence must be explicit")
+        if self.flash_cost_terms is not None:
+            terms = self.flash_cost_terms
+            if (type(terms) is not tuple or len(terms) != 4 or terms[0] not in ("USD", "CNY")
+                    or not all(type(v) is Decimal and v.is_finite() and v > 0 for v in terms[1:3])
+                    or type(terms[3]) is not int or terms[3] <= 0):
+                raise ValueError("invalid model cost terms")
         if not isinstance(self.peak_windows_utc, tuple) or not self.peak_windows_utc:
             raise ValueError("peak_windows_utc must be a non-empty tuple")
         previous_end = None
@@ -206,8 +232,19 @@ class DeepSeekPricingCalendar:
         if (re.search(pattern, normalized, flags=re.IGNORECASE) is None
                 and re.search(chinese_pattern, chinese) is None):
             raise ValueError("unsupported or incomplete official pricing clause")
-        return cls(source_url, observed_at, expires_at, _PEAK_WINDOWS_UTC, True,
-                   _flash_lower_priced(text))
+        table = _flash_price_table(text)
+        lower = None
+        terms = None
+        if table is not None:
+            currency, values, context = table
+            lower = all(values[index] < values[index + 1] for index in (0, 4, 8))
+            if context is not None:
+                # A start-only off-peak policy cannot prove the whole
+                # inference completed off-peak. Assume no cache discount,
+                # and use the highest published input/output rate.
+                terms = (currency, max(values[0], values[2], values[4], values[6]),
+                         max(values[8], values[10]), context)
+        return cls(source_url, observed_at, expires_at, _PEAK_WINDOWS_UTC, True, lower, terms)
 
     def is_current(self, at: datetime) -> bool:
         current = _utc(at, "at")

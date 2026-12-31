@@ -7,6 +7,7 @@ official acquisition. Cross-process outage resilience remains separate.
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from typing import Callable
 
 from .acquisition import build_china_calendar
@@ -47,6 +48,21 @@ class DeepSeekTimePolicy:
     def evaluate_start(self) -> DeepSeekPricingDecision:
         """Explicit provisional 15-minute start cutoff; not a completion guarantee."""
         return self._evaluate(duration_seconds=None, provisional_start=True)
+
+    def current_flash_cost_bound(self, max_output_tokens: int, currency: str | None = None,
+                                 *, acquire_currency: bool = False) -> tuple[str, Decimal] | None:
+        """Same verified evidence; targeted alternate only for actual balance currency.
+
+        The exact input tokenizer/framing is not an established upper bound.
+        Use the provider context limit instead, not an artificial input cap.
+        """
+        if type(max_output_tokens) is not int or max_output_tokens <= 0:
+            return None
+        terms = self._pricing.current_cost_terms(currency, acquire=acquire_currency)
+        if terms is None:
+            return None
+        currency, input_rate, output_rate, context = terms
+        return currency, (input_rate * context + output_rate * max_output_tokens) / Decimal(1_000_000)
 
     def _evaluate(self, *, duration_seconds: float | int | None,
                   provisional_start: bool) -> DeepSeekPricingDecision:

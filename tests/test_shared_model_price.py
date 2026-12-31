@@ -1,6 +1,7 @@
 """Lower-price restriction: source-shaped fixtures, no live HTTP or paid model."""
 from datetime import datetime, timedelta, timezone
 import unittest
+from decimal import Decimal
 from unittest.mock import patch
 
 from scripts import deepseek_issue_gateway as gw
@@ -27,6 +28,61 @@ class ModelPriceTests(unittest.TestCase):
     def test_known_two_model_tables(self):
         for text in (EN, CN):
             self.assertTrue(_flash_lower_priced(text))
+
+    def test_cost_terms_bound_to_same_official_table_and_context(self):
+        now=datetime(2026,12,6,4,tzinfo=timezone.utc)
+        en=EN.replace("PRICING (2)","CONTEXT LENGTH 1M MAX OUTPUT MAXIMUM: 384K PRICING (2)")
+        cn=CN.replace("价格 (2)","上下文长度 1M 输出长度 最大 384K 价格 (2)")
+        for table, url, expect in (
+                (en,"https://api-docs.deepseek.com/quick_start/pricing/",("USD",Decimal("0.3"),Decimal("1.2"),1048576)),
+                (cn,"https://api-docs.deepseek.com/zh-cn/quick_start/pricing/",("CNY",Decimal("2"),Decimal("8"),1048576)),
+                (EN,"https://api-docs.deepseek.com/quick_start/pricing/",None)):
+            with self.subTest(table=table[:70]):
+                cal=DeepSeekPricingCalendar.from_verified_terms(table+" "+TERMS,source_url=url,observed_at=now,expires_at=now+timedelta(hours=1))
+                self.assertEqual(cal.flash_cost_terms,expect)
+                _attach(cal,"pricing-terms",cal._evidence_key())
+                cache=PricingEvidenceCache(now=lambda:now,require_lowest_flash=True)
+                cache._evidence=cal
+                policy=DeepSeekTimePolicy(now=lambda:now,pricing=cache,holidays=HolidayCalendar(now=lambda:now))
+                result=policy.current_flash_cost_bound(8192)
+                if expect:
+                    self.assertEqual(result,(expect[0],(expect[1]*expect[3]+expect[2]*8192)/Decimal(1_000_000)))
+                    object.__setattr__(cal,"flash_cost_terms",None)
+                    self.assertIsNone(policy.current_flash_cost_bound(8192))
+                else:self.assertIsNone(result)
+
+    def test_actual_currency_mismatch_uses_fixed_alternate_once_not_idle(self):
+        now=datetime(2026,12,6,4,tzinfo=timezone.utc)
+        cn=CN.replace("价格 (2)","上下文长度 1M 输出长度 最大 384K 价格 (2)")
+        en=EN.replace("PRICING (2)","CONTEXT LENGTH 1M MAX OUTPUT MAXIMUM: 384K PRICING (2)")
+        from kinotch_time_policy.official import _PRICE_CN,_PRICE_EN_ALT
+        cal=DeepSeekPricingCalendar.from_verified_terms(cn+" "+TERMS,source_url=_PRICE_CN,observed_at=now,expires_at=now+timedelta(hours=1))
+        _attach(cal,"pricing-terms",cal._evidence_key())
+        calls=[]
+        def fetch(url):
+            calls.append(url)
+            page=OfficialPage(url,en+" "+TERMS,now,"f"*64)
+            return _attach(page,"official-page",page._evidence_key())
+        cache=PricingEvidenceCache(now=lambda:now,require_lowest_flash=True,fetch=fetch)
+        cache._evidence=cal
+        policy=DeepSeekTimePolicy(now=lambda:now,pricing=cache,holidays=HolidayCalendar(now=lambda:now))
+        self.assertIsNone(policy.current_flash_cost_bound(8192,"USD"))
+        self.assertEqual(calls,[])
+        self.assertEqual(policy.current_flash_cost_bound(8192,"USD",acquire_currency=True),("USD",Decimal("0.3244032")))
+        self.assertEqual(policy.current_flash_cost_bound(8192,"USD"),("USD",Decimal("0.3244032")))
+        self.assertEqual(calls,[_PRICE_EN_ALT])
+        self.assertEqual(policy.current_flash_cost_bound(8192)[0],"CNY")
+
+    def test_known_non_cheaper_primary_never_acquires_alternate(self):
+        now=datetime(2026,12,6,4,tzinfo=timezone.utc)
+        cn=CN.replace("价格 (2)","上下文长度 1M 输出长度 最大 384K 价格 (2)").replace("4元 13.5元","14元 13.5元")
+        cal=DeepSeekPricingCalendar.from_verified_terms(cn+" "+TERMS,source_url="https://api-docs.deepseek.com/zh-cn/quick_start/pricing/",observed_at=now,expires_at=now+timedelta(hours=1))
+        _attach(cal,"pricing-terms",cal._evidence_key())
+        calls=[]
+        cache=PricingEvidenceCache(now=lambda:now,require_lowest_flash=True,fetch=lambda url:calls.append(url))
+        cache._evidence=cal
+        self.assertIsNone(cache.current_cost_terms("USD",acquire=True))
+        self.assertEqual(calls,[])
 
     def test_unknown_reversed_or_ambiguous_table_denied(self):
         for text in (EN.replace("$0.003", "$0.04"), EN.replace("$0.003", "$0.022"),

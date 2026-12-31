@@ -2,6 +2,7 @@
 import os
 import unittest
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
@@ -16,7 +17,7 @@ def event(command="/deepseek status", actor="kinoko34077"):
     return {
         "action": "created",
         "issue": {"number": 162, "user": {"id": 79015263}},
-        "comment": {"id": 42, "body": command, "user": {"login": actor, "id": 79015263 if actor == "kinoko34077" else 0}},
+        "comment": {"id": 42, "body": command, "created_at": datetime.now(timezone.utc).isoformat(), "user": {"login": actor, "id": 79015263 if actor == "kinoko34077" else 0}},
         "sender": {"login": actor},
     }
 
@@ -79,14 +80,14 @@ class DeepSeekPolicyTests(unittest.TestCase):
             remote.assert_not_called()
 
     def test_missing_secret_never_reaches_model(self):
-        with patch.dict(os.environ, {"DEEPSEEK_ENABLED":"true"}), patch.object(gw,"offpeak_allowed",return_value=True), patch.object(gw, "request_json") as remote:
+        with patch.dict(os.environ, {"DEEPSEEK_ENABLED":"true"}), patch.object(gw,"offpeak_allowed",return_value=True), patch.object(gw,"require_prepaid_balance",return_value=("USD",Decimal("0.33"))), patch.object(gw._TIME_POLICY,"current_flash_cost_bound",return_value=("USD",Decimal("0.33"))), patch.object(gw, "request_json") as remote:
             with self.assertRaises(gw.Refused):
                 gw.deepseek_complete("test", "", review=True)
             remote.assert_not_called()
 
     def test_valid_request_is_bounded_and_tools_disabled(self):
         response={"choices":[{"finish_reason":"stop","message":{"content":"done @mention"}}],"usage":{"total_tokens":12,"prompt_tokens":10,"completion_tokens":2}}
-        with patch.dict(os.environ, {"DEEPSEEK_ENABLED":"true"}), patch.object(gw,"offpeak_allowed",return_value=True), patch.object(gw,"request_json",return_value=response) as remote:
+        with patch.dict(os.environ, {"DEEPSEEK_ENABLED":"true"}), patch.object(gw,"offpeak_allowed",return_value=True), patch.object(gw,"require_prepaid_balance",return_value=("USD",Decimal("0.33"))), patch.object(gw._TIME_POLICY,"current_flash_cost_bound",return_value=("USD",Decimal("0.33"))), patch.object(gw,"request_json",return_value=response) as remote:
             answer, usage = gw.deepseek_complete("test", "fake-key", review=False)
             self.assertIn("@\u200bmention",answer)
             self.assertEqual(usage["total_tokens"],12)
@@ -102,7 +103,7 @@ class DeepSeekPolicyTests(unittest.TestCase):
         self.assertGreater(len(expected), 18000)
         response = {"choices": [{"finish_reason": "stop", "message": {"content": raw}}]}
         for review in (False, True):
-            with self.subTest(review=review), patch.object(gw, "policy_check"), patch.object(gw, "request_json", return_value=response) as remote:
+            with self.subTest(review=review), patch.object(gw, "policy_check"), patch.object(gw,"require_prepaid_balance",return_value=("USD",Decimal("0.33"))), patch.object(gw._TIME_POLICY,"current_flash_cost_bound",return_value=("USD",Decimal("0.33"))), patch.object(gw, "request_json", return_value=response) as remote:
                 self.assertEqual(gw.deepseek_complete("test", "fixture", review=review)[0], expected)
                 self.assertEqual(remote.call_args.kwargs["data"]["max_tokens"], 8192)
 
@@ -120,7 +121,7 @@ class DeepSeekPolicyTests(unittest.TestCase):
             remote.assert_not_called()
 
     def test_nonterminal_response_is_never_passed_off_as_review(self):
-        with patch.dict(os.environ, {"DEEPSEEK_ENABLED":"true"}), patch.object(gw,"offpeak_allowed",return_value=True), patch.object(gw,"request_json",return_value={"choices":[{"finish_reason":"length","message":{"content":"partial"}}]}):
+        with patch.dict(os.environ, {"DEEPSEEK_ENABLED":"true"}), patch.object(gw,"offpeak_allowed",return_value=True), patch.object(gw,"require_prepaid_balance",return_value=("USD",Decimal("0.33"))), patch.object(gw._TIME_POLICY,"current_flash_cost_bound",return_value=("USD",Decimal("0.33"))), patch.object(gw,"request_json",return_value={"choices":[{"finish_reason":"length","message":{"content":"partial"}}]}):
             with self.assertRaises(gw.Refused):
                 gw.deepseek_complete("test", "fake-key", review=True)
 
@@ -129,7 +130,7 @@ class DeepSeekPolicyTests(unittest.TestCase):
             with self.subTest(reason=reason):
                 response={"choices":[{"finish_reason":reason,"message":{"content":"partial @example <!-- fake -->"}}],
                           "usage":{"completion_tokens":600,"total_tokens":999,"prompt_tokens":True,"extra":"secret"}}
-                with patch.dict(os.environ, {"DEEPSEEK_ENABLED":"true"}), patch.object(gw,"offpeak_allowed",return_value=True), patch.object(gw,"request_json",return_value=response) as remote:
+                with patch.dict(os.environ, {"DEEPSEEK_ENABLED":"true"}), patch.object(gw,"offpeak_allowed",return_value=True), patch.object(gw,"require_prepaid_balance",return_value=("USD",Decimal("0.33"))), patch.object(gw._TIME_POLICY,"current_flash_cost_bound",return_value=("USD",Decimal("0.33"))), patch.object(gw,"request_json",return_value=response) as remote:
                     with self.assertRaises(gw.IncompleteModelOutput) as caught:
                         gw.deepseek_complete("test", "fake-key", review=False)
                 detail=gw.failure_details(caught.exception)
@@ -146,6 +147,68 @@ class DeepSeekPolicyTests(unittest.TestCase):
                     self.assertNotIn("partial",detail)
                 if reason not in ("length","content_filter","aborted","insufficient_system_resource","tool_calls"):
                     self.assertIn("finish_reason=unknown",detail)
+
+
+class PrepaidBalanceTests(unittest.TestCase):
+    def test_actual_model_entry_reads_balance_once_then_post(self):
+        response={"choices":[{"finish_reason":"stop","message":{"content":"done"}}]}
+        balance={"is_available":True,"balance_infos":[{"currency":"USD","total_balance":"1.98"}]}
+        with patch.object(gw,"policy_check") as gate, patch.object(gw._TIME_POLICY,"current_flash_cost_bound",return_value=("USD",Decimal("0.3244032"))) as bound, patch.object(gw,"request_json",side_effect=[balance,response]) as remote:
+            self.assertEqual(gw.deepseek_complete("test","fixture",review=False)[0],"done")
+        self.assertEqual(gate.call_count,2)
+        self.assertEqual([c.args for c in bound.call_args_list],[(gw.MODEL_OUTPUT_TOKENS,),(gw.MODEL_OUTPUT_TOKENS,"USD")])
+        self.assertEqual(remote.call_args_list[0].args,(gw.DEEPSEEK_BALANCE,))
+        self.assertEqual(remote.call_args_list[0].kwargs,{"token":"fixture"})
+        self.assertEqual(remote.call_args_list[1].args,(gw.DEEPSEEK,))
+        self.assertEqual(remote.call_args_list[1].kwargs["data"]["max_tokens"],8192)
+
+    def test_insufficient_unknown_or_ambiguous_balance_never_posts(self):
+        valid={"currency":"USD","total_balance":"1.98"}
+        for reply in (None, {}, {"is_available":False,"balance_infos":[valid]},
+                      {"is_available":1,"balance_infos":[valid]},
+                      {"is_available":True,"balance_infos":[{"currency":"USD","total_balance":"0.32"}]},
+                      {"is_available":True,"balance_infos":[{"currency":"CNY","total_balance":"100.00"}]},
+                      {"is_available":True,"balance_infos":[valid,valid]},
+                      *({"is_available":True,"balance_infos":[{"currency":"USD","total_balance":value}]} for value in (None,"NaN","Infinity","-1","1e9",1.98))):
+            with self.subTest(reply=reply), patch.object(gw,"policy_check"), patch.object(gw._TIME_POLICY,"current_flash_cost_bound",return_value=("USD",Decimal("0.3244032"))), patch.object(gw,"request_json",return_value=reply) as remote:
+                with self.assertRaises(gw.Refused):
+                    gw.deepseek_complete("test","fixture",review=False)
+                remote.assert_called_once_with(gw.DEEPSEEK_BALANCE,token="fixture")
+
+    def test_missing_cost_terms_or_balance_transport_failure_never_posts(self):
+        balance={"is_available":True,"balance_infos":[{"currency":"USD","total_balance":"1.98"}]}
+        with patch.object(gw,"policy_check"), patch.object(gw._TIME_POLICY,"current_flash_cost_bound",return_value=None), patch.object(gw,"request_json",return_value=balance) as remote:
+            with self.assertRaisesRegex(gw.Refused,"cost bound unavailable"):
+                gw.deepseek_complete("test","fixture",review=False)
+            remote.assert_called_once_with(gw.DEEPSEEK_BALANCE,token="fixture")
+        with patch.object(gw,"policy_check"), patch.object(gw._TIME_POLICY,"current_flash_cost_bound",return_value=("USD",Decimal("0.3244032"))), patch.object(gw,"request_json",side_effect=gw.Refused("remote HTTP 402")) as remote:
+            with self.assertRaisesRegex(gw.Refused,"HTTP 402"):
+                gw.deepseek_complete("test","fixture",review=False)
+            remote.assert_called_once_with(gw.DEEPSEEK_BALANCE,token="fixture")
+
+    def test_timing_rechecked_after_balance_before_post(self):
+        balance={"is_available":True,"balance_infos":[{"currency":"USD","total_balance":"1.98"}]}
+        with patch.object(gw,"policy_check",side_effect=[None,gw.Refused("window closed")]), patch.object(gw._TIME_POLICY,"current_flash_cost_bound",return_value=("USD",Decimal("0.3244032"))), patch.object(gw,"request_json",return_value=balance) as remote:
+            with self.assertRaisesRegex(gw.Refused,"window closed"):
+                gw.deepseek_complete("test","fixture",review=False)
+            remote.assert_called_once_with(gw.DEEPSEEK_BALANCE,token="fixture")
+
+    def test_actual_balance_currency_selects_verified_alternate_only_when_needed(self):
+        balance={"is_available":True,"balance_infos":[{"currency":"USD","total_balance":"1.98"}]}
+        response={"choices":[{"finish_reason":"stop","message":{"content":"done"}}]}
+        with patch.object(gw,"policy_check"), patch.object(gw._TIME_POLICY,"current_flash_cost_bound",side_effect=[("CNY",Decimal("2.2")),("USD",Decimal("0.33")),("USD",Decimal("0.33"))]) as cost, patch.object(gw,"request_json",side_effect=[balance,response]) as remote:
+            self.assertEqual(gw.deepseek_complete("test","fixture",review=False)[0],"done")
+        self.assertEqual(cost.call_args_list[1].args,(8192,"USD"))
+        self.assertEqual(cost.call_args_list[1].kwargs,{"acquire_currency":True})
+        self.assertEqual(cost.call_args_list[2].kwargs,{})
+        self.assertEqual([c.args for c in remote.call_args_list],[(gw.DEEPSEEK_BALANCE,),(gw.DEEPSEEK,)])
+
+    def test_price_evidence_change_after_balance_never_posts(self):
+        balance={"is_available":True,"balance_infos":[{"currency":"USD","total_balance":"1.98"}]}
+        with patch.object(gw,"policy_check"), patch.object(gw._TIME_POLICY,"current_flash_cost_bound",side_effect=[("USD",Decimal("0.33")),("USD",Decimal("0.34"))]), patch.object(gw,"request_json",return_value=balance) as remote:
+            with self.assertRaisesRegex(gw.Refused,"cost bound changed"):
+                gw.deepseek_complete("test","fixture",review=False)
+            remote.assert_called_once_with(gw.DEEPSEEK_BALANCE,token="fixture")
 
 
 
@@ -247,7 +310,7 @@ class DeepSeekAdmissionTests(unittest.TestCase):
         for current in (True,False):
             with self.subTest(current=current), patch.dict(os.environ, {"DEEPSEEK_ENABLED":"true"}), \
                  patch.object(gw,"offpeak_allowed",return_value=True), \
-                 patch.object(gw,"admission_budget"), \
+                 patch.object(gw,"admission_replay"), \
                  patch.object(gw,"publish"), \
                  patch.object(gw,"review_prompt",return_value=("prompt",head,ref)), \
                  patch.object(gw,"deepseek_complete",side_effect=gw.IncompleteModelOutput("length",{},"partial review text")), \
@@ -273,7 +336,7 @@ class DeepSeekAdmissionTests(unittest.TestCase):
         head = "a"*40
         with patch.dict(os.environ, {"DEEPSEEK_ENABLED":"true"}), \
              patch.object(gw,"offpeak_allowed",return_value=True), \
-             patch.object(gw,"admission_budget"), patch.object(gw,"publish"), \
+             patch.object(gw,"admission_replay"), patch.object(gw,"publish"), \
              patch.object(gw,"review_prompt",return_value=("prompt",head,ref)), \
              patch.object(gw,"still_current",return_value=False), \
              patch.object(gw,"deepseek_complete") as model:
@@ -388,17 +451,20 @@ class DeepSeekAdmissionTests(unittest.TestCase):
                 with self.assertRaises(gw.Refused):
                     gw.review_prompt(ref, "fake-gh")
 
-    def test_daily_limit_rejects_existing_20_reservations(self):
-        history=[{"id":i+1,"user":{"login":"github-actions[bot]"},"body":"### DeepSeek実行受付\n\nGitHub comment #"+str(i+1)} for i in range(20)]
-        with patch.dict(os.environ, {"DEEPSEEK_DAILY_LIMIT":"20"}), patch.object(gw,"request_json",side_effect=[history, []]):
-            with self.assertRaisesRegex(gw.Refused,"daily"):
-                gw.admission_budget("fake-gh",42)
+    def test_no_fixed_daily_limit_and_reuses_existing_history(self):
+        history=[{"id":i+1,"user":{"login":"github-actions[bot]"},"body":"### DeepSeek実行受付\n\nGitHub comment #"+str(i+1)} for i in range(120)]
+        # The formerly configured 20 attempts must not gate actual budget.
+        with patch.dict(os.environ, {"DEEPSEEK_DAILY_LIMIT":"20"}), patch.object(gw,"read_comment_history") as read:
+            gw.admission_replay("fake-gh",201,history=history)
+            read.assert_not_called()
+            with self.assertRaisesRegex(gw.Refused,"already answered"):
+                gw.admission_replay("fake-gh",42,history=history)
 
     def test_duplicate_request_fails_before_model_call(self):
         history=[{"id":1,"user":{"login":"github-actions[bot]"},"body":"### DeepSeek実行受付\n\nGitHub comment #42"}]
         with patch.dict(os.environ, {"DEEPSEEK_DAILY_LIMIT":"20"}), patch.object(gw,"request_json",return_value=history):
             with self.assertRaisesRegex(gw.Refused,"already answered"):
-                gw.admission_budget("fake-gh",42)
+                gw.admission_replay("fake-gh",42)
 
     def test_budget_ignores_model_body_replay_text_and_id_prefix_collision(self):
         history=[
@@ -412,7 +478,7 @@ class DeepSeekAdmissionTests(unittest.TestCase):
         ]
         with patch.dict(os.environ, {"DEEPSEEK_DAILY_LIMIT":"2"}), \
              patch.object(gw,"read_comment_history",return_value=history):
-            gw.admission_budget("t",42) # one actual reservation, id 420 only
+            gw.admission_replay("t",42) # one actual reservation, id 420 only
         for body in ("### DeepSeek実行受付\n\nGitHub comment #42",
                      "<!-- dsd:v1 id=42 -->\n### DeepSeek実行失敗"):
             receipt={"user":{"login":"github-actions[bot]"},"body":body}
@@ -420,7 +486,7 @@ class DeepSeekAdmissionTests(unittest.TestCase):
                  patch.dict(os.environ, {"DEEPSEEK_DAILY_LIMIT":"20"}), \
                  patch.object(gw,"read_comment_history",return_value=history+[receipt]):
                 with self.assertRaisesRegex(gw.Refused,"already answered"):
-                    gw.admission_budget("t",42)
+                    gw.admission_replay("t",42)
 
     def test_budget_does_not_count_terminal_or_queue_markers_as_reservations(self):
         history=[{"user":{"login":"github-actions[bot]"},"body":body} for body in
@@ -429,14 +495,14 @@ class DeepSeekAdmissionTests(unittest.TestCase):
              "<!-- dsd:v1 id=51 -->\n### DeepSeek実行失敗")]
         with patch.dict(os.environ, {"DEEPSEEK_DAILY_LIMIT":"1"}), \
              patch.object(gw,"read_comment_history",return_value=history):
-            gw.admission_budget("t",42)
+            gw.admission_replay("t",42)
 
     def test_budget_malformed_reservation_fails_closed(self):
         history=[{"user":{"login":"github-actions[bot]"},"body":
                   "### DeepSeek実行受付\n\nGitHub comment #42oops"}]
         with patch.object(gw,"read_comment_history",return_value=history), \
              self.assertRaisesRegex(gw.Refused,"invalid stored reservation"):
-            gw.admission_budget("t",42)
+            gw.admission_replay("t",42)
 
     def test_budget_invalid_bot_body_holds_but_empty_text_is_not_marker(self):
         base={"user":{"login":"github-actions[bot]"}}
@@ -444,14 +510,14 @@ class DeepSeekAdmissionTests(unittest.TestCase):
             with self.subTest(fields=fields), \
                  patch.object(gw,"read_comment_history",return_value=[{**base,**fields}]), \
                  self.assertRaisesRegex(gw.Refused,"invalid stored comment"):
-                gw.admission_budget("t",42)
+                gw.admission_replay("t",42)
         with patch.object(gw,"read_comment_history",return_value=[{**base,"body":""}]):
-            gw.admission_budget("t",42)
+            gw.admission_replay("t",42)
 
     def test_missing_comment_history_fails_closed(self):
         with patch.object(gw,"request_json",return_value=[{"user":{"login":"nobody"}}]*100):
             with self.assertRaises(gw.Refused):
-                gw.admission_budget("fake-gh",42)
+                gw.admission_replay("fake-gh",42)
 
     def test_redirects_are_forbidden(self):
         self.assertIsNone(gw._NoCrossOriginRedirect().redirect_request(None,None,302,"redirect",{},"https://evil.example/path"))
@@ -595,7 +661,7 @@ class CommentHistoryTests(unittest.TestCase):
             with self.assertRaisesRegex(gw.Refused, "read budget"):
                 gw.read_comment_history("t")
 
-    def test_daily_budget_checks_later_pages_even_above_100_comments(self):
+    def test_replay_checks_later_pages_even_above_100_comments(self):
         history = [{"id": i, "user":{"login":"nobody"}, "body":""} for i in range(1,122)]
         history[-1] = {"id":121, "user":{"login":"github-actions[bot]"},
                        "body":"### DeepSeek実行受付\n\nGitHub comment #42"}
@@ -606,7 +672,7 @@ class CommentHistoryTests(unittest.TestCase):
             return history[(page-1)*size:page*size]
         with patch.dict(os.environ, {"DEEPSEEK_DAILY_LIMIT":"20"}), patch.object(gw, "request_json", side_effect=remote):
             with self.assertRaisesRegex(gw.Refused, "already answered"):
-                gw.admission_budget("t",42)
+                gw.admission_replay("t",42)
 
 if __name__ == "__main__":
     unittest.main()
