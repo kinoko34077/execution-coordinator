@@ -37,7 +37,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable
 
 from .actions_gateway import MutationOutcomeUnknown
-from .bootstrap_pickup import ControlListingError, canonical_read_classifier
+from .bootstrap_pickup import DEVFLOW, ControlListingError, canonical_read_classifier
 
 PICKUP_KEYS = frozenset({
     "target",
@@ -265,6 +265,18 @@ def handle(
     }
 
 
+def pickup_read_token(target_repository: str | None, lane_token: str, private_read_token: str | None) -> str:
+    """Keep the public Devflow target independent of the optional private reader.
+
+    The existing lane token is the documented public-reader route. Other exact
+    targets and portfolio discovery retain the established credential choice.
+    No retry, permission change or unauthenticated fallback is introduced.
+    """
+    if target_repository == DEVFLOW:
+        return lane_token
+    return private_read_token or lane_token
+
+
 def main() -> int:  # pragma: no cover - exercised by the workflow
     from .actions_gateway import ActionsMutationGateway
     from .bootstrap_pickup import (
@@ -281,13 +293,11 @@ def main() -> int:  # pragma: no cover - exercised by the workflow
     lane_token = os.environ["GITHUB_TOKEN"]
     # Reads of private managed repositories need a separately provisioned
     # read token (Human-gated); public targets work with the workflow token.
-    read_token = os.environ.get("COORDINATOR_READ_TOKEN") or lane_token
+    private_read_token = os.environ.get("COORDINATOR_READ_TOKEN")
     repository = os.environ["GITHUB_REPOSITORY"]
     tools = load_devflow_tools(os.environ["DEVFLOW_PATH"])
     core = tools.devflow_mcp_core
     state = GitHubStateStore(token=lane_token, repository=repository, issue_number=3)
-    reader = GitHubIssueReader(token=read_token)
-    github_reader = core.GitHubReader(token=read_token)
     now = datetime.now(timezone.utc).replace(microsecond=0)
 
     def gateway() -> ActionsMutationGateway:
@@ -295,6 +305,9 @@ def main() -> int:  # pragma: no cover - exercised by the workflow
 
     def pickup(**kwargs: Any) -> dict[str, Any]:
         target_repository = kwargs.get("target_repository")
+        read_token = pickup_read_token(target_repository, lane_token, private_read_token)
+        reader = GitHubIssueReader(token=read_token)
+        github_reader = core.GitHubReader(token=read_token)
         if target_repository is None:
             controls = list_control_documents(
                 read_token, reader, core=core, github_reader=github_reader
