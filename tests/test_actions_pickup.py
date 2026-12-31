@@ -14,6 +14,7 @@ from execution_coordinator.actions_pickup import (
     format_reply,
     handle,
     parse_command,
+    pickup_read_token,
 )
 
 NOW = datetime(2026, 9, 28, 17, 0, tzinfo=timezone.utc)
@@ -52,6 +53,41 @@ WORKCLASS_PICKUP = (
 
 def event(body, association="OWNER", actor_id=79015263):
     return {"comment": {"id": 12345, "body": body, "author_association": association, "user": {"id": actor_id, "login": "kinoko34077"}}, "issue": {"number": 1}}
+
+
+class PickupReadTokenTests(unittest.TestCase):
+    def test_exact_public_devflow_uses_existing_lane_before_read(self):
+        self.assertEqual(pickup_read_token("kinoko34077/devflow", "lane", "private"), "lane")
+        self.assertEqual(pickup_read_token("kinoko34077/devflow", "lane", None), "lane")
+
+    def test_other_targets_and_portfolio_keep_existing_selection(self):
+        for target in (None, "kinoko34077/personal-3d-museum", "kinoko34077/execution-coordinator", "other/devflow"):
+            with self.subTest(target=target):
+                self.assertEqual(pickup_read_token(target, "lane", "private"), "private")
+                self.assertEqual(pickup_read_token(target, "lane", None), "lane")
+
+    def test_entrypoint_constructs_both_readers_from_lane_for_exact_public_target(self):
+        import json
+        from unittest.mock import Mock, mock_open, patch
+        from execution_coordinator.actions_pickup import main
+        tools = types.SimpleNamespace(**vars(TOOLS), devflow_mcp_core=types.SimpleNamespace(GitHubReader=Mock()))
+        env = {"GITHUB_EVENT_PATH": "event.json", "GITHUB_TOKEN": "lane", "COORDINATOR_READ_TOKEN": "private",
+               "GITHUB_REPOSITORY": "kinoko34077/execution-coordinator", "DEVFLOW_PATH": "devflow"}
+        with patch.dict("os.environ", env, clear=True), \
+             patch("builtins.open", mock_open(read_data=json.dumps(event(WORKCLASS_PICKUP)))), \
+             patch("execution_coordinator.bootstrap_pickup.load_devflow_tools", return_value=tools), \
+             patch("execution_coordinator.discovery.GitHubIssueReader") as issue_reader, \
+             patch("execution_coordinator.github_state.GitHubStateStore"), \
+             patch("execution_coordinator.bootstrap_pickup.list_exact_control_document", return_value=()) as exact, \
+             patch("execution_coordinator.bootstrap_pickup.run_pickup", return_value={"claim_id": None, "result": {"disposition": "NO_ELIGIBLE_WORK"}}) as pickup, \
+             patch("execution_coordinator.actions_gateway.ActionsMutationGateway") as mutation, \
+             patch("urllib.request.urlopen"):
+            self.assertEqual(main(), 0)
+        issue_reader.assert_called_once_with(token="lane")
+        tools.devflow_mcp_core.GitHubReader.assert_called_once_with(token="lane")
+        exact.assert_called_once()
+        pickup.assert_called_once()
+        mutation.assert_not_called()
 
 
 class ControlDiagnosticTransportTests(unittest.TestCase):
