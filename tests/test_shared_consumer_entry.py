@@ -22,6 +22,13 @@ TERMS = ("Peak hours are 01:00 - 04:00 and 06:00 - 10:00 UTC, "
          "All other hours are off-peak, including weekends and Chinese public holidays in full.")
 
 
+PRICE_TABLE = ("MODEL deepseek-flash (1) deepseek-v4-pro BASE URL (OpenAI Format) "
+               "CONTEXT LENGTH 1M MAX OUTPUT MAXIMUM: 384K "
+               "PRICING (2) 1M INPUT TOKENS (CACHE HIT) OFF-PEAK $0.003 $0.022 PEAK $0.006 $0.044 "
+               "1M INPUT TOKENS (CACHE MISS) OFF-PEAK $0.15 $0.66 PEAK $0.3 $1.32 "
+               "1M OUTPUT TOKENS OFF-PEAK $0.6 $1.98 PEAK $1.2 $3.96 Concurrency Limit (3)")
+
+
 class ConsumerEntryTests(unittest.TestCase):
     def setUp(self):
         for name in ("bundled_notice", "bundled_pricing"):
@@ -37,7 +44,7 @@ class ConsumerEntryTests(unittest.TestCase):
             calls.append(("price", url))
             if not pricing_available:
                 raise TimeoutError()
-            page = OfficialPage(url, TERMS, clock[0], "a"*64)
+            page = OfficialPage(url, PRICE_TABLE+" "+TERMS, clock[0], "a"*64)
             return _attach(page, "official-page", page._evidence_key())
         def load(year):
             calls.append(("holiday", year))
@@ -112,7 +119,11 @@ class ConsumerEntryTests(unittest.TestCase):
                 policy, calls, _ = self.policy(instant, holidays_available=holiday_ok)
                 row = origin()
                 model_calls = []
+                balance_calls = []
                 def request(url, **kwargs):
+                    if url == q.gw.DEEPSEEK_BALANCE:
+                        balance_calls.append(url)
+                        return {"is_available":True,"balance_infos":[{"currency":"USD","total_balance":"1.98"}]}
                     if url == q.gw.DEEPSEEK:
                         model_calls.append(kwargs["data"])
                         return {"choices": [{"finish_reason": "stop", "message": {"content": "mock result"}}]}
@@ -125,6 +136,7 @@ class ConsumerEntryTests(unittest.TestCase):
                      patch.object(q.gw, "publish") as reservation:
                     reply = q.scheduled_once("fake-github", "fake-key", [row, queued(row)])
                 self.assertEqual(bool(model_calls), permitted)
+                self.assertEqual(len(balance_calls), int(permitted))
                 self.assertEqual(reservation.call_count, int(permitted))
                 self.assertEqual(reply is not None, permitted)
                 self.assertEqual(sum(k == "price" for k, _ in calls), 1)

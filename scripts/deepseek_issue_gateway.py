@@ -5,13 +5,15 @@ import json
 import os
 import re
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 import urllib.error
 import urllib.request
 
 HUB = "https://api.github.com"
 DEEPSEEK = "https://api.deepseek.com/chat/completions"
+DEEPSEEK_BALANCE = "https://api.deepseek.com/user/balance"
 OWNER = "kinoko34077"
 BOT = "chatgpt-codex-connector[bot]"
 ISSUE_NUMBER = 162
@@ -39,7 +41,7 @@ REVIEW_FILE_PAGE_SIZES = (100, 50, 25, 5, 1)
 REVIEW_FILE_READ_LIMIT = 100
 # Native non-thinking default, pinned to avoid unannounced spending changes.
 MODEL_OUTPUT_TOKENS = 8192
-DAILY_LIMIT_DEFAULT = 20
+MAX_REQUEST_AGE = timedelta(days=3)
 COMMENT_HISTORY_LIMIT = 1000
 COMMENT_READ_LIMIT = 100
 COMMENT_PAGE_SIZES = (20, 10, 5, 1)
@@ -50,6 +52,7 @@ if _POLICY_SOURCE not in sys.path:
     sys.path.insert(0, _POLICY_SOURCE)
 from kinotch_time_policy.runtime import DeepSeekTimePolicy
 from kinotch_time_policy.deepseek_pricing import LOW_PRICE_MODEL
+from kinotch_time_policy.storage import _unique_object
 
 _TIME_POLICY = DeepSeekTimePolicy(require_lowest_flash=True)
 
@@ -93,7 +96,8 @@ def policy_check(enabled: str) -> None:
 
 
 def request_json(url: str, *, token: str = "", data: dict | None = None) -> dict | list:
-    headers = {"Accept": "application/vnd.github+json", "User-Agent": "kinotch-deepseek-issue-v1"}
+    headers = {"Accept": "application/json" if url == DEEPSEEK_BALANCE else "application/vnd.github+json",
+               "User-Agent": "kinotch-deepseek-issue-v1"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     content = None
@@ -118,6 +122,8 @@ def request_json(url: str, *, token: str = "", data: dict | None = None) -> dict
             raw = resp.read(response_limit + 1)
         if len(raw) > response_limit:
             raise ResponseTooLarge("remote response too large")
+        if url == DEEPSEEK_BALANCE:
+            return json.loads(raw, object_pairs_hook=_unique_object)
         return json.loads(raw)
     except urllib.error.HTTPError as exc:
         # Never expose body, headers or a credential-bearing endpoint.
@@ -262,24 +268,32 @@ def receipt_envelope(body: str) -> tuple[str, int, str | None] | None:
     return None
 
 
-def admission_budget(gh_token: str, source_id: object) -> None:
-    """Reject duplicate event delivery or an unexpected burst of one-off calls.
-
-    This is an optional guard over ordinary issue comments, not a credit ledger.
-    If complete, bounded history cannot be established, fail closed.
-    """
+def fresh_request(row: dict, now: datetime | None = None) -> bool:
+    """The same existing 72-hour source validity bounds replay history."""
+    stamp = row.get("created_at")
+    if not isinstance(stamp, str):
+        return False
     try:
-        limit = int(os.environ.get("DEEPSEEK_DAILY_LIMIT", str(DAILY_LIMIT_DEFAULT)))
+        submitted = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
     except ValueError:
-        raise Refused("invalid daily limit setting") from None
-    if not 1 <= limit <= 100:
-        raise Refused("daily limit out of range")
-    today = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
-    since = today.strftime("%Y-%m-%dT%H:%M:%SZ")
-    history = read_comment_history(gh_token, since=since)
+        return False
+    if submitted.tzinfo is None:
+        return False
+    present = now or datetime.now(timezone.utc)
+    return timedelta(0) <= present.astimezone(timezone.utc) - submitted.astimezone(timezone.utc) <= MAX_REQUEST_AGE
+
+
+def admission_replay(gh_token: str, source_id: object, *, history: list[dict] | None = None) -> None:
+    """Preserve exact one-use receipt checks, without a daily request count.
+
+    The serialized queue supplies its complete existing source-valid history.
+    Legacy direct entry reads the same bounded interval independently.
+    """
     if type(source_id) is not int or source_id <= 0:
         raise Refused("invalid source comment id")
-    used = 0
+    if history is None:
+        floor = datetime.now(timezone.utc) - MAX_REQUEST_AGE - timedelta(seconds=1)
+        history = read_comment_history(gh_token, since=floor.strftime("%Y-%m-%dT%H:%M:%SZ"))
     for item in history:
         if not isinstance(item, dict):
             raise Refused("invalid comment history")
@@ -289,15 +303,42 @@ def admission_budget(gh_token: str, source_id: object) -> None:
         if not isinstance(body, str):
             raise Refused("invalid stored comment")
         receipt = receipt_envelope(body)
-        if receipt is None:
-            continue
-        kind, receipt_id, _ = receipt
-        if kind == "started":
-            used += 1
-        if kind in ("started", "finished") and receipt_id == source_id:
+        if receipt is not None and receipt[0] in ("started", "finished") and receipt[1] == source_id:
             raise Refused("event already answered; replay refused")
-    if used >= limit:
-        raise Refused("daily DeepSeek request limit reached")
+
+
+def require_prepaid_balance(api_key: str, max_output_tokens: int) -> tuple[str, Decimal]:
+    """One authorized read-only balance check at an actual serialized paid start.
+
+    Official 402 protects an exhausted balance; in-flight overshoot is not
+    documented as impossible. Refuse this start if the current exact-currency
+    prepaid balance cannot cover the conservative request upper bound.
+    Never log balances, credentials, or retry a model request.
+    """
+    bound = _TIME_POLICY.current_flash_cost_bound(max_output_tokens)
+    result = request_json(DEEPSEEK_BALANCE, token=api_key)
+    if not isinstance(result, dict) or result.get("is_available") is not True:
+        raise Refused("DeepSeek prepaid balance unavailable; no model request")
+    rows = result.get("balance_infos")
+    if not isinstance(rows, list) or not rows or any(not isinstance(row, dict) for row in rows):
+        raise Refused("DeepSeek prepaid balance invalid; no model request")
+    currencies = [row.get("currency") for row in rows]
+    if any(type(c) is not str or c not in ("USD", "CNY") for c in currencies) or len(set(currencies)) != len(currencies):
+        raise Refused("DeepSeek prepaid balance currency unverified; no model request")
+    if bound is None or bound[0] not in currencies:
+        if len(currencies) != 1:
+            raise Refused("DeepSeek prepaid balance currency unverified; no model request")
+        bound = _TIME_POLICY.current_flash_cost_bound(max_output_tokens, currencies[0], acquire_currency=True)
+    if bound is None or bound[0] not in currencies:
+        raise Refused("DeepSeek request cost bound unavailable for balance currency; no model request")
+    currency, cost = bound
+    matches = [row for row in rows if row.get("currency") == currency]
+    value = matches[0].get("total_balance")
+    if not isinstance(value, str) or re.fullmatch(r"[0-9]{1,18}(?:\.[0-9]{1,18})?", value) is None:
+        raise Refused("DeepSeek prepaid balance invalid; no model request")
+    if Decimal(value) < cost:
+        raise Refused("DeepSeek prepaid balance below conservative request cost; no model request")
+    return bound
 
 
 def review_prompt(ref: str, gh_token: str) -> tuple[str, str, str]:
@@ -457,6 +498,11 @@ def deepseek_complete(prompt: str, api_key: str, *, review: bool) -> tuple[str, 
             {"role": "user", "content": prompt},
         ],
     }
+    admitted_bound = require_prepaid_balance(api_key, payload["max_tokens"])
+    # The balance GET may cross the existing timing or price-evidence boundary.
+    policy_check(os.environ.get("DEEPSEEK_ENABLED", "true"))
+    if _TIME_POLICY.current_flash_cost_bound(payload["max_tokens"], admitted_bound[0]) != admitted_bound:
+        raise Refused("DeepSeek request cost bound changed; no model request")
     result = request_json(DEEPSEEK, token=api_key, data=payload)
     if not isinstance(result, dict):
         raise Refused("unexpected model response")
@@ -512,7 +558,9 @@ def run(event: dict, actor: str, gh_token: str, ds_key: str) -> str | None:
     if not gh_token:
         raise Refused("GITHUB_TOKEN missing")
     policy_check(os.environ.get("DEEPSEEK_ENABLED", "true"))
-    admission_budget(gh_token, (event.get("comment") or {}).get("id"))
+    if not fresh_request(event.get("comment") or {}):
+        raise Refused("DeepSeek source expired; no model request")
+    admission_replay(gh_token, (event.get("comment") or {}).get("id"))
     if mode == "ask":
         # Reserve a one-use request before network invocation; reruns cannot re-bill.
         if not ds_key:

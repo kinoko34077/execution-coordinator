@@ -127,7 +127,7 @@ class TargetedWakeTests(unittest.TestCase):
         edited = {**row, "body": "/deepseek ask different"}
         with patch.dict(os.environ, {"DEEPSEEK_ENABLED": "true"}), \
              patch.object(q.gw, "offpeak_allowed", return_value=True), \
-             patch.object(q.gw, "deepseek_complete") as model, patch.object(q.gw, "admission_budget") as budget:
+             patch.object(q.gw, "deepseek_complete") as model, patch.object(q.gw, "admission_replay") as budget:
             reply = q.scheduled_once("t", "k", [edited, queued(row)], expected_source=101)
             self.assertIn("依頼無効", reply)
             model.assert_not_called(); budget.assert_not_called()
@@ -183,7 +183,7 @@ class QueueAdmissionTests(unittest.TestCase):
             model.assert_not_called()
         with patch.dict(os.environ, {"DEEPSEEK_MULTILINE_ASK_AFTER": cutoff, "DEEPSEEK_ENABLED": "true"}), \
              patch.object(q.gw, "offpeak_allowed", return_value=True), \
-             patch.object(q.gw, "admission_budget"), patch.object(q.gw, "publish") as publisher, \
+             patch.object(q.gw, "admission_replay"), patch.object(q.gw, "publish") as publisher, \
              patch.object(q.gw, "deepseek_complete", return_value=("mock reply", {})) as model:
             rows = [row, bot(receipt)]
             # Normalized body includes exact inner CR/LF, not rewritten text.
@@ -264,7 +264,7 @@ class QueueAdmissionTests(unittest.TestCase):
         rows = [row, queued(row)]
         with patch.dict(os.environ, {"DEEPSEEK_ENABLED": "true"}), \
              patch.object(q.gw, "offpeak_allowed", return_value=True), \
-             patch.object(q.gw, "admission_budget"), \
+             patch.object(q.gw, "admission_replay"), \
              patch.object(q.gw, "deepseek_complete", return_value=("mock answer", {"total_tokens": 4})) as model, \
              patch.object(q.gw, "publish") as publisher:
             reply = q.scheduled_once("t", "k", rows)
@@ -279,7 +279,7 @@ class QueueAdmissionTests(unittest.TestCase):
         answer = "長" * q.gw.MAX_OUTPUT
         with patch.dict(os.environ, {"DEEPSEEK_ENABLED": "true"}), \
              patch.object(q.gw, "offpeak_allowed", return_value=True), \
-             patch.object(q.gw, "admission_budget"), \
+             patch.object(q.gw, "admission_replay"), \
              patch.object(q.gw, "deepseek_complete", return_value=(answer, {"completion_tokens": 8192})) as model, \
              patch.object(q.gw, "request_json") as transport:
             reply = q.scheduled_once("fixture", "key", rows)
@@ -296,7 +296,7 @@ class QueueAdmissionTests(unittest.TestCase):
         err = q.gw.IncompleteModelOutput("length", {"completion_tokens":600}, "partial")
         with patch.dict(os.environ, {"DEEPSEEK_ENABLED":"true"}), \
              patch.object(q.gw, "offpeak_allowed", return_value=True), \
-             patch.object(q.gw, "admission_budget"), \
+             patch.object(q.gw, "admission_replay"), \
              patch.object(q.gw, "deepseek_complete", side_effect=err) as model, \
              patch.object(q.gw, "publish") as publisher:
             reply = q.scheduled_once("t","k",rows)
@@ -319,7 +319,7 @@ class QueueAdmissionTests(unittest.TestCase):
                 args = {"side_effect":[True,current]}
                 with patch.dict(os.environ, {"DEEPSEEK_ENABLED":"true"}), \
                      patch.object(q.gw, "offpeak_allowed", return_value=True), \
-                     patch.object(q.gw, "admission_budget"), \
+                     patch.object(q.gw, "admission_replay"), \
                      patch.object(q.gw, "review_prompt", return_value=("prompt",head,ref)), \
                      patch.object(q.gw, "deepseek_complete", side_effect=err) as model, \
                      patch.object(q.gw, "still_current", **args) as check, \
@@ -340,7 +340,7 @@ class QueueAdmissionTests(unittest.TestCase):
         for outcome in (False, q.gw.Refused("unavailable")):
             args = {"side_effect":outcome} if isinstance(outcome, Exception) else {"return_value":outcome}
             with self.subTest(outcome=outcome), patch.object(q.gw,"offpeak_allowed",return_value=True), \
-                 patch.object(q.gw,"admission_budget"), patch.object(q.gw,"publish") as publisher, \
+                 patch.object(q.gw,"admission_replay"), patch.object(q.gw,"publish") as publisher, \
                  patch.object(q.gw,"review_prompt",return_value=("prompt","a"*40,ref)), \
                  patch.object(q.gw,"still_current",**args), patch.object(q.gw,"deepseek_complete") as model:
                 reply = q.run_one(row,"t","k",[row,queued(row)])
@@ -410,7 +410,7 @@ class QueueAdmissionTests(unittest.TestCase):
                        "<!-- dsc:v1 id=202 -->"):
             with self.subTest(marker=marker), patch.dict(os.environ, {"DEEPSEEK_ENABLED":"true"}), \
                  patch.object(q.gw, "offpeak_allowed", return_value=True), \
-                 patch.object(q.gw, "policy_check"), patch.object(q.gw, "admission_budget"), \
+                 patch.object(q.gw, "policy_check"), patch.object(q.gw, "admission_replay"), \
                  patch.object(q.gw, "deepseek_complete", return_value=(marker, {"total_tokens":4})), \
                  patch.object(q.gw, "publish"):
                 # Production run_one inserts untrusted model output into its
@@ -511,7 +511,7 @@ class QueueAdmissionTests(unittest.TestCase):
         row = origin()
         with patch.object(q, "fresh_request", side_effect=[True, False]), \
              patch.object(q.gw, "offpeak_allowed", return_value=True), \
-             patch.object(q.gw, "admission_budget"), patch.object(q.gw, "publish") as publisher, \
+             patch.object(q.gw, "admission_replay"), patch.object(q.gw, "publish") as publisher, \
              patch.object(q.gw, "deepseek_complete") as model:
             reply = q.run_one(row, "t", "k", [row])
         self.assertIn("期限切れ", reply)
