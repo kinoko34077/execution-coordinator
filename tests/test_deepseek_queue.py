@@ -586,6 +586,35 @@ class QueueAdmissionTests(unittest.TestCase):
                 timing.assert_not_called()
                 publisher.assert_not_called()
 
+    def test_scheduled_scan_parses_each_receipt_once(self):
+        requests = [origin(101), origin(102), origin(103)]
+        receipts = [bot("<!-- dsd:v1 id=101 -->"),
+                    bot("### DeepSeek実行受付\n\nGitHub comment #102\n\n"),
+                    bot("<!-- dsc:v1 id=103 -->")]
+        rows = requests + receipts
+        with patch.dict(os.environ, {"DEEPSEEK_ENABLED": "true"}), \
+             patch.object(q.gw, "receipt_envelope", wraps=q.gw.receipt_envelope) as parse, \
+             patch.object(q.gw, "offpeak_allowed") as timing, \
+             patch.object(q, "run_one") as run:
+            self.assertIsNone(q.scheduled_once("t", "k", rows))
+            self.assertEqual(parse.call_count, len(receipts))
+            timing.assert_not_called()
+            run.assert_not_called()
+
+    def test_scheduled_index_strict_and_selects_first_eligible(self):
+        first, second, later = origin(101), origin(102), origin(103)
+        rows = [later, first, second, queued(later), queued(second),
+                queued(first), bot("<!-- dsd:v1 id=101 -->")]
+        with patch.dict(os.environ, {"DEEPSEEK_ENABLED": "true"}), \
+             patch.object(q.gw, "offpeak_allowed", return_value=True), \
+             patch.object(q, "run_one", return_value="selected") as run:
+            self.assertEqual(q.scheduled_once("t", "k", rows), "selected")
+            run.assert_called_once_with(second, "t", "k", rows)
+            run.reset_mock()
+            with self.assertRaises(q.gw.Refused):
+                q.scheduled_once("t", "k", rows + [bot("<!-- dsd:v1 id=999 invalid -->")])
+            run.assert_not_called()
+
     def test_empty_or_expired_queue_skips_pricing(self):
         row = origin()
         row["created_at"] = (datetime.now(timezone.utc) - timedelta(days=4)).isoformat()
