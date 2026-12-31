@@ -58,7 +58,6 @@ def _queue_states(rows: list[dict]) -> dict[int, tuple[str, str | None]]:
 def state(rows: list[dict], source: int) -> tuple[str, str | None]:
     return _queue_states(rows).get(source, ("new", None))
 
-
 _SUCCESS_HEADER = re.compile(r"<!-- dsd-completion:v1 result=success sha=([0-9a-f]{64}) -->")
 
 
