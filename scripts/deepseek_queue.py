@@ -67,6 +67,78 @@ def state(rows: list[dict], source: int) -> tuple[str, str | None]:
     return ("new", None)
 
 
+_SUCCESS_HEADER = re.compile(r"<!-- dsd-completion:v1 result=success sha=([0-9a-f]{64}) -->")
+
+
+def successful_completion(rows: list[dict], source: int) -> tuple[int, int] | None:
+    """Project a verified success occurrence from the existing complete #162 history.
+
+    This is distinct from state()'s one-use terminal fence. The caller must
+    supply the authenticated, complete history (records()), and persist the
+    returned (source ID, terminal comment ID) once in its existing state.
+    Legacy, failed or ambiguous terminals never count as success. No writes,
+    retries, model calls or counter/next-mode decisions are performed here.
+    """
+    if type(source) is not int or source <= 0 or any(not isinstance(row, dict) for row in rows):
+        return None
+    origins = [row for row in rows if row.get("id") == source]
+    if len(origins) != 1:
+        return None
+    origin = origins[0]
+    if not isinstance(origin.get("user"), dict):
+        return None
+    command = parsed(origin)
+    if command is None:
+        return None
+    if not isinstance(origin.get("created_at"), str) or origin.get("created_at") != origin.get("updated_at"):
+        return None
+    expected = digest(origin)
+    starts: list[int] = []
+    finishes: list[int] = []
+    queues = 0
+    for row in rows:
+        user = row.get("user")
+        if not isinstance(user, dict) or user.get("login") != "github-actions[bot]":
+            continue
+        try:
+            envelope = gw.receipt_envelope(row.get("body"), source_scope=source)
+        except gw.Refused:
+            return None
+        if envelope is None or envelope[1] != source:
+            continue
+        # Authoritative receipt identity, not arbitrary model text or a
+        # caller-supplied claim that a job exited successfully.
+        receipt_id = row.get("id")
+        if (user.get("id") != 41898282 or type(receipt_id) is not int or receipt_id <= source
+                or not isinstance(row.get("created_at"), str)
+                or row.get("created_at") != row.get("updated_at")):
+            return None
+        kind, _, sha = envelope
+        if kind == "cancelled":
+            return None
+        if kind == "queued":
+            queues += 1
+            if queues > 1 or sha != expected:
+                return None
+        elif kind == "started":
+            starts.append(receipt_id)
+        elif kind == "finished":
+            # The marker is the generated second line, *before* the model
+            # body. Never scan the remaining text for markers or conclusions.
+            header = row["body"].split("\n", 3)
+            if len(header) < 4:
+                return None
+            match = _SUCCESS_HEADER.fullmatch(header[1])
+            heading = ("### DeepSeek応答（参考情報）" if command[0] == "ask"
+                       else f"### DeepSeek参考レビュー — {command[1]}")
+            if match is None or match.group(1) != expected or header[2] != heading:
+                return None
+            finishes.append(receipt_id)
+    if len(starts) != 1 or len(finishes) != 1 or starts[0] >= finishes[0]:
+        return None
+    return source, finishes[0]
+
+
 def cancellation_target(event: dict, actor: str) -> int | None:
     comment = event.get("comment") or {}
     body = comment.get("body")
@@ -168,7 +240,9 @@ def run_one(original: dict, token: str, key: str, rows: list[dict]) -> str | Non
                       f"\n\n{text}\n\n正式GitHub Reviewではありません。")
         else:
             output = f"### DeepSeek応答（参考情報）\n\n{text}"
-        return (f"<!-- dsd:v1 id={source} -->\n{output}\n\n"
+        return (f"<!-- dsd:v1 id={source} -->\n"
+                f"<!-- dsd-completion:v1 result=success sha={digest(original)} -->\n"
+                f"{output}\n\n"
                 f"依頼 #{source}; 使用トークン: {usage}")
     except gw.Refused as exc:
         return (f"<!-- dsd:v1 id={source} -->\n### DeepSeek実行失敗\n\n"

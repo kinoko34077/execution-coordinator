@@ -273,6 +273,92 @@ class QueueAdmissionTests(unittest.TestCase):
         self.assertEqual(model.call_count, 1)
         publisher.assert_called_once()
 
+    def test_success_projection_distinct_from_one_use_terminal(self):
+        row = origin()
+        row["updated_at"] = row["created_at"]
+        stamp = row["created_at"]
+        def receipt(body, source):
+            return {"id": source, "body": body, "created_at": stamp,
+                    "updated_at": stamp,
+                    "user": {"id": 41898282, "login": "github-actions[bot]"}}
+        started = receipt("### DeepSeek実行受付\n\nGitHub comment #101", 801)
+        with patch.object(q.gw, "offpeak_allowed", return_value=True), \
+             patch.object(q.gw, "admission_replay"), \
+             patch.object(q.gw, "policy_check"), \
+             patch.object(q.gw, "deepseek_complete", return_value=("real answer", {"total_tokens": 4})), \
+             patch.object(q.gw, "publish"):
+            reply = q.run_one(row, "t", "k", [row])
+        finished = receipt(reply, 802)
+        self.assertEqual(q.state([row, started, finished], 101)[0], "finished")
+        self.assertEqual(q.successful_completion([row, started, finished], 101), (101, 802))
+        self.assertEqual(q.successful_completion([finished, row, started], 101), (101, 802))
+        self.assertIsNone(q.successful_completion([row, started, finished, finished], 101))
+        self.assertIsNone(q.successful_completion([row, started, finished, {**finished, "id": 803}], 101))
+        self.assertIsNone(q.successful_completion([row, finished], 101))
+        self.assertIsNone(q.successful_completion([row, started], 101))
+        self.assertIsNone(q.successful_completion([row, started, finished], 202))
+        self.assertIsNone(q.successful_completion([row, started, started, finished], 101))
+        self.assertIsNone(q.successful_completion([row, started, None, finished], 101))
+        self.assertIsNone(q.successful_completion([row, started, {**finished, "user": {"id": 999, "login": "github-actions[bot]"}}], 101))
+        self.assertIsNone(q.successful_completion([row, started, {**finished, "updated_at": "edited"}], 101))
+        changed = {**row, "body": "/deepseek ask changed"}
+        self.assertIsNone(q.successful_completion([changed, started, finished], 101))
+        marker = reply.splitlines()[1]
+        for body in (
+            "<!-- dsd:v1 id=101 -->\n### DeepSeek応答（参考情報）\n\n" + marker,
+            "<!-- dsd:v1 id=101 -->\n### DeepSeek実行失敗\n\n" + marker,
+            "<!-- dsd:v1 id=101 -->\n" + marker + "\n" + marker + "\n### DeepSeek応答（参考情報）",
+            reply.replace(marker, marker.replace("success", "unknown")),
+            reply.replace(marker, marker.replace(q.digest(row), "0" * 64)),
+            reply.replace("### DeepSeek応答（参考情報）", "### DeepSeek依頼無効"),
+        ):
+            with self.subTest(body=body):
+                terminal = receipt(body, 802)
+                self.assertEqual(q.state([row, started, terminal], 101)[0], "finished")
+                self.assertIsNone(q.successful_completion([row, started, terminal], 101))
+        for malformed in (
+            "<!-- dsq:v1 id=202 sha=bad -->",
+            "<!-- dsd:v1 id=202 --> trailing",
+            "### DeepSeek実行受付\n\nGitHub comment #202 trailing",
+        ):
+            with self.subTest(unrelated_malformed=malformed):
+                other = receipt(malformed, 803)
+                self.assertEqual(q.successful_completion([row, started, finished, other], 101), (101, 802))
+                # Existing admission semantics intentionally remain strict.
+                with self.assertRaises(q.gw.Refused):
+                    q.state([row, started, finished, other], 101)
+                same = receipt(malformed.replace("202", "101"), 803)
+                self.assertIsNone(q.successful_completion([row, started, finished, same], 101))
+        for malformed in ("<!-- dsd:v1 id=202oops -->", "<!-- dsq:v1 id=unknown sha=bad -->",
+                          "### DeepSeek実行受付\n\nGitHub comment #202oops"):
+            self.assertIsNone(q.successful_completion([row, started, finished, receipt(malformed, 803)], 101))
+        cancelled = receipt("<!-- dsc:v1 id=101 -->", 803)
+        self.assertIsNone(q.successful_completion([row, started, finished, cancelled], 101))
+
+    def test_review_success_only_after_exact_head_recheck(self):
+        ref = "kinoko34077/devflow#17"
+        head = "a" * 40
+        row = origin(body="/deepseek review " + ref)
+        row["updated_at"] = stamp = row["created_at"]
+        def receipt(body, source):
+            return {"id": source, "body": body, "created_at": stamp,
+                    "updated_at": stamp,
+                    "user": {"id": 41898282, "login": "github-actions[bot]"}}
+        started = receipt("### DeepSeek実行受付\n\nGitHub comment #101", 801)
+        for current in (True, False):
+            with self.subTest(current=current), \
+                 patch.object(q.gw, "offpeak_allowed", return_value=True), \
+                 patch.object(q.gw, "policy_check"), patch.object(q.gw, "admission_replay"), \
+                 patch.object(q.gw, "review_prompt", return_value=("prompt", head, ref)), \
+                 patch.object(q.gw, "still_current", side_effect=[True, current]), \
+                 patch.object(q.gw, "deepseek_complete", return_value=("answer", {"total_tokens": 4})), \
+                 patch.object(q.gw, "publish"):
+                reply = q.run_one(row, "t", "k", [row])
+                final = receipt(reply, 802)
+                self.assertEqual(q.successful_completion([row, started, final], 101),
+                                 (101, 802) if current else None)
+                self.assertEqual(q.state([row, started, final], 101)[0], "finished")
+
     def test_full_long_reply_keeps_receipt_and_never_replays(self):
         row = origin()
         rows = [row, queued(row)]
@@ -303,6 +389,7 @@ class QueueAdmissionTests(unittest.TestCase):
             self.assertIn("dsd:v1 id=101",reply)
             self.assertIn("部分応答（未完了",reply)
             self.assertIn("finish_reason=length",reply)
+            self.assertNotIn("dsd-completion:v1",reply)
             self.assertIn("completion_tokens",reply)
             self.assertNotIn("### DeepSeek応答（参考情報）",reply)
             self.assertIsNone(q.scheduled_once("t","k",rows + [bot(reply, source=801)]))
