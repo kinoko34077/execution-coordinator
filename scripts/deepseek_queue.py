@@ -59,16 +59,17 @@ def state(rows: list[dict], source: int) -> tuple[str, str | None]:
     return _queue_states(rows).get(source, ("new", None))
 
 _SUCCESS_HEADER = re.compile(r"<!-- dsd-completion:v1 result=success sha=([0-9a-f]{64}) -->")
+_NON_SUCCESS_HEADER = re.compile(r"<!-- dsd-nonsuccess:v1 result=(invalid|expired|review-unavailable|failed) sha=([0-9a-f]{64}) -->")
+_NON_SUCCESS_HEADINGS = {"invalid": "### DeepSeek依頼無効", "expired": "### DeepSeek依頼期限切れ",
+                         "review-unavailable": "### DeepSeekレビュー不可", "failed": "### DeepSeek実行失敗"}
 
 
-def successful_completion(rows: list[dict], source: int) -> tuple[int, int] | None:
-    """Project a verified success occurrence from the existing complete #162 history.
+def verified_terminal(rows: list[dict], source: int) -> tuple[int, int, str] | None:
+    """Read a source-bound terminal from authenticated complete #162 history.
 
-    This is distinct from state()'s one-use terminal fence. The caller must
-    supply the authenticated, complete history (records()), and persist the
-    returned (source ID, terminal comment ID) once in its existing state.
-    Legacy, failed or ambiguous terminals never count as success. No writes,
-    retries, model calls or counter/next-mode decisions are performed here.
+    The consumer owns reservation correlation and atomic one-use receipt save.
+    Raw cancellation, legacy dsd, missing/ambiguous evidence never release a
+    cycle. No writes, retries, model calls or scheduling are performed here.
     """
     if type(source) is not int or source <= 0 or any(not isinstance(row, dict) for row in rows):
         return None
@@ -85,8 +86,8 @@ def successful_completion(rows: list[dict], source: int) -> tuple[int, int] | No
         return None
     expected = digest(origin)
     starts: list[int] = []
-    finishes: list[int] = []
-    queues = 0
+    terminals: list[tuple[int, str]] = []
+    queues: list[int] = []
     for row in rows:
         user = row.get("user")
         if not isinstance(user, dict) or user.get("login") != "github-actions[bot]":
@@ -106,10 +107,14 @@ def successful_completion(rows: list[dict], source: int) -> tuple[int, int] | No
             return None
         kind, _, sha = envelope
         if kind == "cancelled":
-            return None
-        if kind == "queued":
-            queues += 1
-            if queues > 1 or sha != expected:
+            expected_cancel = (f"<!-- dsc:v1 id={source} -->\n### DeepSeek取り下げ完了\n\n"
+                               f"依頼 #{source} を取り下げました。")
+            if row["body"] != expected_cancel:
+                return None
+            terminals.append((receipt_id, "cancelled"))
+        elif kind == "queued":
+            queues.append(receipt_id)
+            if len(queues) > 1 or sha != expected:
                 return None
         elif kind == "started":
             starts.append(receipt_id)
@@ -122,12 +127,43 @@ def successful_completion(rows: list[dict], source: int) -> tuple[int, int] | No
             match = _SUCCESS_HEADER.fullmatch(header[1])
             heading = ("### DeepSeek応答（参考情報）" if command[0] == "ask"
                        else f"### DeepSeek参考レビュー — {command[1]}")
-            if match is None or match.group(1) != expected or header[2] != heading:
-                return None
-            finishes.append(receipt_id)
-    if len(starts) != 1 or len(finishes) != 1 or starts[0] >= finishes[0]:
+            if match is not None:
+                if match.group(1) != expected or header[2] != heading:
+                    return None
+                terminals.append((receipt_id, "success"))
+            else:
+                failure = _NON_SUCCESS_HEADER.fullmatch(header[1])
+                if failure is None or failure.group(2) != expected:
+                    return None
+                outcome = failure.group(1)
+                if (header[2] != _NON_SUCCESS_HEADINGS[outcome]
+                        or (outcome == "review-unavailable" and command[0] != "review")):
+                    return None
+                terminals.append((receipt_id, outcome))
+    if len(terminals) != 1:
         return None
-    return source, finishes[0]
+    terminal, outcome = terminals[0]
+    if outcome in ("success", "failed"):
+        if len(starts) != 1 or starts[0] >= terminal:
+            return None
+    elif starts:
+        return None
+    if outcome != "success" and queues and queues[0] >= (starts[0] if starts else terminal):
+        return None
+    return source, terminal, outcome
+
+
+def successful_completion(rows: list[dict], source: int) -> tuple[int, int] | None:
+    """Compatibility projection: only verified successes count as completion."""
+    terminal = verified_terminal(rows, source)
+    return terminal[:2] if terminal is not None and terminal[2] == "success" else None
+
+
+def _non_success_reply(original: dict, outcome: str, detail: str) -> str:
+    """A generated digest-bound failure marker, separate from success."""
+    return (f"<!-- dsd:v1 id={original['id']} -->\n"
+            f"<!-- dsd-nonsuccess:v1 result={outcome} sha={digest(original)} -->\n"
+            f"{_NON_SUCCESS_HEADINGS[outcome]}\n\n{detail}")
 
 
 def cancellation_target(event: dict, actor: str) -> int | None:
@@ -190,11 +226,9 @@ def run_one(original: dict, token: str, key: str, rows: list[dict]) -> str | Non
     if current in ("started", "cancelled", "finished"):
         return None
     if current == "queued" and saved != digest(original):
-        return (f"<!-- dsd:v1 id={source} -->\n### DeepSeek依頼無効\n\n"
-                f"依頼 #{source} は予約後に編集されました。")
+        return _non_success_reply(original, "invalid", f"依頼 #{source} は予約後に編集されました。")
     if not fresh_request(original):
-        return (f"<!-- dsd:v1 id={source} -->\n### DeepSeek依頼期限切れ\n\n"
-                f"依頼 #{source} は72時間の有効期限を超えたため実行しません。")
+        return _non_success_reply(original, "expired", f"依頼 #{source} は72時間の有効期限を超えたため実行しません。")
     if not gw.gate_enabled(os.environ.get("DEEPSEEK_ENABLED", "true")):
         return None
     if not gw.offpeak_allowed() or not key:
@@ -204,14 +238,13 @@ def run_one(original: dict, token: str, key: str, rows: list[dict]) -> str | Non
         try:
             prompt, head, label = gw.review_prompt(arg, token)
         except gw.Refused as exc:
-            return (f"<!-- dsd:v1 id={source} -->\n### DeepSeekレビュー不可\n\n{exc}")
+            return _non_success_reply(original, "review-unavailable", str(exc))
     else:
         prompt, head, label = arg, None, None
     gw.admission_replay(token, source, history=rows)
     # The preparation and budget read can themselves cross the expiry.
     if not fresh_request(original):
-        return (f"<!-- dsd:v1 id={source} -->\n### DeepSeek依頼期限切れ\n\n"
-                f"依頼 #{source} は実行しません。")
+        return _non_success_reply(original, "expired", f"依頼 #{source} は実行しません。")
     # Check off-peak and OFF again immediately before the irreversible reservation.
     # The DeepSeek transport repeats this check before its HTTPS request.
     gw.policy_check(os.environ.get("DEEPSEEK_ENABLED", "true"))
@@ -236,8 +269,8 @@ def run_one(original: dict, token: str, key: str, rows: list[dict]) -> str | Non
                 f"{output}\n\n"
                 f"依頼 #{source}; 使用トークン: {usage}")
     except gw.Refused as exc:
-        return (f"<!-- dsd:v1 id={source} -->\n### DeepSeek実行失敗\n\n"
-                f"依頼 #{source}: {gw.failure_details(exc, review_ref=arg if head is not None else None, head=head, gh_token=token)}。自動再試行はしません。")
+        return _non_success_reply(original, "failed",
+            f"依頼 #{source}: {gw.failure_details(exc, review_ref=arg if head is not None else None, head=head, gh_token=token)}。自動再試行はしません。")
 
 
 def observed_cancel_intent(rows: list[dict], origin: dict) -> bool:
