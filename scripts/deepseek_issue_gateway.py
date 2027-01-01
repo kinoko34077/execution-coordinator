@@ -21,7 +21,9 @@ COMMENTS_URL = f"{HUB}/repos/{OWNER}/execution-coordinator/issues/{ISSUE_NUMBER}
 COMMAND = re.compile(r"^/deepseek (status|ask|review)(?: ([^\r\n]*))?$")
 MULTILINE_ASK = re.compile(r"^/deepseek (ask) (.*)$", re.DOTALL)
 PR_REF = re.compile(r"^(kinoko34077/[A-Za-z0-9_.-]+)#([1-9][0-9]{0,7})$")
-MAX_INPUT = 5000
+MAX_INPUT = 5000  # legacy eligibility; retained for pre-cutover asks
+# Owner-approved forward-only size epoch (#162); never revive old invalid commands.
+ASK_WIDE_AFTER_UTC = "2027-01-01T06:03:49Z"
 # GitHub comments allow 65,536 characters. Keep space for the fixed receipt,
 # metadata and failure context; count sanitized text, not the raw answer.
 COMMENT_BODY_LIMIT = 65536
@@ -157,9 +159,8 @@ def admission(event: dict, actor: str) -> tuple[str, str] | None:
     return parse_command(comment.get("body"), comment.get("created_at"))
 
 
-def _multiline_after_cutover(created_at: object) -> bool:
-    """Only new syntax requires a separately adopted, forward-only UTC epoch."""
-    cutoff = os.environ.get("DEEPSEEK_MULTILINE_ASK_AFTER", "")
+def _after_cutover(created_at: object, cutoff: str) -> bool:
+    """Only newly eligible syntax/size uses a forward-only UTC epoch."""
     # GitHub issue comments have second-precision UTC timestamps. Equality is
     # refused too: creation and activation within the same second are ambiguous.
     pattern = r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z"
@@ -171,9 +172,21 @@ def _multiline_after_cutover(created_at: object) -> bool:
         return False
 
 
+def _multiline_after_cutover(created_at: object) -> bool:
+    return _after_cutover(created_at, os.environ.get("DEEPSEEK_MULTILINE_ASK_AFTER", ""))
+
+
 def parse_command(body: object, created_at: object = None) -> tuple[str, str] | None:
-    """Preserve all previously valid command syntax; gate newly valid multi-line asks."""
-    if not isinstance(body, str) or len(body) > MAX_INPUT + 100:
+    """Preserve legacy syntax/eligibility; gate new asks by the native transport envelope."""
+    if not isinstance(body, str) or len(body) > COMMENT_BODY_LIMIT:
+        return None
+    # Reuse the existing review transport envelope, including the full raw
+    # command prefix/whitespace and its protocol/framing reserve. The prepaid
+    # cost bound remains based on verified provider context, not this size.
+    try:
+        if len(body.encode("utf-8")) + REVIEW_PROTOCOL_RESERVE > REVIEW_INPUT_BUDGET:
+            return None
+    except UnicodeEncodeError:
         return None
     normalized = body.strip()
     match = COMMAND.fullmatch(normalized)
@@ -189,7 +202,10 @@ def parse_command(body: object, created_at: object = None) -> tuple[str, str] | 
     mode, arg = match.group(1), (match.group(2) or "").strip()
     if mode == "status" and arg:
         return None
-    if mode == "ask" and (not arg or len(arg) > MAX_INPUT):
+    if mode == "ask" and not arg:
+        return None
+    legacy_size = len(body) <= MAX_INPUT + 100 and (mode != "ask" or len(arg) <= MAX_INPUT)
+    if not legacy_size and (mode != "ask" or not _after_cutover(created_at, ASK_WIDE_AFTER_UTC)):
         return None
     if mode == "review" and not PR_REF.fullmatch(arg):
         return None
