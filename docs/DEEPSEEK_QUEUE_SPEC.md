@@ -33,5 +33,7 @@ OFF、キー、低価格固定モデル、価格、開始時間、72時間、本
 
 `scripts.deepseek_queue.successful_completion(rows, source)` は、既存 `records()` の認証済み完全履歴からだけ `(source_comment_id, terminal_comment_id)` を返す読取専用投影。真正owner原文・固定botの発行済みSTARTと一意の成功終端・元本文digestを照合し、旧終端、編集、重複、不明、取消、失敗などは成功として扱わない。任意モデル本文は解析しない。他sourceと確実に識別できる不正receiptは当該成功投影を妨げず、同一source・対象不明は保留する（従来の予約判定の厳密性は不変）。共通側はこの既存識別子を永続状態で一度だけ消費する。共通カウンタ、線形/再判断、抽選、起動・復旧の実装や権限・成果品質の受入はこの投影に含めない。
 
+`verified_terminal(rows, source)` は同じ認証済み完全履歴・厳格なsource/bot identity・digest・一意終端判定を再利用し、 `(source_comment_id, terminal_comment_id, outcome)` を返す。既存成功projectionはsuccessのみを返す互換入口のまま。新規非成功dsdは生成側の固定第2行 `<!-- dsd-nonsuccess:v1 result=<invalid|expired|review-unavailable|failed> sha=<元依頼本文digest> -->` と固定見出しを照合する。legacy dsdに後からその意味を付けず、raw取消だけ・欠落・不明・矛盾はNone。`failed` は真正START後、その他の非成功はSTARTなしを要求。`cancelled` は既存dsc生成固定全文・真正bot・START/別終端なしを要求し、raw候補取消では解放しない。変更済み原文や不一致queue SHAは不明のまま（再送しない）。実行時価格・キュー・一回性の従来receipt第一行は不変。共通側のactive run/generation/digestに未束縛なら、投影だけで解放・成功計数・再送を許可しない。
+
 ## レビュー送信前の対象再確認
 取得済みPR差分を送信する直前にも、同じ公開repository・open PR・head SHAを既存照合入口で確認する。取得不能・非公開化・head変更はモデル未送信の終端として保持し、予約を再利用しない。応答後の公開性/head再確認（部分応答を含む）も維持する。外部GitHub状態を原子的に固定する保証ではない。
