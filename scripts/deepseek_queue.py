@@ -271,9 +271,12 @@ def scheduled_once(token: str, key: str, rows: list[dict], *, expected_source: i
     for row in candidates:
         if states.get(row["id"], ("new", None))[0] == "queued":
             # A targeted wake cannot skip a predecessor or consume a different request.
-            if expected_source is not None:
-                if row["id"] != expected_source or observed_cancel_intent(rows, row):
-                    return None
+            if expected_source is not None and row["id"] != expected_source:
+                return None
+            # A current owner cancellation must inhibit every start path while
+            # the existing cancel event owns receipt publication. Preserve FIFO.
+            if observed_cancel_intent(rows, row):
+                return None
             if not gw.offpeak_allowed():
                 return None
             return run_one(row, token, key, rows)
@@ -331,6 +334,8 @@ def issue_event(event: dict, actor: str, token: str, key: str) -> str | None:
             or current.get("created_at") != original.get("created_at")
             or digest(current) != digest(original)):
         return "### DeepSeek依頼無効\n\n現在の原文と受付イベントが一致しません。"
+    if observed_cancel_intent(rows, current):
+        return None
     if not gw.offpeak_allowed():
         return queue_reply(current, rows)
     return run_one(current, token, key, rows)

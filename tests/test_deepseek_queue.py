@@ -122,6 +122,41 @@ class TargetedWakeTests(unittest.TestCase):
             self.assertEqual(q.scheduled_once("t", "k", pending, expected_source=101), "reply")
             self.assertEqual(run.call_count, 7)
 
+    def test_natural_schedule_holds_raw_cancel_then_advances_on_receipt(self):
+        row, other = origin(), origin(102)
+        pending = [row, queued(row), other, queued(other)]
+        cancel = origin(202, "/deepseek cancel 101")
+        with patch.dict(os.environ, {"DEEPSEEK_ENABLED": "true"}), \
+             patch.object(q.gw, "offpeak_allowed", return_value=True) as offpeak, \
+             patch.object(q, "run_one", return_value="reply") as run:
+            self.assertIsNone(q.scheduled_once("t", "k", pending + [cancel]))
+            run.assert_not_called(); offpeak.assert_not_called()
+            self.assertEqual(q.state(pending + [cancel], 101)[0], "queued")
+            # Existing cancellation event publishes the receipt; only then may
+            # ordinary FIFO advance. A targeted wake never substitutes a source.
+            receipt = bot("<!-- dsc:v1 id=101 -->")
+            completed = pending + [cancel, receipt]
+            self.assertIsNone(q.scheduled_once("t", "k", completed, expected_source=101))
+            self.assertEqual(q.scheduled_once("t", "k", completed), "reply")
+            run.assert_called_once_with(other, "t", "k", completed)
+
+    def test_delayed_ask_event_holds_owner_raw_cancel_before_queue_or_start(self):
+        row = origin()
+        cancel = origin(202, "/deepseek cancel 101")
+        with patch.dict(os.environ, {"DEEPSEEK_ENABLED": "true"}), \
+             patch.object(q, "records", return_value=[row, cancel]), \
+             patch.object(q.gw, "offpeak_allowed") as offpeak, \
+             patch.object(q, "run_one") as run, patch.object(q, "queue_reply") as queue:
+            self.assertIsNone(q.issue_event(webhook(row), "kinoko34077", "t", "k"))
+            offpeak.assert_not_called(); run.assert_not_called(); queue.assert_not_called()
+        unrelated = {**cancel, "user": {"login": "kinoko34077", "id": 99}}
+        with patch.dict(os.environ, {"DEEPSEEK_ENABLED": "true"}), \
+             patch.object(q, "records", return_value=[row, unrelated]), \
+             patch.object(q.gw, "offpeak_allowed", return_value=True), \
+             patch.object(q, "run_one", return_value="reply") as run:
+            self.assertEqual(q.issue_event(webhook(row), "kinoko34077", "t", "k"), "reply")
+            run.assert_called_once()
+
     def test_targeted_edited_pending_does_not_send(self):
         row = origin()
         edited = {**row, "body": "/deepseek ask different"}
