@@ -370,6 +370,59 @@ class QueueAdmissionTests(unittest.TestCase):
         cancelled = receipt("<!-- dsc:v1 id=101 -->", 803)
         self.assertIsNone(q.successful_completion([row, started, finished, cancelled], 101))
 
+    def test_verified_nonsuccess_terminal_requires_exact_source_and_phase(self):
+        row = origin()
+        row["updated_at"] = stamp = row["created_at"]
+        def receipt(body, ident):
+            return {"id": ident, "body": body, "created_at": stamp,
+                    "updated_at": stamp,
+                    "user": {"id": 41898282, "login": "github-actions[bot]"}}
+        started = receipt("### DeepSeek実行受付\n\nGitHub comment #101", 801)
+        with patch.object(q.gw, "offpeak_allowed", return_value=True), \
+             patch.object(q.gw, "policy_check"), patch.object(q.gw, "admission_replay"), \
+             patch.object(q.gw, "deepseek_complete", side_effect=q.gw.Refused("offline fixture")), \
+             patch.object(q.gw, "publish") as pub:
+            reply = q.run_one(row, "t", "k", [row])
+        pub.assert_called_once()
+        failed = receipt(reply, 802)
+        rows = [row, started, failed]
+        self.assertEqual(q.verified_terminal(rows, 101), (101, 802, "failed"))
+        self.assertIsNone(q.successful_completion(rows, 101))
+        self.assertIsNone(q.verified_terminal([row, failed], 101))
+        self.assertIsNone(q.verified_terminal([row, started], 101))
+        for wrong in ({**failed, "id": 800}, {**failed, "updated_at": "edited"},
+                      {**failed, "user": {"id": 999, "login": "github-actions[bot]"}},
+                      {**failed, "body": reply.replace(q.digest(row), "0"*64)},
+                      {**failed, "body": reply.replace("### DeepSeek実行失敗", "### DeepSeek依頼期限切れ")},
+                      {**failed, "body": "<!-- dsd:v1 id=101 -->\n### DeepSeek実行失敗\n\n" + reply.splitlines()[1]}):
+            self.assertIsNone(q.verified_terminal([row, started, wrong], 101))
+        self.assertIsNone(q.verified_terminal(rows + [failed], 101))
+
+    def test_verified_cancellation_and_prestart_terminals(self):
+        row = origin()
+        row["updated_at"] = stamp = row["created_at"]
+        def receipt(body, ident):
+            return {"id": ident, "body": body, "created_at": stamp,
+                    "updated_at": stamp,
+                    "user": {"id": 41898282, "login": "github-actions[bot]"}}
+        cancel = origin(202, "/deepseek cancel 101")
+        queued_row = receipt(queued(row)["body"], 700)
+        started = receipt("### DeepSeek実行受付\n\nGitHub comment #101", 801)
+        pending = [row, queued_row, cancel]
+        self.assertIsNone(q.verified_terminal(pending, 101))
+        cancelled = receipt(q.cancel_reply(101, pending), 802)
+        self.assertEqual(q.verified_terminal(pending + [cancelled], 101), (101, 802, "cancelled"))
+        self.assertIsNone(q.successful_completion(pending + [cancelled], 101))
+        self.assertIsNone(q.verified_terminal(pending + [started, cancelled], 101))
+        self.assertIsNone(q.verified_terminal(pending + [{**cancelled, "body": "<!-- dsc:v1 id=101 -->"}], 101))
+        with patch.object(q, "fresh_request", return_value=False), patch.object(q.gw, "publish") as pub:
+            expired = receipt(q.run_one(row, "t", "k", [row]), 803)
+        pub.assert_not_called()
+        self.assertEqual(q.verified_terminal([row, expired], 101), (101, 803, "expired"))
+        self.assertIsNone(q.verified_terminal([row, started, expired], 101))
+        self.assertIsNone(q.verified_terminal([row, expired, cancelled], 101))
+        self.assertIsNone(q.verified_terminal([row, expired, {**queued_row, "id": 804}], 101))
+
     def test_review_success_only_after_exact_head_recheck(self):
         ref = "kinoko34077/devflow#17"
         head = "a" * 40
