@@ -265,6 +265,43 @@ class DeepSeekAdmissionTests(unittest.TestCase):
             self.assertEqual(gw.parse_command(padded, new), ("ask", "x\ny"))
             self.assertIsNone(gw.parse_command(padded + " ", new))
 
+    def test_wide_ask_envelope_only_after_exact_owner_cutover(self):
+        cutoff, new = "2027-01-01T05:55:00Z", "2027-01-01T05:55:01Z"
+        old = "2027-01-01T05:54:59Z"
+        prefix = "/deepseek ask "
+        prompt = "x" * (gw.MAX_INPUT + 1)
+        with patch.object(gw, "ASK_WIDE_AFTER_UTC", cutoff), \
+             patch.dict(os.environ, {"DEEPSEEK_MULTILINE_ASK_AFTER": "2026-12-28T14:00:00Z"}):
+            for stamp in (None, "", old, cutoff, "2027-01-01T05:55:01+00:00"):
+                self.assertIsNone(gw.parse_command(prefix + prompt, stamp))
+                self.assertEqual(gw.parse_command(prefix + "short", stamp), ("ask", "short"))
+            self.assertEqual(gw.parse_command(prefix + prompt, new), ("ask", prompt))
+            self.assertIsNone(gw.parse_command("/deepseek status" + " " * gw.COMMENT_BODY_LIMIT, new))
+            self.assertIsNone(gw.parse_command("/deepseek review kinoko34077/devflow#1" + " " * 6000, new))
+            exact = "x" * (gw.REVIEW_INPUT_BUDGET - gw.REVIEW_PROTOCOL_RESERVE - len(prefix))
+            self.assertEqual(gw.parse_command(prefix + exact, new), ("ask", exact))
+            self.assertIsNone(gw.parse_command(prefix + exact + "x", new))
+            # Raw UTF-8 bytes, not codepoints or stripped payload alone.
+            budget = gw.REVIEW_INPUT_BUDGET - gw.REVIEW_PROTOCOL_RESERVE - len(prefix)
+            wide = "界" * (budget // 3) + "a" * (budget % 3)
+            self.assertEqual(gw.parse_command(prefix + wide, new), ("ask", wide))
+            self.assertIsNone(gw.parse_command(prefix + wide + " ", new))
+            self.assertIsNone(gw.parse_command(prefix + "\ud800", new))
+            self.assertIsNone(gw.parse_command(prefix + prompt + "\n/deepseek status", new))
+            self.assertEqual(gw.parse_command(prefix + prompt + "\ntext", new), ("ask", prompt + "\ntext"))
+            with patch.dict(os.environ, {"DEEPSEEK_MULTILINE_ASK_AFTER": "2027-01-01T06:00:00Z"}):
+                self.assertIsNone(gw.parse_command(prefix + prompt + "\ntext", new))
+        for setting in ("", "bad", "2027-02-30T00:00:00Z"):
+            with patch.object(gw, "ASK_WIDE_AFTER_UTC", setting):
+                self.assertIsNone(gw.parse_command(prefix + prompt, new))
+
+    def test_deployed_wide_cutover_matches_owner_approval(self):
+        prefix = "/deepseek ask "
+        text = "界" * 6485
+        self.assertIsNone(gw.parse_command(prefix + text, "2027-01-01T06:03:48Z"))
+        self.assertIsNone(gw.parse_command(prefix + text, "2027-01-01T06:03:49Z"))
+        self.assertEqual(gw.parse_command(prefix + text, "2027-01-01T06:03:50Z"), ("ask", text))
+
     def test_no_key_status_reports_no_api_call(self):
         from kinotch_time_policy.deepseek_pricing import DeepSeekPricingDecision
         decision = DeepSeekPricingDecision(False, "deepseek_peak_pricing_blocked",
